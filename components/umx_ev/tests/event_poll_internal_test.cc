@@ -11,7 +11,7 @@
 
 namespace {
 
-// Lightweight in-memory EventSource double replacing legacy uORB subscriber in
+// Lightweight in-memory EventSource double replacing a uORB-style topic subscriber in
 // EventPoll internal white-box tests.
 class FlagEventSource final : public umx::ev::EventSource {
  public:

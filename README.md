@@ -6,7 +6,7 @@ English | [中文](README_CN.md)
 
 **UMX** is a lightweight, zero-codegen, lock-free messaging framework for **embedded RTOS** and **robotics** systems. A single unified lock-free channel engine seamlessly spans **intra-process / MCU** (`StaticRegion` / `HeapRegion`) and **daemonless cross-process shared memory** (`ShmRegion` on Linux & macOS).
 
-> **v0.1.0** is a clean-slate rewrite on the `next` branch (the historic PX4-derived `uorb` codebase remains preserved on `main`).
+> **v0.1.0** is a clean-slate architecture, evolved from the ideas of [uORB](https://github.com/ShawnFeng0/uorb) (PX4-derived) but independent of it: UMX does not preserve uORB's API or compatibility.
 
 ## Key Highlights
 

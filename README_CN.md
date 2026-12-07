@@ -6,7 +6,7 @@
 
 **UMX** 是面向 **嵌入式 RTOS** 与 **机器人系统** 的轻量级、零代码生成、无锁通信框架。通过一套统一的无锁内存通道内核，透明覆盖 **进程内 / MCU**（`StaticRegion` / `HeapRegion`）与 **无 Daemon 跨进程共享内存**（Linux / macOS `ShmRegion`）。
 
-> **v0.1.0** 是 `next` 分支上从零重构的全新架构（历史 PX4 uORB 派生代码完整保留在 `main` 分支）。
+> **v0.1.0** 是从零构建的全新架构，灵感演化自 [uORB](https://github.com/ShawnFeng0/uorb)（源自 PX4），但已独立于它：UMX 不保留 uORB 的 API 与兼容性。
 
 ## 核心特性
 
