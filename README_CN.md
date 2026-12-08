@@ -11,16 +11,16 @@
 ## 核心特性
 
 - **零代码生成**：直接发送任意 `trivially_copyable && standard_layout` 原生 C/C++ `struct`，编译期自动生成 GCC/Clang 一致的 `TypeHash<T>()`；同时提供可插拔 `umx::Codec<T>` 原地编码接口对接 Protobuf / Nanopb / FlatBuffers / MessagePack。
-- **双模式无锁通道（全 32-bit 原子，原生支持 Cortex-M3 / ARMv7-M）**：
-  - **`InlineRing`**：定长 SeqLock 无锁环，内置 32B `SampleHeader`、零拷贝 `Loan<T>`、`OverwriteOldest`/`RejectNew`、`TransientLocal`/`Volatile`。
-  - **`ZeroCopyRing`**：连续无空洞环形 `ByteArena`（单 32-bit 打包 CAS + **原地编码自动缩容 Shrink-on-Send**）+ 1 写 N 读真零拷贝 `BytesView` + `HeldTable` `SIGKILL` 租约自动回收。
+- **双模式无锁通道（底层基于 [`zeroring`](https://github.com/ShawnFeng0/zeroring)，全 32-bit 原子，原生支持 Cortex-M3 / ARMv7-M）**：
+  - **`InlineRing`**：定长 SeqLock 无锁环（`ShmMpmcSlotRing`），支持零拷贝 `Loan<T>`、`OverwriteOldest`/`RejectNew`、`TransientLocal`/`Volatile`。
+  - **`ZeroCopyRing` 与 `FramePool`**：连续无空洞环形 `ByteArena`（`ShmMpmcVarRing`）+ 引用计数帧池（`ShmFramePool`），单 32-bit 打包 CAS + **原地编码自动缩容 Shrink-on-Send** + 1 写 N 读真零拷贝 `BytesView` + `SIGKILL` 租约自动回收。
 - **无 Daemon 跨进程 SHM 与极速唤醒**：
   - 具名文件 `mmap`（Linux `/dev/shm/umx/<domain>/...`、macOS `/tmp/umx/<domain>/...`），内置 `flock` 崩溃探测自愈、`posix_fallocate` / `F_PREALLOCATE` 物理页预分配防 `SIGBUS`，零裸指针偏移寻址。
   - Vyukov `Eventcount` 零 RMW 快路径通知 + Linux `futex` / Linux 5.16+ 原生单系统调用 `SYS_futex_waitv` + macOS `os_sync_wait_on_address` + RTOS 零堆 `Mutex`/`CondVar`。
 - **零隐式后台线程**：
   - `Node`、`InlineRing`、`ZeroCopyRing` 与三合一 `EventLoop`（`OnData` + `OnDataWithDeadline` 看门狗 + 相位对齐 `AddPeriodic`）均**零隐式线程**。
   - 提供可选显式单线程 `AsyncDispatcher`，以及按需链接的 L3+ 极简一行入口 `include/umx/easy.h`（`umx::Publish` / `umx::Read` / `umx::Subscribe`）。
-- **C++14 + 纯 C11 稳定 ABI**：核心库全程 `-fno-exceptions -fno-rtti`、零 STL 容器；提供完整纯 C11 头文件 `<umx/umx_c.h>`。
+- **C++17 + 纯 C11 稳定 ABI**：核心库全程 `-fno-exceptions -fno-rtti`、零 STL 容器；提供完整纯 C11 头文件 `<umx/umx_c.h>`。
 
 ## 快速开始
 

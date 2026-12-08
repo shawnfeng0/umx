@@ -195,11 +195,14 @@ bool MatchesTopicPrefix(const char *topic, const char *prefix) noexcept {
   return topic[plen] == '\0' || topic[plen] == '/';
 }
 
-void FillTopicInfoFromHeaders(const char *topic,
-                              const ChannelContractHeader *c,
-                              const ChannelHotHeader *h, bool is_shm,
-                              TopicInfo *out) noexcept {
+void FillTopicInfoFromRegion(const char *topic, const void *region_data,
+                             size_t region_size, bool is_shm,
+                             TopicInfo *out) noexcept {
   *out = TopicInfo{};
+  if (!region_data || region_size < sizeof(ChannelContractHeader)) {
+    return;
+  }
+  const auto *c = static_cast<const ChannelContractHeader *>(region_data);
   const size_t tlen = ::strlen(topic);
   const size_t copy_len = tlen > kMaxTopicLength ? kMaxTopicLength : tlen;
   ::memcpy(out->topic, topic, copy_len);
@@ -213,8 +216,11 @@ void FillTopicInfoFromHeaders(const char *topic,
   out->type_hash = c->type_hash;
   out->payload_size = c->payload_size;
   out->queue_depth = c->queue_depth;
-  out->active_pubs = h->active_pubs.load(std::memory_order_acquire);
-  out->active_subs = h->active_subs.load(std::memory_order_acquire);
+  ChannelLiveCounters cnt{};
+  if (ReadChannelLiveCounters(region_data, region_size, &cnt)) {
+    out->active_pubs = cnt.active_pubs;
+    out->active_subs = cnt.active_subs;
+  }
   out->is_shm = is_shm;
 }
 
@@ -646,12 +652,10 @@ const ChannelContractHeader *RawSubscriber::contract() const noexcept {
 TopicInfo RawSubscriber::Info() const noexcept {
   TopicInfo info{};
   if (!valid()) return info;
-  const ChannelContractHeader *c = contract();
-  const ChannelHotHeader *h =
-      (mode_ == ChannelMode::kInline) ? backing_->inline_ring.hot()
-                                      : backing_->zc_ring.hot();
-  if (c && h) {
-    FillTopicInfoFromHeaders(backing_->topic, c, h, backing_->is_shm, &info);
+  const RegionView rv = backing_->region_view();
+  if (rv.valid()) {
+    FillTopicInfoFromRegion(backing_->topic, rv.data, rv.size, backing_->is_shm,
+                            &info);
   }
   return info;
 }
@@ -1901,16 +1905,10 @@ umx_err Node::ListTopics(const char *prefix, TopicListCallback cb,
            cur != nullptr && snap_count < matches; cur = cur->next) {
         if (::strcmp(cur->domain, domain_) == 0 &&
             MatchesTopicPrefix(cur->topic, prefix)) {
-          const ChannelContractHeader *c = detail::BackingContract(cur);
-          const ChannelHotHeader *h =
-              (cur->mode == ChannelMode::kInline)
-                  ? cur->inline_ring.hot()
-                  : ((cur->mode == ChannelMode::kFramePool)
-                         ? cur->frame_pool.hot()
-                         : cur->zc_ring.hot());
-          if (c && h) {
-            FillTopicInfoFromHeaders(cur->topic, c, h, false,
-                                     &snap[snap_count++]);
+          const RegionView rv = cur->region_view();
+          if (rv.valid()) {
+            FillTopicInfoFromRegion(cur->topic, rv.data, rv.size, false,
+                                    &snap[snap_count++]);
           }
         }
       }
@@ -1955,12 +1953,9 @@ umx_err Node::ListTopics(const char *prefix, TopicListCallback cb,
           ShmRegion probe;
           if (probe.OpenExisting(topic_buf, sopts, &VerifyAnyExistingHeaderCb,
                                  nullptr, /*read_only=*/true) == UMX_OK) {
-            const auto *c = reinterpret_cast<const ChannelContractHeader *>(
-                probe.data());
-            const auto *h = reinterpret_cast<const ChannelHotHeader *>(
-                probe.data() + sizeof(ChannelContractHeader));
             TopicInfo info{};
-            FillTopicInfoFromHeaders(topic_buf, c, h, /*is_shm=*/true, &info);
+            FillTopicInfoFromRegion(topic_buf, probe.data(), probe.size(),
+                                    /*is_shm=*/true, &info);
             probe.Close();
             if (!cb(&info, ctx)) {
               keep_going = false;

@@ -2,19 +2,7 @@
  * @file frame_pool.h
  * Mode C: Fixed-size large-frame zero-copy non-blocking channel (FramePool /
  * SnapshotPool) operating over any contiguous RegionView (StaticRegion,
- * HeapRegion, or cross-process ShmRegion).
- *
- * Designed for multi-megabyte raw image frames (720p/1080p/4K RGB/NV12) and
- * sensor snapshots where slow consumers (e.g. AI inference holding a frame for
- * 500 ms) must NEVER block the publisher or fast consumers (preview / encoder).
- *
- * Key architecture (inspired by zeroring::LatestBuffer & ChunkPool):
- *   - N fixed-size 64B-aligned frame slots (Pigeonhole: N >= MaxPinned + 2
- *     guarantees wait-free publisher progress with zero head-of-line blocking)
- *   - Publisher skips any slot with active reader leases (`readers > 0`) and
- *     recycles the oldest unpinned slot (protecting the latest committed frame)
- *   - 32-bit atomics only (Cortex-M3 / ARMv7-M safe)
- *   - HeldTable per-endpoint lease tracking with deterministic SHM SIGKILL recovery
+ * HeapRegion, or cross-process ShmRegion), backed by `zeroring::ShmFramePool`.
  */
 
 #pragma once
@@ -26,6 +14,8 @@
 #include <umx/region.h>
 #include <umx/types.h>
 #include <umx/wake.h>
+
+#include <zeroring/shm_frame_pool.h>
 
 namespace umx {
 
@@ -44,22 +34,6 @@ struct FramePoolConfig {
   Encoding encoding{Encoding::kRawBytes};
 };
 
-/// Region 3: FramePool Header (Offset 256, exactly 128 bytes, 32-bit atomics).
-struct alignas(128) FramePoolHeader {
-  uint32_t frame_bytes;          // +0:  user frame payload capacity
-  uint32_t frame_stride;         // +4:  aligned byte stride per frame slot
-  uint32_t slot_count;           // +8:  number of frame buffers in [2, 256]
-  uint32_t seq_ring_size;        // +12: power-of-2 seq->slot index table size
-  uint32_t seq_ring_mask;        // +16: seq_ring_size - 1
-  uint32_t seq_ring_offset;      // +20: byte offset from base to SeqIndexEntry[0]
-  uint32_t held_offset;          // +24: byte offset from base to FrameHeldEndpoint[0]
-  uint32_t held_slots;           // +28: number of FrameHeldEndpoint slots
-  uint8_t reserved_pad[96];      // +32..127
-};
-
-static_assert(sizeof(FramePoolHeader) == 128,
-              "FramePoolHeader must be exactly 128 bytes");
-
 class FramePoolWriter;
 class FramePoolReader;
 class FramePoolLoan;
@@ -77,27 +51,23 @@ class FramePool {
 
   umx_err Attach(RegionView region, const FramePoolConfig &expected_cfg) noexcept;
 
-  bool valid() const noexcept {
-    return contract_ != nullptr && hot_ != nullptr && pool_ != nullptr;
-  }
+  bool valid() const noexcept { return contract_ != nullptr && hot_ != nullptr; }
   explicit operator bool() const noexcept { return valid(); }
 
   const ChannelContractHeader *contract() const noexcept { return contract_; }
   ChannelHotHeader *hot() const noexcept { return hot_; }
-  FramePoolHeader *pool() const noexcept { return pool_; }
   uint8_t *base() const noexcept { return base_; }
+  size_t size() const noexcept { return size_; }
 
-  uint32_t FrameBytes() const noexcept { return pool_ ? pool_->frame_bytes : 0u; }
-  uint32_t SlotCount() const noexcept { return pool_ ? pool_->slot_count : 0u; }
-  uint32_t SubscriberCount() const noexcept {
-    return hot_ ? hot_->active_subs.load(std::memory_order_acquire) : 0u;
+  uint32_t FrameBytes() const noexcept {
+    return contract_ ? contract_->payload_size : 0u;
   }
-  uint32_t PublisherCount() const noexcept {
-    return hot_ ? hot_->active_pubs.load(std::memory_order_acquire) : 0u;
+  uint32_t SlotCount() const noexcept {
+    return contract_ ? contract_->physical_slots : 0u;
   }
-  uint32_t Epoch() const noexcept {
-    return hot_ ? hot_->epoch.load(std::memory_order_acquire) : 0u;
-  }
+  uint32_t SubscriberCount() const noexcept;
+  uint32_t PublisherCount() const noexcept;
+  uint32_t Epoch() const noexcept;
 
   /// Reclaim leaked frame views owned by dead remote OS processes (`ESRCH`).
   uint32_t ReclaimStaleEndpoints() noexcept;
@@ -111,19 +81,10 @@ class FramePool {
   friend class FramePoolLoan;
   friend class FramePoolView;
 
-  uint8_t *DescPtr(uint32_t slot_idx) const noexcept;
-  uint8_t *SeqEntryPtr(uint32_t ring_idx) const noexcept;
-  uint8_t *HeldPtr(uint32_t ep_idx) const noexcept;
-  uint8_t *FrameDataPtr(uint32_t slot_idx) const noexcept {
-    return base_ + static_cast<size_t>(contract_->pool_offset) +
-           static_cast<size_t>(slot_idx) * pool_->frame_stride;
-  }
-
   uint8_t *base_{nullptr};
   size_t size_{0};
   const ChannelContractHeader *contract_{nullptr};
   ChannelHotHeader *hot_{nullptr};
-  FramePoolHeader *pool_{nullptr};
 };
 
 /// Move-only RAII writer loan pointing directly into a 64B-aligned frame buffer.
@@ -139,14 +100,14 @@ class FramePoolLoan {
   FramePoolLoan(FramePoolLoan &&other) noexcept;
   FramePoolLoan &operator=(FramePoolLoan &&other) noexcept;
 
-  bool valid() const noexcept { return payload_ != nullptr; }
+  bool valid() const noexcept { return res_.valid(); }
   explicit operator bool() const noexcept { return valid(); }
 
-  void *data() noexcept { return payload_; }
-  const void *data() const noexcept { return payload_; }
-  uint8_t *bytes() noexcept { return static_cast<uint8_t *>(payload_); }
-  uint32_t capacity() const noexcept { return capacity_; }
-  uint32_t slot_index() const noexcept { return slot_idx_; }
+  void *data() noexcept { return res_.data(); }
+  const void *data() const noexcept { return res_.data(); }
+  uint8_t *bytes() noexcept { return reinterpret_cast<uint8_t *>(res_.data()); }
+  uint32_t capacity() const noexcept { return res_.capacity(); }
+  uint32_t slot_index() const noexcept { return res_.slot_index(); }
 
   /// Publish `actual_len` bytes (<= capacity()).
   umx_err Send(uint32_t actual_len, uint64_t stamp_ns = 0u,
@@ -154,19 +115,17 @@ class FramePoolLoan {
 
   /// Convenience: publish the full `capacity()` frame bytes.
   umx_err SendFull(uint64_t stamp_ns = 0u, uint16_t flags = 0u) noexcept {
-    return Send(capacity_, stamp_ns, flags);
+    return Send(capacity(), stamp_ns, flags);
   }
 
   void Discard() noexcept;
 
  private:
   friend class FramePoolWriter;
+  using ZrPool = zeroring::ShmFramePool<detail::UmxZrMeta>;
 
   FramePool pool_{};
-  void *payload_{nullptr};
-  uint32_t capacity_{0u};
-  uint32_t slot_idx_{0u};
-  uint32_t gen16_{0u};
+  ZrPool::Reservation res_{};
   uint32_t source_id_{0u};
 };
 
@@ -183,29 +142,25 @@ class FramePoolView {
   FramePoolView(FramePoolView &&other) noexcept;
   FramePoolView &operator=(FramePoolView &&other) noexcept;
 
-  bool valid() const noexcept { return data_ != nullptr; }
+  bool valid() const noexcept { return view_.valid(); }
   explicit operator bool() const noexcept { return valid(); }
 
-  const void *data() const noexcept { return data_; }
+  const void *data() const noexcept { return view_.data(); }
   const uint8_t *bytes() const noexcept {
-    return static_cast<const uint8_t *>(data_);
+    return static_cast<const uint8_t *>(view_.data());
   }
   uint32_t size() const noexcept { return meta_.payload_len; }
-  uint32_t slot_index() const noexcept { return slot_idx_; }
+  uint32_t slot_index() const noexcept { return view_.slot_index(); }
   const SampleMeta &meta() const noexcept { return meta_; }
 
   void Release() noexcept;
 
  private:
   friend class FramePoolReader;
+  using ZrPool = zeroring::ShmFramePool<detail::UmxZrMeta>;
 
-  FramePool pool_{};
-  const void *data_{nullptr};
+  ZrPool::View view_{};
   SampleMeta meta_{};
-  uint32_t slot_idx_{0u};
-  uint32_t held_token_{0u};
-  int8_t ep_slot_{-1};
-  int8_t held_idx_{-1};
 };
 
 /// Publisher endpoint attached to a FramePool.
@@ -223,7 +178,7 @@ class FramePoolWriter {
   umx_err Bind(const FramePool &pool, uint32_t source_id = 0u) noexcept;
   void Close() noexcept;
 
-  bool valid() const noexcept { return pool_.valid(); }
+  bool valid() const noexcept { return pool_.valid() && writer_.valid(); }
   explicit operator bool() const noexcept { return valid(); }
 
   /// Claim an unpinned frame buffer for zero-copy in-place writing (wait-free
@@ -238,10 +193,11 @@ class FramePoolWriter {
   uint32_t SubscriberCount() const noexcept { return pool_.SubscriberCount(); }
 
  private:
+  using ZrPool = zeroring::ShmFramePool<detail::UmxZrMeta>;
+
   FramePool pool_{};
+  ZrPool::Writer writer_{};
   uint32_t source_id_{0u};
-  uint32_t writer_pid_{0u};
-  bool registered_{false};
 };
 
 /// Subscriber endpoint attached to a FramePool (1-writer N-reader zero-copy).
@@ -261,7 +217,7 @@ class FramePoolReader {
                uint32_t owner_id = 0u) noexcept;
   void Close() noexcept;
 
-  bool valid() const noexcept { return pool_.valid(); }
+  bool valid() const noexcept { return pool_.valid() && reader_.valid(); }
   explicit operator bool() const noexcept { return valid(); }
 
   bool HasData() const noexcept;
@@ -274,20 +230,13 @@ class FramePoolReader {
   /// Acquire a zero-copy FramePoolView pinned against overwrite until released.
   umx_err TryTakeView(FramePoolView *out_view) noexcept;
 
-  uint64_t dropped_count() const noexcept { return dropped_count_; }
-  uint32_t next_seq() const noexcept { return next_seq_; }
+  uint64_t dropped_count() const noexcept { return reader_.dropped_frames(); }
 
  private:
-  void SyncCursorForCurrentEpoch() noexcept;
+  using ZrPool = zeroring::ShmFramePool<detail::UmxZrMeta>;
 
   FramePool pool_{};
-  ConsumePolicy policy_{ConsumePolicy::kSequential};
-  uint32_t epoch_{0u};
-  uint32_t next_seq_{0u};
-  uint64_t dropped_count_{0u};
-  uint32_t owner_id_{0u};
-  int8_t ep_slot_{-1};
-  bool registered_{false};
+  ZrPool::Reader reader_{};
 };
 
 }  // namespace umx

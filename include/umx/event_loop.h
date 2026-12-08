@@ -113,7 +113,7 @@ class Callback<Ret(Args...)> {
     constexpr bool kFitsSbo =
         (sizeof(Decayed) <= kSboBytes) &&
         (alignof(Decayed) <= alignof(::max_align_t));
-    if (kFitsSbo) {
+    if constexpr (kFitsSbo) {
       ::new (static_cast<void *>(sbo_)) Decayed(std::forward<Fn>(fn));
       is_heap_ = false;
       heap_ptr_ = nullptr;

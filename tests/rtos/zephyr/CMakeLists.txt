@@ -3,13 +3,15 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(umx_zephyr_smoke LANGUAGES C CXX)
 
 set(UMX_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../..")
+include("${UMX_ROOT}/cmake/zeroring.cmake")
 
 target_compile_options(app PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-std=c++14 -fno-exceptions -fno-rtti>
+    $<$<COMPILE_LANGUAGE:CXX>:-std=c++17 -fno-exceptions -fno-rtti>
     -Wall -Wextra
 )
 
 target_compile_definitions(app PRIVATE UMX_ENABLE_SHM=0)
+target_link_libraries(app PRIVATE zeroring::zeroring)
 
 target_include_directories(app PRIVATE
     "${UMX_ROOT}/include"

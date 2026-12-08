@@ -294,7 +294,7 @@ struct McuImuPod {
 UMX_ASSERT_WIRE_POD(McuImuPod, 16);
 
 void TestInlineRingOnMcu() {
-  alignas(64) static uint8_t s_ring_buf[1024];
+  alignas(64) static uint8_t s_ring_buf[1600];
 
   umx::InlineRingConfig cfg{};
   cfg.type_hash = 0x11223344u;
@@ -354,7 +354,7 @@ void TestInlineRingOnMcu() {
 
 // 8. ZeroCopyRing contiguous ByteArena + Shrink-on-Send + 1-to-2 zero-copy on Cortex-M3
 void TestZeroCopyRingOnMcu() {
-  alignas(64) static uint8_t s_zc_buf[2304];
+  alignas(64) static uint8_t s_zc_buf[3328];
 
   umx::ZeroCopyRingConfig cfg{};
   cfg.type_hash = 0x55667788u;
@@ -432,8 +432,8 @@ void *McuWakeProducerEntry(void *arg) {
 }
 
 void TestChannelWakeOnMcu() {
-  alignas(64) static uint8_t s_wake_a[768];
-  alignas(64) static uint8_t s_wake_b[768];
+  alignas(64) static uint8_t s_wake_a[1600];
+  alignas(64) static uint8_t s_wake_b[1600];
 
   umx::InlineRingConfig cfg{};
   cfg.type_hash = 0x99887766u;
@@ -500,7 +500,7 @@ void TestChannelWakeOnMcu() {
 
 // 10. L3 Node + Topic<T>/TopicGroup<T> + RegisterStaticInline + C11 ABI on Cortex-M3
 void TestNodeAndCAbiOnMcu() {
-  alignas(64) static uint8_t s_node_static[768];
+  alignas(64) static uint8_t s_node_static[1600];
 
   umx::NodeOptions opts{};
   opts.domain = "mcu_dom";
@@ -572,7 +572,7 @@ void TestNodeAndCAbiOnMcu() {
 
 // 11. Three-in-one EventLoop + AsyncDispatcher on Cortex-M3 (real RTOS pthread)
 void TestEventLoopAndAsyncOnMcu() {
-  alignas(64) static uint8_t s_el_buf[768];
+  alignas(64) static uint8_t s_el_buf[1600];
 
   umx::NodeOptions opts{};
   opts.domain = "mcu_el_dom";
@@ -650,8 +650,8 @@ void TestEventLoopAndAsyncOnMcu() {
 
 // 12. v0.2 Lifespan filtering & dynamic OnGroupData hot discovery on Cortex-M3
 void TestLifespanAndOnGroupDataOnMcu() {
-  alignas(64) static uint8_t s_g0[768];
-  alignas(64) static uint8_t s_g1[768];
+  alignas(64) static uint8_t s_g0[1600];
+  alignas(64) static uint8_t s_g1[1600];
 
   g_sim_ms.store(500u, std::memory_order_release);
   umx::pal::SetClockHook(&ReadSimNs);
@@ -737,7 +737,7 @@ void TestSpscAndKafkaOnMcu() {
   UMX_RTOS_CHECK(std::memcmp(src, dst, 32u) == 0);
 
   // Mixed kStrict + kBestEffort + kAtLeastOneConsumed + ConsumerGroup on StaticRegion
-  alignas(64) static uint8_t s_kafka_buf[768];
+  alignas(64) static uint8_t s_kafka_buf[1600];
   umx::InlineRingConfig cfg{};
   cfg.type_hash = umx::TypeHash<McuImuPod>();
   cfg.payload_size = sizeof(McuImuPod);
@@ -972,7 +972,7 @@ void TestWorkQueueOnMcu() {
   UMX_RTOS_CHECK(runs == 1u);
 
   // TypedSubWorkItem draining static InlineRing on WorkQueue
-  alignas(64) static uint8_t s_wq_ring[768];
+  alignas(64) static uint8_t s_wq_ring[1600];
   umx::NodeOptions no{};
   no.domain = "mcu_wq";
   umx::Node node(no);

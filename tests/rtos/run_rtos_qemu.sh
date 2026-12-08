@@ -8,7 +8,13 @@ UMX_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 RTOS_ROOT="${RTOS_ROOT:-$HOME/rtos}"
 BUILD_ROOT="${BUILD_ROOT:-$HOME/build}"
 
-echo ">>> [1/2] Zephyr OS (qemu_cortex_m3, C++14 -fno-exceptions -fno-rtti) <<<"
+ZERORING_ROOT="${UMX_ZERORING_LOCAL_PATH:-${UMX_ROOT}/../zeroring}"
+if [[ ! -f "${ZERORING_ROOT}/include/zeroring/zeroring.h" ]]; then
+  echo "[FAIL] zeroring headers not found at ${ZERORING_ROOT}; set UMX_ZERORING_LOCAL_PATH"
+  exit 1
+fi
+
+echo ">>> [1/2] Zephyr OS (qemu_cortex_m3, C++17 -fno-exceptions -fno-rtti) <<<"
 (
   # shellcheck disable=SC1091
   source "${RTOS_ROOT}/zephyr-venv/bin/activate"
@@ -16,8 +22,14 @@ echo ">>> [1/2] Zephyr OS (qemu_cortex_m3, C++14 -fno-exceptions -fno-rtti) <<<"
   export ZEPHYR_TOOLCHAIN_VARIANT=gnuarmemb
   export GNUARMEMB_TOOLCHAIN_PATH=/usr
 
+  EXTRA_ZEPHYR_CMAKE=()
+  if [[ -d /usr/lib/picolibc/arm-none-eabi ]]; then
+    EXTRA_ZEPHYR_CMAKE=(-DTOOLCHAIN_HAS_PICOLIBC=ON)
+  fi
+
   west build -p auto -b qemu_cortex_m3 -d "${BUILD_ROOT}/umx_zephyr_m3" \
-    "${UMX_ROOT}/tests/rtos/zephyr"
+    "${UMX_ROOT}/tests/rtos/zephyr" -- \
+    -DUMX_ZERORING_LOCAL_PATH="${ZERORING_ROOT}" "${EXTRA_ZEPHYR_CMAKE[@]}"
 
   rm -f "${BUILD_ROOT}/umx_zephyr_m3/qemu.out"
   timeout 15s qemu-system-arm -M lm3s6965evb -cpu cortex-m3 \
@@ -36,9 +48,10 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
 
   CXX_FLAGS=(
     -mcpu=cortex-m3 -mthumb -mabi=aapcs -Os -ffunction-sections -fdata-sections
-    -std=c++14 -fno-exceptions -fno-rtti -fno-use-cxa-atexit -Wall -Wextra -Wshadow
+    -std=c++17 -fno-exceptions -fno-rtti -fno-use-cxa-atexit -Wall -Wextra -Wshadow
     -D__NuttX__ -DUMX_RTOS_NUTTX=1 -DUMX_ENABLE_SHM=0
     -isystem "${NUTTX}/include"
+    -isystem "${ZERORING_ROOT}/include"
     -I"${UMX_ROOT}/include"
     -I"${UMX_ROOT}/src"
     -I"${UMX_ROOT}/components/umx_pal/include"

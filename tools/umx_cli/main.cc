@@ -153,13 +153,13 @@ int CmdInfo(umx::Node &node, const umx::NodeOptions &nopts, int argc,
 
   const auto *contract =
       reinterpret_cast<const umx::ChannelContractHeader *>(shm.data());
-  const auto *hot =
-      reinterpret_cast<const umx::ChannelHotHeader *>(shm.data() + 128u);
   if (contract->magic != umx::kChannelMagic) {
     std::fprintf(stderr, "error: topic '%s' has invalid magic 0x%08x\n", topic,
                  contract->magic);
     return 1;
   }
+  umx::ChannelLiveCounters cnt{};
+  (void)umx::ReadChannelLiveCounters(shm.data(), shm.size(), &cnt);
 
   std::printf("Topic:           %s\n", topic);
   std::printf("Domain:          %s\n", node.domain());
@@ -183,16 +183,11 @@ int CmdInfo(umx::Node &node, const umx::NodeOptions &nopts, int argc,
   std::printf("PayloadSize:     %u bytes (align %u)\n", contract->payload_size,
               contract->payload_align);
   std::printf("QueueDepth:      %u\n", contract->queue_depth);
-  std::printf("ActivePubs:      %u\n",
-              hot->active_pubs.load(std::memory_order_acquire));
-  std::printf("ActiveSubs:      %u\n",
-              hot->active_subs.load(std::memory_order_acquire));
-  std::printf("PublishedCount:  %u\n",
-              hot->published_count.load(std::memory_order_acquire));
-  std::printf("Epoch:           %u\n",
-              hot->epoch.load(std::memory_order_acquire));
-  std::printf("Waiters:         %u\n",
-              hot->waiters.load(std::memory_order_acquire));
+  std::printf("ActivePubs:      %u\n", cnt.active_pubs);
+  std::printf("ActiveSubs:      %u\n", cnt.active_subs);
+  std::printf("PublishedCount:  %u\n", cnt.published_count);
+  std::printf("Epoch:           %u\n", cnt.epoch);
+  std::printf("Waiters:         %u\n", cnt.waiters);
   return 0;
 }
 

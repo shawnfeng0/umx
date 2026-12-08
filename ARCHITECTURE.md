@@ -10,19 +10,18 @@ This document summarizes the layered component layout of **UMX (µ Message eXcha
 |      include/umx/easy.h · src/core/easy_runtime.cc                   |
 |      umx::Publish / Read / WaitRead / Subscribe (SubscriptionGuard)  |
 +----------------------------------------------------------------------+
-| L3   Communication Patterns (C++14 + Pure C11 ABI)                   |
+| L3   Communication Patterns (C++17 + Pure C11 ABI)                   |
 |      include/umx/{topic.h, node.h, event_loop.h, umx_c.h}            |
 |      src/core/{node.cc, event_loop.cc} · src/api/umx_c.cc            |
 |      Node · Topic<T> / TopicGroup<T> · BytesTopic · Codec<T>         |
 |      Publisher/Subscriber · BytesPub/Sub · RawPub/Sub                |
 |      EventLoop (0-thread 3-in-1) · AsyncDispatcher (explicit thread) |
 +----------------------------------------------------------------------+
-| L2   Unified Lock-Free Channel Engine (100% same code in-proc & SHM) |
-|      include/umx/{channel_header.h, inline_ring.h, zero_copy_ring.h} |
-|      src/core/{inline_ring.cc, zero_copy_ring.cc}                    |
-|      Mode A: InlineRing   (32B SampleHeader + SeqLock fixed POD)     |
-|      Mode B: ZeroCopyRing (64B desc ring + zero-hole ByteArena +     |
-|                            Shrink-on-Send + HeldTable crash recovery)|
+| L2   Unified Lock-Free Channel Engine (powered by zeroring)          |
+|      include/umx/{channel_header.h, inline_ring.h, zero_copy_ring.h, |
+|                   frame_pool.h, spsc_byte_ring.h}                    |
+|      src/core/{zr_common.h, inline_ring.cc, zero_copy_ring.cc,       |
+|                frame_pool.cc} -> zeroring::ShmMpmc{Slot,Var}Ring     |
 +----------------------------------------------------------------------+
 | L1   Memory, Wakeup & Liveness Primitives                            |
 |      components/umx_pal/  (Mutex, CondVar, Thread, Clock, Allocator) |

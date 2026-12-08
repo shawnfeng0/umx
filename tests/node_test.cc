@@ -390,7 +390,7 @@ TEST(UmxNodeTest, StaticBufferRegistration) {
   EXPECT_EQ(out.seq_id, 77u);
 
   // Static ZeroCopyRing
-  alignas(64) static uint8_t s_zc_buf[4096];
+  alignas(64) static uint8_t s_zc_buf[5120];
   umx::ZeroCopyRingConfig zcfg{};
   zcfg.queue_depth = 8u;
   zcfg.arena_bytes = 1024u;

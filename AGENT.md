@@ -4,14 +4,13 @@ Critical constraints, invariants, and verification workflows for the `next` bran
 
 ## 1. Hard Engineering Rules (Non-Negotiable)
 
-1. **C++14 + Pure C11 ABI**: Core libraries compile with `-std=c++14 -fno-exceptions -fno-rtti -Wall -Wextra` with **zero warnings**. `<umx/umx_c.h>` and `<umx/types.h>` must remain valid pure C11 (`-std=c11 -Wall -Wextra -Werror`).
+1. **C++17 + Pure C11 ABI**: Core libraries compile with `-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra` with **zero warnings** and use `zeroring` (`cmake/zeroring.cmake`) for L2 lock-free rings/pools. `<umx/umx_c.h>` and `<umx/types.h>` must remain valid pure C11 (`-std=c11 -Wall -Wextra -Werror`).
 2. **Zero STL Containers in Library Code**: Do NOT use `std::vector`, `std::string`, `std::map`, `std::function`, `<chrono>`, `<iostream>`, or `printf` inside `components/`, `include/`, or `src/`. Use fixed char buffers, intrusive lists, `uint64_t` monotonic nanoseconds, `umx::pal::New`/`Delete`, and `umx::detail::Callback`.
 3. **Zero OS Headers in L2/L3**: Never `#include <pthread.h>`, `<sys/mman.h>`, `<unistd.h>`, or `<sys/file.h>` in L2/L3 core code (`inline_ring`, `zero_copy_ring`, `node`, `event_loop`, `easy_runtime`, `umx_c`). All OS threading/clock/mutex/condvar calls go through `components/umx_pal/`; all SHM/futex/os_sync calls stay guarded by `#if UMX_ENABLE_SHM` in `src/shm/` and `src/core/wake.cc`.
 4. **32-Bit Atomics Only in Shared Ring State**: Cortex-M3 (`ARMv7-M`) has no lock-free 64-bit atomics. Never add `std::atomic<uint64_t>` in `channel_header.h`, `inline_ring`, `zero_copy_ring`, `wake`, or `event_loop`.
-5. **RTOS Static Init Safety**: Do NOT use function-local statics (`__cxa_guard`) or global C++ destructors (`-fno-use-cxa-atexit` on NuttX). Use `std::atomic<uint32_t> init_state` + aligned raw byte storage + placement `::new` (see `src/core/wake.cc`, `src/core/node.cc`, `src/core/easy_runtime.cc`).
-6. **C++14 Function Pointer Rule**: Do NOT put `noexcept` inside function-pointer type aliases (`using Fn = void (*)(void *);`, NOT `void (*)(void *) noexcept`).
-7. **Zero Implicit Threads**: `umx_pal`, `umx_ev`, `InlineRing`, `ZeroCopyRing`, `Node`, and `EventLoop` must NEVER spawn hidden threads. Only `AsyncDispatcher::Start()` (and `umx::Subscribe` in `easy.h`) starts a thread.
-8. **RTOS Stack Budget**: Zephyr `qemu_cortex_m3` uses `CONFIG_MAIN_STACK_SIZE=2048` and `CONFIG_DYNAMIC_THREAD_STACK_SIZE=1536`. Keep stack frames small under `UMX_ENABLE_SHM=0` (e.g., `kMaxEventLoopWaitItems = 16` when `SHM=0`, `#if UMX_ENABLE_SHM` around 256B SHM path arrays in `Node` / `ChannelBacking`).
+5. **RTOS Static Init Safety**: Do NOT use non-trivially-destructible function-local statics (`__cxa_guard` / `atexit`) or global C++ destructors (`-fno-use-cxa-atexit` on NuttX). Use `std::atomic<uint32_t> init_state` + aligned raw byte storage + placement `::new` (see `src/core/wake.cc`, `src/core/node.cc`, `src/core/easy_runtime.cc`).
+6. **Zero Implicit Threads**: `umx_pal`, `umx_ev`, `InlineRing`, `ZeroCopyRing`, `Node`, and `EventLoop` must NEVER spawn hidden threads. Only `AsyncDispatcher::Start()` (and `umx::Subscribe` in `easy.h`) starts a thread.
+7. **RTOS Stack Budget**: Zephyr `qemu_cortex_m3` uses `CONFIG_MAIN_STACK_SIZE=4096` and `CONFIG_DYNAMIC_THREAD_STACK_SIZE=1536`. Keep stack frames small under `UMX_ENABLE_SHM=0` (e.g., `kMaxEventLoopWaitItems = 16` when `SHM=0`, `#if UMX_ENABLE_SHM` around 256B SHM path arrays in `Node` / `ChannelBacking`).
 
 ## 2. Concurrency & Memory-Ordering Gotchas
 

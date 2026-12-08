@@ -1,15 +1,8 @@
 /**
  * @file inline_ring.h
  * Fixed-size lock-free channel ring operating over any contiguous RegionView
- * (StaticRegion, HeapRegion, or cross-process ShmRegion).
- *
- * Features:
- *   - 128B-isolated Immutable Contract Header + Dynamic Hot Header
- *   - 32B per-slot atomic envelope + aligned payload words (TSan-clean & Cortex-M3 safe)
- *   - Ping-pong physical slot buffering (physical_slots = 2 * queue_depth for OverwriteOldest)
- *   - OverwriteOldest (wait-free writer) & RejectNew (backpressure UMX_ERR_FULL)
- *   - Zero-copy writer Loan / Send / Discard RAII support
- *   - Crash-resilient lock-free reader with epoch auto-reconnect & dropped_count
+ * (StaticRegion, HeapRegion, or cross-process ShmRegion), backed by
+ * `zeroring::ShmMpmcSlotRing`.
  */
 
 #pragma once
@@ -21,6 +14,8 @@
 #include <umx/region.h>
 #include <umx/types.h>
 #include <umx/wake.h>
+
+#include <zeroring/shm_mpmc_slot_ring.h>
 
 namespace umx {
 
@@ -62,40 +57,23 @@ class InlineRing {
   const ChannelContractHeader *contract() const noexcept { return contract_; }
   ChannelHotHeader *hot() const noexcept { return hot_; }
   uint8_t *base() const noexcept { return base_; }
+  size_t size() const noexcept { return size_; }
 
-  uint32_t SubscriberCount() const noexcept {
-    return hot_ ? hot_->active_subs.load(std::memory_order_acquire) : 0u;
-  }
-  uint32_t PublisherCount() const noexcept {
-    return hot_ ? hot_->active_pubs.load(std::memory_order_acquire) : 0u;
-  }
-  uint32_t Epoch() const noexcept {
-    return hot_ ? hot_->epoch.load(std::memory_order_acquire) : 0u;
-  }
+  uint32_t SubscriberCount() const noexcept;
+  uint32_t PublisherCount() const noexcept;
+  uint32_t Epoch() const noexcept;
 
-  /// Scan ConsumerTable for dead OS processes (`ESRCH`) and release their
-  /// strict backpressure slots. Returns number of reclaimed consumer entries.
+  /// Scan ConsumerTable & writing slots for dead OS processes (`ESRCH`) and release
+  /// their strict backpressure slots. Returns number of reclaimed entries.
   uint32_t ReclaimStaleConsumers() noexcept;
 
-  /// Explicitly reclaim all ConsumerTable slots owned by `dead_owner_id`.
+  /// Explicitly reclaim all slots owned by `dead_owner_id`.
   uint32_t ReclaimOwner(uint32_t dead_owner_id) noexcept;
 
  private:
   friend class InlineWriter;
   friend class InlineReader;
   friend class InlineLoan;
-
-  uint8_t *SlotPtr(uint32_t phys_idx) const noexcept {
-    return base_ + contract_->ring_offset +
-           static_cast<size_t>(phys_idx) * contract_->slot_stride;
-  }
-
-  ConsumerEntry *ConsumerTable() const noexcept {
-    return reinterpret_cast<ConsumerEntry *>(base_ +
-                                             contract_->consumer_table_offset);
-  }
-
-  void AdvanceConsumedSeq() noexcept;
 
   uint8_t *base_{nullptr};
   size_t size_{0};
@@ -116,25 +94,23 @@ class InlineLoan {
   InlineLoan(InlineLoan &&other) noexcept;
   InlineLoan &operator=(InlineLoan &&other) noexcept;
 
-  bool valid() const noexcept { return payload_ != nullptr; }
+  bool valid() const noexcept { return res_.valid(); }
   explicit operator bool() const noexcept { return valid(); }
 
-  void *data() noexcept { return payload_; }
-  const void *data() const noexcept { return payload_; }
-  uint32_t capacity() const noexcept { return payload_size_; }
-  uint32_t seq() const noexcept { return seq_; }
+  void *data() noexcept { return res_.data(); }
+  const void *data() const noexcept { return res_.data(); }
+  uint32_t capacity() const noexcept { return res_.capacity(); }
+  uint32_t seq() const noexcept { return res_.seq(); }
 
   umx_err Send(uint64_t stamp_ns = 0, uint16_t flags = 0) noexcept;
   void Discard() noexcept;
 
  private:
   friend class InlineWriter;
+  using ZrRing = zeroring::ShmMpmcSlotRing<detail::UmxZrMeta>;
 
-  InlineRing *ring_{nullptr};
-  uint8_t *slot_ptr_{nullptr};
-  void *payload_{nullptr};
-  uint32_t payload_size_{0};
-  uint32_t seq_{0};
+  InlineRing ring_{};
+  ZrRing::Reservation res_{};
   uint32_t source_id_{0};
 };
 
@@ -153,27 +129,24 @@ class InlineWriter {
   umx_err Bind(const InlineRing &ring, uint32_t source_id = 0) noexcept;
   void Close() noexcept;
 
-  bool valid() const noexcept { return ring_.valid(); }
+  bool valid() const noexcept { return ring_.valid() && writer_.valid(); }
   explicit operator bool() const noexcept { return valid(); }
 
   /// Copy `data` (of length `contract()->payload_size`) into the next ring slot.
   umx_err Publish(const void *data, uint64_t stamp_ns = 0,
                   uint16_t flags = 0) noexcept;
 
-  /// Claim a slot for zero-copy in-place construction (best for single-writer SPSC/SPMC).
+  /// Claim a slot for zero-copy in-place construction.
   umx_err Loan(InlineLoan *out_loan) noexcept;
 
   uint32_t SubscriberCount() const noexcept { return ring_.SubscriberCount(); }
 
  private:
-  umx_err ClaimNextSeq(uint32_t *out_seq) noexcept;
+  using ZrRing = zeroring::ShmMpmcSlotRing<detail::UmxZrMeta>;
 
   InlineRing ring_{};
+  ZrRing::Writer writer_{};
   uint32_t source_id_{0};
-  uint32_t writer_pid_{0};
-  uint32_t cached_min_seq_{0};
-  uint32_t cached_strict_mask_{0};
-  bool registered_{false};
 };
 
 /// Subscriber endpoint attached to an InlineRing (100% lock-free read path).
@@ -197,7 +170,7 @@ class InlineReader {
   umx_err Bind(const InlineRing &ring, const SubscribeOptions &opts) noexcept;
   void Close() noexcept;
 
-  bool valid() const noexcept { return ring_.valid(); }
+  bool valid() const noexcept { return ring_.valid() && reader_.valid(); }
   explicit operator bool() const noexcept { return valid(); }
 
   /// Non-blocking check whether at least one unread committed sample is ready.
@@ -215,32 +188,18 @@ class InlineReader {
   /// Returns UMX_OK on success, UMX_ERR_EMPTY if no new sample is ready.
   umx_err TryTake(void *dst, SampleMeta *meta_out = nullptr) noexcept;
 
-  uint64_t dropped_count() const noexcept { return dropped_count_; }
-  uint32_t next_seq() const noexcept { return next_seq_; }
+  uint64_t dropped_count() const noexcept { return reader_.dropped_frames(); }
+  uint32_t next_seq() const noexcept { return reader_.next_seq(); }
   uint32_t group_id() const noexcept { return group_id_; }
   bool is_strict() const noexcept { return is_strict_; }
 
  private:
-  uint32_t ComputeInitialCursor() const noexcept;
-  void SyncCursorForCurrentEpoch() noexcept;
-  void PublishReaderCursor() noexcept;
-  umx_err TryTakeGrouped(void *dst, SampleMeta *meta_out) noexcept;
+  using ZrRing = zeroring::ShmMpmcSlotRing<detail::UmxZrMeta>;
 
   InlineRing ring_{};
-  ConsumePolicy policy_{ConsumePolicy::kSequential};
-  DeliveryMode delivery_{DeliveryMode::kAuto};
-  StartPosition start_pos_{StartPosition::kAuto};
+  ZrRing::Reader reader_{};
   uint32_t group_id_{0};
   bool is_strict_{false};
-  uint32_t epoch_{0};
-  uint32_t next_seq_{0};
-  uint64_t dropped_count_{0};
-  uint32_t reader_pid_{0};
-  int8_t consumer_slot_{-1};
-  bool registered_{false};
-  bool has_stall_timer_{false};
-  uint32_t stalled_seq_{0};
-  uint64_t stall_since_ns_{0};
 };
 
 }  // namespace umx

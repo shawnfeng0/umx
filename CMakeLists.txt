@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.14)
 project(umx VERSION 0.2.0 LANGUAGES C CXX)
 
 include(cmake/policy.cmake)
@@ -20,6 +20,11 @@ set_git_version(UMX_GIT_TAG)
 message(STATUS "UMX version: ${PROJECT_VERSION} (${UMX_GIT_TAG}), SHM=${UMX_ENABLE_SHM}")
 
 add_compile_options(-Wall -Wextra -Wshadow)
+
+# =============================================================================
+# External lock-free engine dependency: zeroring (header-only C++17)
+# =============================================================================
+include(cmake/zeroring.cmake)
 
 # =============================================================================
 # L1: umx_pal (minimal portable platform abstraction: POSIX / RTOS)
@@ -68,7 +73,7 @@ if (UMX_ENABLE_SHM)
 else ()
     target_compile_definitions(umx PUBLIC UMX_ENABLE_SHM=0)
 endif ()
-target_link_libraries(umx PUBLIC umx_ev umx_pal)
+target_link_libraries(umx PUBLIC umx_ev umx_pal zeroring::zeroring)
 
 # =============================================================================
 # Cross-Physical-Link Transport & Bridge (umx_link)
@@ -111,6 +116,7 @@ if (UMX_BUILD_TESTS)
         tests/v02_kafka_hardening_test.cc
         tests/v02_serialization_test.cc
         tests/scenarios_test.cc
+        tests/dynamic_participant_churn_test.cc
         components/umx_link/tests/umx_link_test.cc
         components/umx_wq/tests/umx_wq_test.cc
     )
