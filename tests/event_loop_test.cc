@@ -15,11 +15,6 @@
 #include <thread>
 #include <vector>
 
-#if UMX_ENABLE_SHM
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -410,74 +405,5 @@ TEST(UmxEventLoopTest, EasyFacadeOneLinePublishReadAndSubscriptionGuard) {
 // 6. Cross-Process EventLoop Multi-Channel SHM Wakeup (futex_waitv on Linux)
 // ============================================================================
 
-#if UMX_ENABLE_SHM
-TEST(UmxEventLoopTest, CrossProcessShmMultiChannelEventLoop) {
-  char dir_buf[128];
-  std::snprintf(dir_buf, sizeof(dir_buf), "/tmp/umx_el_shm_%u",
-                static_cast<unsigned>(::getpid()));
-  ::mkdir(dir_buf, 0700);
-
-  struct DirCleanup {
-    std::string p;
-    ~DirCleanup() {
-      char cmd[256];
-      std::snprintf(cmd, sizeof(cmd), "rm -rf '%s'", p.c_str());
-      const int rc = std::system(cmd);
-      (void)rc;
-    }
-  } dir_cleanup{dir_buf};
-
-  const std::string dom = MakeUniqueDomain("xshm");
-  umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
-  opts.shm_dir = dir_buf;
-
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kMachine;
-  qos.queue_depth = 8u;
-  qos.durability = umx::Durability::kVolatile;
-  const umx::Topic<CmdMsg> kChA("/xloop/a", qos);
-  const umx::Topic<CmdMsg> kChB("/xloop/b", qos);
-
-  umx::Node parent(opts);
-  ASSERT_TRUE(parent);
-  auto sub_a = parent.Subscribe(kChA);
-  auto sub_b = parent.Subscribe(kChB);
-  ASSERT_TRUE(sub_a && sub_b);
-
-  umx::EventLoop loop;
-  uint32_t sum_a = 0u;
-  uint32_t sum_b = 0u;
-  ASSERT_TRUE(loop.OnData(sub_a, [&](const CmdMsg &c) { sum_a += c.cmd_id; }));
-  ASSERT_TRUE(loop.OnData(sub_b, [&](const CmdMsg &c) { sum_b += c.cmd_id; }));
-
-  const pid_t pid = ::fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    umx::Node child(opts);
-    auto pa = child.Advertise(kChA);
-    auto pb = child.Advertise(kChB);
-    if (!pa || !pb) _exit(1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    if (pa.Publish(CmdMsg{11u, 0}) != UMX_OK) _exit(2);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    if (pb.Publish(CmdMsg{22u, 0}) != UMX_OK) _exit(3);
-    _exit(0);
-  }
-
-  const auto t0 = std::chrono::steady_clock::now();
-  while ((sum_a < 11u || sum_b < 22u) &&
-         std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
-    (void)loop.RunOnce(500LL * static_cast<int64_t>(umx::pal::kNsPerMs));
-  }
-
-  int status = 0;
-  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
-  EXPECT_EQ(sum_a, 11u);
-  EXPECT_EQ(sum_b, 22u);
-}
-#endif
 
 }  // namespace

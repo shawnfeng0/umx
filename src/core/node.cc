@@ -4,9 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if UMX_ENABLE_SHM
-#include <dirent.h>
-#endif
 
 namespace umx {
 
@@ -23,9 +20,6 @@ struct ChannelBacking {
 
   StaticRegion static_reg{};
   HeapRegion heap_reg{};
-#if UMX_ENABLE_SHM
-  ShmRegion shm_reg{};
-#endif
 
   InlineRing inline_ring{};
   ZeroCopyRing zc_ring{};
@@ -34,9 +28,6 @@ struct ChannelBacking {
   ChannelBacking *next{nullptr};
 
   RegionView region_view() const noexcept {
-#if UMX_ENABLE_SHM
-    if (is_shm) return shm_reg.view();
-#endif
     if (is_static) return static_reg.view();
     return heap_reg.view();
   }
@@ -171,12 +162,8 @@ const ChannelContractHeader *BackingContract(const ChannelBacking *b) noexcept {
 namespace {
 
 bool UseShmForScope(Scope scope) noexcept {
-#if UMX_ENABLE_SHM
-  return scope != Scope::kProcess;
-#else
   (void)scope;
   return false;
-#endif
 }
 
 bool MatchesTopicPrefix(const char *topic, const char *prefix) noexcept {
@@ -195,14 +182,11 @@ bool MatchesTopicPrefix(const char *topic, const char *prefix) noexcept {
   return topic[plen] == '\0' || topic[plen] == '/';
 }
 
-void FillTopicInfoFromRegion(const char *topic, const void *region_data,
-                             size_t region_size, bool is_shm,
-                             TopicInfo *out) noexcept {
+void FillTopicInfoFromHeaders(const char *topic,
+                              const ChannelContractHeader *c,
+                              const ChannelHotHeader *h, bool is_shm,
+                              TopicInfo *out) noexcept {
   *out = TopicInfo{};
-  if (!region_data || region_size < sizeof(ChannelContractHeader)) {
-    return;
-  }
-  const auto *c = static_cast<const ChannelContractHeader *>(region_data);
   const size_t tlen = ::strlen(topic);
   const size_t copy_len = tlen > kMaxTopicLength ? kMaxTopicLength : tlen;
   ::memcpy(out->topic, topic, copy_len);
@@ -216,84 +200,11 @@ void FillTopicInfoFromRegion(const char *topic, const void *region_data,
   out->type_hash = c->type_hash;
   out->payload_size = c->payload_size;
   out->queue_depth = c->queue_depth;
-  ChannelLiveCounters cnt{};
-  if (ReadChannelLiveCounters(region_data, region_size, &cnt)) {
-    out->active_pubs = cnt.active_pubs;
-    out->active_subs = cnt.active_subs;
-  }
+  out->active_pubs = h->active_pubs.load(std::memory_order_acquire);
+  out->active_subs = h->active_subs.load(std::memory_order_acquire);
   out->is_shm = is_shm;
 }
 
-#if UMX_ENABLE_SHM
-umx_err InitShmInlineCb(void *addr, size_t size, bool was_abandoned,
-                        void *ctx) noexcept {
-  const auto *cfg = static_cast<const InlineRingConfig *>(ctx);
-  InlineRing r;
-  return r.Init(RegionView{static_cast<uint8_t *>(addr), size}, *cfg,
-                was_abandoned);
-}
-
-umx_err VerifyShmInlineCb(const void *addr, size_t size, void *ctx) noexcept {
-  const auto *cfg = static_cast<const InlineRingConfig *>(ctx);
-  InlineRing r;
-  return r.Attach(
-      RegionView{const_cast<uint8_t *>(static_cast<const uint8_t *>(addr)),
-                 size},
-      *cfg);
-}
-
-umx_err InitShmZcCb(void *addr, size_t size, bool was_abandoned,
-                    void *ctx) noexcept {
-  const auto *cfg = static_cast<const ZeroCopyRingConfig *>(ctx);
-  ZeroCopyRing r;
-  return r.Init(RegionView{static_cast<uint8_t *>(addr), size}, *cfg,
-                was_abandoned);
-}
-
-umx_err VerifyShmZcCb(const void *addr, size_t size, void *ctx) noexcept {
-  const auto *cfg = static_cast<const ZeroCopyRingConfig *>(ctx);
-  ZeroCopyRing r;
-  return r.Attach(
-      RegionView{const_cast<uint8_t *>(static_cast<const uint8_t *>(addr)),
-                 size},
-      *cfg);
-}
-
-umx_err InitShmFramePoolCb(void *addr, size_t size, bool was_abandoned,
-                           void *ctx) noexcept {
-  const auto *cfg = static_cast<const FramePoolConfig *>(ctx);
-  FramePool p;
-  return p.Init(RegionView{static_cast<uint8_t *>(addr), size}, *cfg,
-                was_abandoned);
-}
-
-umx_err VerifyShmFramePoolCb(const void *addr, size_t size, void *ctx) noexcept {
-  const auto *cfg = static_cast<const FramePoolConfig *>(ctx);
-  FramePool p;
-  return p.Attach(
-      RegionView{const_cast<uint8_t *>(static_cast<const uint8_t *>(addr)),
-                 size},
-      *cfg);
-}
-
-umx_err VerifyAnyExistingHeaderCb(const void *addr, size_t size,
-                                  void * /*ctx*/) noexcept {
-  if (!addr || size < sizeof(ChannelContractHeader) + sizeof(ChannelHotHeader)) {
-    return UMX_ERR_CORRUPTED;
-  }
-  const auto *c = static_cast<const ChannelContractHeader *>(addr);
-  const auto *h = reinterpret_cast<const ChannelHotHeader *>(
-      static_cast<const uint8_t *>(addr) + sizeof(ChannelContractHeader));
-  if (h->ready_flag.load(std::memory_order_acquire) != 1u ||
-      c->magic != kChannelMagic) {
-    return UMX_ERR_CORRUPTED;
-  }
-  if (c->protocol_version != kChannelProtocolVersion) {
-    return UMX_ERR_VERSION_MISMATCH;
-  }
-  return UMX_OK;
-}
-#endif
 
 }  // namespace
 
@@ -652,10 +563,12 @@ const ChannelContractHeader *RawSubscriber::contract() const noexcept {
 TopicInfo RawSubscriber::Info() const noexcept {
   TopicInfo info{};
   if (!valid()) return info;
-  const RegionView rv = backing_->region_view();
-  if (rv.valid()) {
-    FillTopicInfoFromRegion(backing_->topic, rv.data, rv.size, backing_->is_shm,
-                            &info);
+  const ChannelContractHeader *c = contract();
+  const ChannelHotHeader *h =
+      (mode_ == ChannelMode::kInline) ? backing_->inline_ring.hot()
+                                      : backing_->zc_ring.hot();
+  if (c && h) {
+    FillTopicInfoFromHeaders(backing_->topic, c, h, backing_->is_shm, &info);
   }
   return info;
 }
@@ -800,11 +713,6 @@ struct Node::PinnedListNode {
 Node::Node(const NodeOptions &opts) noexcept
     : source_id_(opts.source_id), shm_file_mode_(opts.shm_file_mode) {
   const char *dom = opts.domain;
-#if UMX_ENABLE_SHM
-  if (!dom || dom[0] == '\0') {
-    dom = ::getenv("UMX_DOMAIN");
-  }
-#endif
   if (!dom || dom[0] == '\0') {
     dom = "default";
   }
@@ -815,16 +723,6 @@ Node::Node(const NodeOptions &opts) noexcept
   const size_t dlen = ::strlen(dom);
   ::memcpy(domain_, dom, dlen + 1u);
 
-#if UMX_ENABLE_SHM
-  if (opts.shm_dir && opts.shm_dir[0] != '\0') {
-    const size_t slen = ::strlen(opts.shm_dir);
-    if (slen >= sizeof(shm_dir_)) {
-      err_ = UMX_ERR_INVALID;
-      return;
-    }
-    ::memcpy(shm_dir_, opts.shm_dir, slen + 1u);
-  }
-#endif
   err_ = UMX_OK;
 }
 
@@ -849,9 +747,6 @@ Node::Node(Node &&other) noexcept
       pinned_head_(other.pinned_head_),
       err_(other.err_) {
   ::memcpy(domain_, other.domain_, sizeof(domain_));
-#if UMX_ENABLE_SHM
-  ::memcpy(shm_dir_, other.shm_dir_, sizeof(shm_dir_));
-#endif
   other.pinned_head_ = nullptr;
   other.err_ = UMX_ERR_INVALID;
 }
@@ -872,28 +767,12 @@ Node &Node::operator=(Node &&other) noexcept {
       cur = nxt;
     }
     ::memcpy(domain_, other.domain_, sizeof(domain_));
-#if UMX_ENABLE_SHM
-    ::memcpy(shm_dir_, other.shm_dir_, sizeof(shm_dir_));
-#endif
     source_id_ = other.source_id_;
     shm_file_mode_ = other.shm_file_mode_;
     err_ = other.err_;
     other.err_ = UMX_ERR_INVALID;
   }
   return *this;
-}
-
-ShmOpenOptions Node::MakeShmOptions() const noexcept {
-  ShmOpenOptions opts{};
-#if UMX_ENABLE_SHM
-  opts.base_dir = (shm_dir_[0] != '\0') ? shm_dir_ : nullptr;
-#else
-  opts.base_dir = nullptr;
-#endif
-  opts.domain = domain_;
-  opts.file_mode = shm_file_mode_;
-  opts.recreate_if_abandoned_size_mismatch = true;
-  return opts;
 }
 
 void Node::TrackPinnedBacking(detail::ChannelBacking *b) noexcept {
@@ -967,36 +846,7 @@ umx_err Node::OpenOrCreateInlineBacking(const char *path,
     }
   }
 
-#if UMX_ENABLE_SHM
-  const size_t req = InlineRing::RequiredBytes(cfg);
-  if (req == 0u) return UMX_ERR_INVALID;
-
-  auto *b = pal::New<detail::ChannelBacking>();
-  if (!b) return UMX_ERR_NO_MEM;
-
-  InlineRingConfig mut_cfg = cfg;
-  const umx_err orc = b->shm_reg.OpenOrCreate(
-      path, req, MakeShmOptions(), &InitShmInlineCb, &VerifyShmInlineCb,
-      &mut_cfg);
-  if (orc != UMX_OK) {
-    pal::Delete(b);
-    return orc;
-  }
-  const umx_err arc = b->inline_ring.Attach(b->shm_reg.view(), cfg);
-  if (arc != UMX_OK) {
-    pal::Delete(b);
-    return arc;
-  }
-  b->mode = ChannelMode::kInline;
-  b->is_shm = true;
-  ::memcpy(b->domain, domain_, sizeof(b->domain));
-  const size_t plen = ::strlen(path);
-  ::memcpy(b->topic, path, plen + 1u);
-  *out = b;
-  return UMX_OK;
-#else
   return UMX_ERR_UNSUPPORTED;
-#endif
 }
 
 umx_err Node::OpenOrCreateZeroCopyBacking(
@@ -1052,35 +902,7 @@ umx_err Node::OpenOrCreateZeroCopyBacking(
     }
   }
 
-#if UMX_ENABLE_SHM
-  const size_t req = ZeroCopyRing::RequiredBytes(cfg);
-  if (req == 0u) return UMX_ERR_INVALID;
-
-  auto *b = pal::New<detail::ChannelBacking>();
-  if (!b) return UMX_ERR_NO_MEM;
-
-  ZeroCopyRingConfig mut_cfg = cfg;
-  const umx_err orc = b->shm_reg.OpenOrCreate(
-      path, req, MakeShmOptions(), &InitShmZcCb, &VerifyShmZcCb, &mut_cfg);
-  if (orc != UMX_OK) {
-    pal::Delete(b);
-    return orc;
-  }
-  const umx_err arc = b->zc_ring.Attach(b->shm_reg.view(), cfg);
-  if (arc != UMX_OK) {
-    pal::Delete(b);
-    return arc;
-  }
-  b->mode = ChannelMode::kZeroCopy;
-  b->is_shm = true;
-  ::memcpy(b->domain, domain_, sizeof(b->domain));
-  const size_t plen = ::strlen(path);
-  ::memcpy(b->topic, path, plen + 1u);
-  *out = b;
-  return UMX_OK;
-#else
   return UMX_ERR_UNSUPPORTED;
-#endif
 }
 
 umx_err Node::OpenOrCreateFramePoolBacking(
@@ -1136,36 +958,7 @@ umx_err Node::OpenOrCreateFramePoolBacking(
     }
   }
 
-#if UMX_ENABLE_SHM
-  const size_t req = FramePool::RequiredBytes(cfg);
-  if (req == 0u) return UMX_ERR_INVALID;
-
-  auto *b = pal::New<detail::ChannelBacking>();
-  if (!b) return UMX_ERR_NO_MEM;
-
-  FramePoolConfig mut_cfg = cfg;
-  const umx_err orc = b->shm_reg.OpenOrCreate(
-      path, req, MakeShmOptions(), &InitShmFramePoolCb, &VerifyShmFramePoolCb,
-      &mut_cfg);
-  if (orc != UMX_OK) {
-    pal::Delete(b);
-    return orc;
-  }
-  const umx_err arc = b->frame_pool.Attach(b->shm_reg.view(), cfg);
-  if (arc != UMX_OK) {
-    pal::Delete(b);
-    return arc;
-  }
-  b->mode = ChannelMode::kFramePool;
-  b->is_shm = true;
-  ::memcpy(b->domain, domain_, sizeof(b->domain));
-  const size_t plen = ::strlen(path);
-  ::memcpy(b->topic, path, plen + 1u);
-  *out = b;
-  return UMX_OK;
-#else
   return UMX_ERR_UNSUPPORTED;
-#endif
 }
 
 umx_err Node::OpenExistingBacking(const char *path,
@@ -1185,58 +978,7 @@ umx_err Node::OpenExistingBacking(const char *path,
     }
   }
 
-#if UMX_ENABLE_SHM
-  auto *b = pal::New<detail::ChannelBacking>();
-  if (!b) return UMX_ERR_NO_MEM;
-
-  const umx_err orc = b->shm_reg.OpenExisting(
-      path, MakeShmOptions(), &VerifyAnyExistingHeaderCb, nullptr,
-      /*read_only=*/false);
-  if (orc != UMX_OK) {
-    pal::Delete(b);
-    return orc;
-  }
-
-  const auto *c =
-      reinterpret_cast<const ChannelContractHeader *>(b->shm_reg.data());
-  if (c->channel_mode == static_cast<uint8_t>(ChannelMode::kInline)) {
-    InlineRingConfig wild{};
-    wild.type_hash = 0u;
-    wild.payload_size = c->payload_size;
-    wild.payload_align = c->payload_align;
-    wild.queue_depth = 0u;  // Wildcard QoS
-    const umx_err arc = b->inline_ring.Attach(b->shm_reg.view(), wild);
-    if (arc != UMX_OK) {
-      pal::Delete(b);
-      return arc;
-    }
-    b->mode = ChannelMode::kInline;
-  } else if (c->channel_mode == static_cast<uint8_t>(ChannelMode::kZeroCopy)) {
-    ZeroCopyRingConfig wild{};
-    wild.type_hash = 0u;
-    wild.max_payload_size = 0u;
-    wild.payload_align = 4u;
-    wild.queue_depth = 0u;  // Wildcard QoS
-    const umx_err arc = b->zc_ring.Attach(b->shm_reg.view(), wild);
-    if (arc != UMX_OK) {
-      pal::Delete(b);
-      return arc;
-    }
-    b->mode = ChannelMode::kZeroCopy;
-  } else {
-    pal::Delete(b);
-    return UMX_ERR_CORRUPTED;
-  }
-
-  b->is_shm = true;
-  ::memcpy(b->domain, domain_, sizeof(b->domain));
-  const size_t plen = ::strlen(path);
-  ::memcpy(b->topic, path, plen + 1u);
-  *out = b;
-  return UMX_OK;
-#else
   return UMX_ERR_NOT_FOUND;
-#endif
 }
 
 BytesPublisher Node::AdvertiseBytes(const char *path, BytesTopicQos qos,
@@ -1905,10 +1647,16 @@ umx_err Node::ListTopics(const char *prefix, TopicListCallback cb,
            cur != nullptr && snap_count < matches; cur = cur->next) {
         if (::strcmp(cur->domain, domain_) == 0 &&
             MatchesTopicPrefix(cur->topic, prefix)) {
-          const RegionView rv = cur->region_view();
-          if (rv.valid()) {
-            FillTopicInfoFromRegion(cur->topic, rv.data, rv.size, false,
-                                    &snap[snap_count++]);
+          const ChannelContractHeader *c = detail::BackingContract(cur);
+          const ChannelHotHeader *h =
+              (cur->mode == ChannelMode::kInline)
+                  ? cur->inline_ring.hot()
+                  : ((cur->mode == ChannelMode::kFramePool)
+                         ? cur->frame_pool.hot()
+                         : cur->zc_ring.hot());
+          if (c && h) {
+            FillTopicInfoFromHeaders(cur->topic, c, h, false,
+                                     &snap[snap_count++]);
           }
         }
       }
@@ -1924,49 +1672,6 @@ umx_err Node::ListTopics(const char *prefix, TopicListCallback cb,
   }
   (void)keep_going;
 
-#if UMX_ENABLE_SHM
-  if (keep_going) {
-    const ShmOpenOptions sopts = MakeShmOptions();
-    char dir_path[kMaxShmPathLength];
-    if (ShmRegion::ResolveDomainDir(sopts, dir_path, sizeof(dir_path)) ==
-        UMX_OK) {
-      DIR *dir = ::opendir(dir_path);
-      if (dir) {
-        struct dirent *ent = nullptr;
-        while (keep_going && (ent = ::readdir(dir)) != nullptr) {
-          char topic_buf[kMaxTopicLength + 1u];
-          if (!DecodeTopicFilename(ent->d_name, topic_buf, sizeof(topic_buf))) {
-            continue;
-          }
-          if (!MatchesTopicPrefix(topic_buf, prefix)) {
-            continue;
-          }
-          bool dup = false;
-          for (size_t i = 0u; i < snap_count; ++i) {
-            if (::strcmp(snap[i].topic, topic_buf) == 0) {
-              dup = true;
-              break;
-            }
-          }
-          if (dup) continue;
-
-          ShmRegion probe;
-          if (probe.OpenExisting(topic_buf, sopts, &VerifyAnyExistingHeaderCb,
-                                 nullptr, /*read_only=*/true) == UMX_OK) {
-            TopicInfo info{};
-            FillTopicInfoFromRegion(topic_buf, probe.data(), probe.size(),
-                                    /*is_shm=*/true, &info);
-            probe.Close();
-            if (!cb(&info, ctx)) {
-              keep_going = false;
-            }
-          }
-        }
-        ::closedir(dir);
-      }
-    }
-  }
-#endif
 
   if (snap) {
     pal::FreeAligned(snap);
@@ -1976,7 +1681,8 @@ umx_err Node::ListTopics(const char *prefix, TopicListCallback cb,
 
 umx_err Node::UnlinkTopic(const char *path) const noexcept {
   if (!valid()) return err_;
-  return ShmRegion::UnlinkTopic(path, MakeShmOptions());
+  (void)path;
+  return UMX_ERR_UNSUPPORTED;
 }
 
 }  // namespace umx

@@ -28,9 +28,6 @@ struct EasyRuntime {
 
   bool has_custom_opts{false};
   char custom_domain[kMaxDomainLength + 1u]{};
-#if UMX_ENABLE_SHM
-  char custom_shm_dir[kMaxShmPathLength]{};
-#endif
   uint32_t custom_source_id{0u};
   uint32_t custom_shm_mode{0600u};
 
@@ -63,9 +60,6 @@ struct EasyRuntime {
     NodeOptions opts{};
     if (has_custom_opts) {
       if (custom_domain[0] != '\0') opts.domain = custom_domain;
-#if UMX_ENABLE_SHM
-      if (custom_shm_dir[0] != '\0') opts.shm_dir = custom_shm_dir;
-#endif
       opts.source_id = custom_source_id;
       opts.shm_file_mode = custom_shm_mode;
     }
@@ -77,12 +71,6 @@ struct EasyRuntime {
       return err;
     }
     node = n;
-#if UMX_ENABLE_SHM
-    if (!atexit_registered) {
-      atexit_registered = true;
-      ::atexit(&easy::Shutdown);
-    }
-#endif
     return UMX_OK;
   }
 
@@ -134,14 +122,6 @@ umx_err Configure(const NodeOptions &opts) noexcept {
     const size_t len = ::strlen(opts.domain);
     ::memcpy(g_easy.custom_domain, opts.domain, len + 1u);
   }
-#if UMX_ENABLE_SHM
-  g_easy.custom_shm_dir[0] = '\0';
-  if (opts.shm_dir && opts.shm_dir[0] != '\0') {
-    const size_t len = ::strlen(opts.shm_dir);
-    if (len >= sizeof(g_easy.custom_shm_dir)) return UMX_ERR_INVALID;
-    ::memcpy(g_easy.custom_shm_dir, opts.shm_dir, len + 1u);
-  }
-#endif
   g_easy.custom_source_id = opts.source_id;
   g_easy.custom_shm_mode =
       (opts.shm_file_mode != 0u) ? opts.shm_file_mode : 0600u;

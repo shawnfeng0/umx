@@ -758,24 +758,6 @@ TEST(UmxV02Step2Test, InlineStrictSubscriberCrashReclaimOwner) {
   // Cleanly detach dead_sub (Close() must be idempotent after ReclaimOwner).
   dead_sub.Close();
 
-#if UMX_ENABLE_SHM
-  // On Scope::kMachine, a dead remote OS PID is auto-reclaimed transparently on
-  // publish when the strict subscriber would otherwise stall the ring!
-  cfg.scope = umx::Scope::kMachine;
-  ASSERT_EQ(ring.Init(reg.view(), cfg), UMX_OK);
-  ASSERT_EQ(pub.Bind(ring, 1u), UMX_OK);
-  umx::InlineReader dead_remote;
-  opts.owner_id = 4194300u;  // Non-existent PID => ESRCH
-  ASSERT_EQ(dead_remote.Bind(ring, opts), UMX_OK);
-  for (uint32_t i = 0; i < 4u; ++i) {
-    KafkaMsg m{i, i};
-    ASSERT_EQ(pub.Publish(&m), UMX_OK);
-  }
-  // 5th publish detects dead PID 4194300 via ESRCH, reclaims it, and succeeds!
-  ASSERT_EQ(pub.Publish(&m4), UMX_OK);
-  EXPECT_EQ(ring.SubscriberCount(), 0u);
-  dead_remote.Close();
-#endif
 }
 
 }  // namespace

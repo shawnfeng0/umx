@@ -25,11 +25,7 @@ namespace umx {
 constexpr uint32_t kChannelMagic = 0x43584D55u;  // "UMXC" little-endian
 constexpr uint16_t kChannelProtocolVersion = 2u;
 constexpr size_t kMaxTrackedConsumers = 16u;
-#if defined(UMX_ENABLE_SHM) && UMX_ENABLE_SHM
-constexpr size_t kDefaultTrackedConsumers = 16u;
-#else
 constexpr size_t kDefaultTrackedConsumers = 8u;
-#endif
 constexpr size_t kMaxRejectNewSubscribers = kDefaultTrackedConsumers;
 
 enum class ChannelMode : uint8_t {
@@ -67,7 +63,7 @@ struct SampleMeta {
 // Region 1: Immutable Contract Header (Offset 0, exactly 128 bytes)
 // ============================================================================
 
-struct alignas(64) ChannelContractHeader {
+struct alignas(128) ChannelContractHeader {
   uint32_t magic;                  // +0:  kChannelMagic ("UMXC")
   uint16_t protocol_version;       // +4:  kChannelProtocolVersion
   uint16_t capability_flags;       // +6:  feature bitmask
@@ -100,7 +96,7 @@ static_assert(sizeof(ChannelContractHeader) == 128,
 // Region 2: Dynamic Hot Header (Offset 128, exactly 128 bytes, all 32-bit atomics)
 // ============================================================================
 
-struct alignas(64) ChannelHotHeader {
+struct alignas(128) ChannelHotHeader {
   std::atomic<uint32_t> ready_flag;           // +0:  1 once contract & ring are initialized
   std::atomic<uint32_t> epoch;                // +4:  incremented on abandoned SHM takeover
   std::atomic<uint32_t> write_seq;            // +8:  next sequence claimed by writers
@@ -180,30 +176,6 @@ inline constexpr bool SeqAfter(uint32_t a, uint32_t b) noexcept {
   return SeqDiff(a, b) > 0u && SeqDiff(a, b) < kSeqHalf;
 }
 
-/// Compact 24-byte trivial POD per-sample metadata stored inside `zeroring` SHM engines.
-struct alignas(8) UmxZrMeta {
-  uint64_t published_ns;
-  uint64_t stamp_ns;
-  uint32_t source_id;
-  uint16_t flags;
-  uint16_t reserved;
-};
-
-static_assert(sizeof(UmxZrMeta) == 24, "UmxZrMeta must be 24 bytes");
-
 }  // namespace detail
-
-/// Live runtime counters queried non-intrusively from a formatted UMX channel region.
-struct ChannelLiveCounters {
-  uint32_t epoch{0};
-  uint32_t active_pubs{0};
-  uint32_t active_subs{0};
-  uint32_t published_count{0};
-  uint32_t waiters{0};
-};
-
-/// Read authoritative live counters from the embedded `zeroring` engine + hot header.
-bool ReadChannelLiveCounters(const void *region_data, size_t region_size,
-                             ChannelLiveCounters *out) noexcept;
 
 }  // namespace umx

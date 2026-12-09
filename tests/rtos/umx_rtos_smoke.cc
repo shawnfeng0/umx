@@ -278,12 +278,7 @@ void TestRegionsOnMcu() {
   UMX_RTOS_CHECK(umx::EncodeTopicFilename("/sensor/imu/0", enc, sizeof(enc)));
   UMX_RTOS_CHECK(umx::DecodeTopicFilename(enc, dec, sizeof(dec)));
   UMX_RTOS_CHECK(std::strcmp(dec, "/sensor/imu/0") == 0);
-
-  umx::ShmRegion shm;
-  UMX_RTOS_CHECK(shm.OpenOrCreate("/sensor/imu/0", 256, umx::ShmOpenOptions{},
-                                  nullptr, nullptr, nullptr) ==
-                 UMX_ERR_UNSUPPORTED);
-  std::printf("[PASS] 6/12 umx StaticRegion, HeapRegion & SHM=OFF stub\n");
+  std::printf("[PASS] 6/12 umx StaticRegion & HeapRegion\n");
 }
 
 // 7. InlineRing zero-heap StaticRegion pub/sub + Loan + RejectNew on Cortex-M3

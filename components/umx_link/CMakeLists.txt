@@ -3,7 +3,7 @@ set(UMX_LINK_SOURCES
     src/bridge.cc
 )
 
-if (UMX_ENABLE_SHM)
+if (UNIX)
     list(APPEND UMX_LINK_SOURCES src/posix_transports.cc)
 endif ()
 
@@ -18,7 +18,7 @@ target_compile_options(umx_link
         $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>
         -Wall -Wextra -Wshadow
 )
-if (UMX_ENABLE_SHM)
+if (UNIX)
     target_compile_definitions(umx_link PUBLIC UMX_LINK_ENABLE_POSIX=1)
 else ()
     target_compile_definitions(umx_link PUBLIC UMX_LINK_ENABLE_POSIX=0)

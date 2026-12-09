@@ -6,19 +6,6 @@
 
 #include <umx_pal/pal.h>
 
-#if UMX_ENABLE_SHM
-#include <errno.h>
-#include <limits.h>
-#include <time.h>
-#include <unistd.h>
-#if defined(__linux__)
-#include <linux/futex.h>
-#include <sys/syscall.h>
-#elif defined(__APPLE__)
-#include <os/clock.h>
-#include <os/os_sync_wait_on_address.h>
-#endif
-#endif
 
 #if defined(__SANITIZE_THREAD__)
 #define UMX_TSAN_ACTIVE 1
@@ -38,9 +25,7 @@ constexpr uint64_t kSimClockSliceNs = 1ULL * pal::kNsPerMs;
 // Portable Zero-Heap Intra-Process Parking Table (MCU/RTOS + Multi-Any Hub)
 // ============================================================================
 
-#if !(UMX_ENABLE_SHM && (defined(__linux__) || defined(__APPLE__)))
 #define UMX_WAKE_USE_INTRA_BUCKETS 1
-#endif
 
 #if defined(UMX_WAKE_USE_INTRA_BUCKETS)
 constexpr size_t kWakeBucketCount = 4u;
@@ -147,102 +132,6 @@ enum class KernelWaitStatus : uint8_t {
   kInterrupted = 2,
 };
 
-#if UMX_ENABLE_SHM && defined(__linux__)
-
-struct timespec RealMonotonicDeadlineTs(uint64_t rel_ns) noexcept {
-  struct timespec ts {};
-  ::clock_gettime(CLOCK_MONOTONIC, &ts);
-  const uint64_t sec_add = rel_ns / pal::kNsPerSec;
-  const uint64_t nsec_add = rel_ns % pal::kNsPerSec;
-  ts.tv_sec += static_cast<time_t>(sec_add);
-  ts.tv_nsec += static_cast<long>(nsec_add);
-  if (ts.tv_nsec >= static_cast<long>(pal::kNsPerSec)) {
-    ts.tv_sec += 1;
-    ts.tv_nsec -= static_cast<long>(pal::kNsPerSec);
-  }
-  return ts;
-}
-
-void KernelWakeAll(std::atomic<uint32_t> *bell, bool shared) noexcept {
-  const int op = shared ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE;
-  (void)::syscall(SYS_futex, reinterpret_cast<uint32_t *>(bell), op, INT_MAX,
-                  nullptr, nullptr, 0);
-}
-
-KernelWaitStatus KernelWaitSingle(std::atomic<uint32_t> *bell, uint32_t expected,
-                                  bool shared, bool infinite,
-                                  uint64_t rel_ns) noexcept {
-  const int op = shared ? FUTEX_WAIT_BITSET : FUTEX_WAIT_BITSET_PRIVATE;
-  struct timespec abs_ts {};
-  const struct timespec *ts_ptr = nullptr;
-  if (!infinite) {
-    if (rel_ns == 0u) {
-      return KernelWaitStatus::kTimedOut;
-    }
-    abs_ts = RealMonotonicDeadlineTs(rel_ns);
-    ts_ptr = &abs_ts;
-  }
-  const long rc = ::syscall(SYS_futex, reinterpret_cast<uint32_t *>(bell), op,
-                            expected, ts_ptr, nullptr, FUTEX_BITSET_MATCH_ANY);
-  if (rc == 0) {
-    return KernelWaitStatus::kWokenOrChanged;
-  }
-  const int e = errno;
-  if (e == ETIMEDOUT) {
-    return KernelWaitStatus::kTimedOut;
-  }
-  if (e == EINTR) {
-    return KernelWaitStatus::kInterrupted;
-  }
-  // EAGAIN (value already changed) or transient error: re-evaluate predicate.
-  return KernelWaitStatus::kWokenOrChanged;
-}
-
-#if defined(SYS_futex_waitv) && defined(FUTEX_WAITV_MAX) && defined(FUTEX_32)
-#define UMX_HAS_LINUX_FUTEX_WAITV 1
-#endif
-
-#elif UMX_ENABLE_SHM && defined(__APPLE__)
-
-void KernelWakeAll(std::atomic<uint32_t> *bell, bool shared) noexcept {
-  const os_sync_wake_by_address_flags_t flags =
-      shared ? OS_SYNC_WAKE_BY_ADDRESS_SHARED : OS_SYNC_WAKE_BY_ADDRESS_NONE;
-  (void)::os_sync_wake_by_address_all(reinterpret_cast<void *>(bell),
-                                      sizeof(uint32_t), flags);
-}
-
-KernelWaitStatus KernelWaitSingle(std::atomic<uint32_t> *bell, uint32_t expected,
-                                  bool shared, bool infinite,
-                                  uint64_t rel_ns) noexcept {
-  const os_sync_wait_on_address_flags_t flags =
-      shared ? OS_SYNC_WAIT_ON_ADDRESS_SHARED : OS_SYNC_WAIT_ON_ADDRESS_NONE;
-  int rc = 0;
-  if (infinite) {
-    rc = ::os_sync_wait_on_address(reinterpret_cast<void *>(bell),
-                                   static_cast<uint64_t>(expected),
-                                   sizeof(uint32_t), flags);
-  } else {
-    if (rel_ns == 0u) {
-      return KernelWaitStatus::kTimedOut;
-    }
-    rc = ::os_sync_wait_on_address_with_timeout(
-        reinterpret_cast<void *>(bell), static_cast<uint64_t>(expected),
-        sizeof(uint32_t), flags, OS_CLOCK_MACH_ABSOLUTE_TIME, rel_ns);
-  }
-  if (rc >= 0) {
-    return KernelWaitStatus::kWokenOrChanged;
-  }
-  const int e = errno;
-  if (e == ETIMEDOUT) {
-    return KernelWaitStatus::kTimedOut;
-  }
-  if (e == EINTR) {
-    return KernelWaitStatus::kInterrupted;
-  }
-  return KernelWaitStatus::kWokenOrChanged;
-}
-
-#else
 
 void KernelWakeAll(std::atomic<uint32_t> *bell, bool /*shared*/) noexcept {
   WakeBucket &b = g_intra_wake.BucketFor(bell);
@@ -274,7 +163,6 @@ KernelWaitStatus KernelWaitSingle(std::atomic<uint32_t> *bell, uint32_t expected
   return ok ? KernelWaitStatus::kWokenOrChanged : KernelWaitStatus::kTimedOut;
 }
 
-#endif
 
 struct SingleWaiterGuard {
   ChannelHotHeader *hot;
@@ -593,14 +481,6 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
   // - Multi-SHM on platforms without futex_waitv (e.g. macOS): adaptive micro-sleep
   //   (respects EINTR & zero hidden threads).
   bool any_cross_proc = false;
-#if UMX_ENABLE_SHM
-  for (size_t i = 0; i < count; ++i) {
-    if (items[i].shared) {
-      any_cross_proc = true;
-      break;
-    }
-  }
-#endif
 
   if (!any_cross_proc) {
     AnyWaiterNode waiter_node{};
@@ -645,47 +525,7 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
     }
   }
 
-#if UMX_ENABLE_SHM
-  // Cross-process multi-SHM fallback (macOS / Linux < 5.16): zero hidden threads,
-  // adaptive micro-sleep (100 us .. 1 ms) with EINTR signal responsiveness.
-  MultiWaiterGuard guard(items, count, nullptr);
-  uint64_t backoff_ns = 100ULL * 1000ULL;  // 100 us
-  constexpr uint64_t kMaxBackoffNs = 1ULL * pal::kNsPerMs;
-  for (;;) {
-    if (CheckAnyReady(items, count, out_ready_idx)) {
-      return UMX_OK;
-    }
-    if (cancel && cancel->load(std::memory_order_acquire)) {
-      return UMX_ERR_CANCELED;
-    }
-    uint64_t sleep_ns = backoff_ns;
-    if (!infinite) {
-      const uint64_t now_ns = pal::MonotonicTimeNs();
-      if (now_ns >= deadline_ns) {
-        return CheckAnyReady(items, count, out_ready_idx) ? UMX_OK
-                                                          : UMX_ERR_TIMEOUT;
-      }
-      const uint64_t rem_ns = deadline_ns - now_ns;
-      if (rem_ns < sleep_ns) {
-        sleep_ns = rem_ns;
-      }
-    }
-    struct timespec req {};
-    req.tv_sec = static_cast<time_t>(sleep_ns / pal::kNsPerSec);
-    req.tv_nsec = static_cast<long>(sleep_ns % pal::kNsPerSec);
-    if (::nanosleep(&req, nullptr) == -1 && errno == EINTR) {
-      return UMX_ERR_CANCELED;
-    }
-    if (backoff_ns < kMaxBackoffNs) {
-      backoff_ns *= 2u;
-      if (backoff_ns > kMaxBackoffNs) {
-        backoff_ns = kMaxBackoffNs;
-      }
-    }
-  }
-#else
   return UMX_ERR_UNSUPPORTED;
-#endif
 }
 
 }  // namespace umx

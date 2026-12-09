@@ -1137,14 +1137,9 @@ class Node {
     return Subscriber<T>(backing, static_cast<InlineReader &&>(reader));
   }
 
-  ShmOpenOptions MakeShmOptions() const noexcept;
-
   struct PinnedListNode;
 
   char domain_[kMaxDomainLength + 1u]{};
-#if UMX_ENABLE_SHM
-  char shm_dir_[kMaxShmPathLength]{};
-#endif
   uint32_t source_id_{0u};
   uint32_t shm_file_mode_{0600u};
   PinnedListNode *pinned_head_{nullptr};

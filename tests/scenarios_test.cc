@@ -32,21 +32,13 @@
 #include <thread>
 #include <vector>
 
-#if UMX_ENABLE_SHM
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 namespace {
 
 std::string UniqueScenarioDomain(const char *tag) {
   static std::atomic<uint32_t> counter{0};
   char buf[96];
-#if UMX_ENABLE_SHM
-  const unsigned pid = static_cast<unsigned>(::getpid());
-#else
   const unsigned pid = 1u;
-#endif
   std::snprintf(buf, sizeof(buf), "umx_scen_%s_%u_%u", tag, pid,
                 static_cast<unsigned>(counter.fetch_add(1u)));
   return std::string(buf);
@@ -816,67 +808,6 @@ TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkResyncAndShm) {
   EXPECT_EQ(decoded_late[2], 17u);
   EXPECT_TRUE(saw_eos);
 
-#if UMX_ENABLE_SHM
-  // Cross-process SHM video stream playback verification
-  const std::string shm_dom = UniqueScenarioDomain("video_shm");
-  umx::NodeOptions shm_opts{};
-  shm_opts.domain = shm_dom.c_str();
-  umx::BytesTopicQos shm_qos{};
-  shm_qos.arena_bytes = 128u * 1024u;
-  shm_qos.queue_depth = 16u;
-  shm_qos.max_subscribers = 4u;
-  shm_qos.overflow = umx::OverflowPolicy::kRejectNew;
-  shm_qos.durability = umx::Durability::kTransientLocal;
-  shm_qos.scope = umx::Scope::kMachine;
-
-  umx::BytesTopic shm_topic("/video/shm/h264", shm_qos);
-  umx::Node parent_node(shm_opts);
-  auto shm_pub = parent_node.AdvertiseBytes(shm_topic);
-  ASSERT_TRUE(shm_pub.valid());
-
-  // Publish IDR + 2 P-frames + EOS into SHM
-  const uint32_t sizes[4] = {12u * 1024u, 768u, 1024u, 256u};
-  const uint16_t flags[4] = {UMX_FLAG_KEYFRAME, 0u, 0u, UMX_FLAG_EOS};
-  for (uint32_t i = 0u; i < 4u; ++i) {
-    auto loan = shm_pub.LoanBytes(20u * 1024u);
-    ASSERT_TRUE(loan.valid());
-    uint8_t *body = loan.bytes() + sizeof(VideoUnitMeta);
-    for (uint32_t j = 0u; j < sizes[i]; ++j) {
-      body[j] = static_cast<uint8_t>((i * 29u + j) & 0xFFu);
-    }
-    VideoUnitMeta m{i, SimpleVideoHash(body, sizes[i])};
-    std::memcpy(loan.bytes(), &m, sizeof(m));
-    ASSERT_EQ(loan.Send(static_cast<uint32_t>(sizeof(m)) + sizes[i],
-                        1000ULL * (i + 1u), flags[i]),
-              UMX_OK);
-  }
-
-  pid_t pid = ::fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    umx::Node child(shm_opts);
-    umx::SubscribeOptions sopts{};
-    sopts.start_pos = umx::StartPosition::kFromEarliest;
-    auto sub = child.SubscribeBytes(shm_topic, sopts);
-    if (!sub.valid()) _exit(10);
-    for (uint32_t i = 0u; i < 4u; ++i) {
-      umx::BytesView v;
-      if (sub.TryTakeView(&v) != UMX_OK) _exit(20 + static_cast<int>(i));
-      if (v.size() != sizeof(VideoUnitMeta) + sizes[i]) _exit(30);
-      if (v.meta().flags != flags[i]) _exit(31);
-      VideoUnitMeta m{};
-      std::memcpy(&m, v.bytes(), sizeof(m));
-      if (m.frame_no != i) _exit(32);
-      if (m.payload_crc != SimpleVideoHash(v.bytes() + sizeof(m), sizes[i]))
-        _exit(33);
-    }
-    _exit(0);
-  }
-  int status = 0;
-  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
-  EXPECT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
-#endif
 }
 
 // ============================================================================
@@ -1053,56 +984,6 @@ TEST(UmxScenarioTest, Scenario05LargeRawImageFramesZeroCopyNonBlockingAndShm) {
   EXPECT_GT(encoder_cnt.load(), 0u);
   EXPECT_GT(ai_cnt.load(), 0u);
 
-#if UMX_ENABLE_SHM
-  // Step 3: Cross-process SHM multi-MB 64B-aligned RAW image zero-copy
-  const std::string shm_dom = UniqueScenarioDomain("rawimg_shm");
-  umx::NodeOptions shm_opts{};
-  shm_opts.domain = shm_dom.c_str();
-  umx::FrameTopicQos shm_qos{};
-  shm_qos.frame_bytes = kRawFrameBytes;
-  shm_qos.slot_count = 4u;
-  shm_qos.payload_align = 64u;
-  shm_qos.durability = umx::Durability::kTransientLocal;
-  shm_qos.scope = umx::Scope::kMachine;
-
-  umx::FrameTopic shm_cam("/camera/shm/nv12_720p", shm_qos);
-  umx::Node parent_node(shm_opts);
-  auto shm_pub = parent_node.AdvertiseFrames(shm_cam);
-  ASSERT_TRUE(shm_pub.valid());
-
-  {
-    auto loan = shm_pub.LoanFrame();
-    ASSERT_TRUE(loan.valid());
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(loan.data()) % 64u, 0u);
-    uint32_t magic = 0x720D1234u;
-    std::memcpy(loan.bytes(), &magic, sizeof(magic));
-    loan.bytes()[kRawFrameBytes / 2u] = 0x55u;
-    loan.bytes()[kRawFrameBytes - 1u] = 0xEEu;
-    ASSERT_EQ(loan.SendFull(99999ULL, UMX_FLAG_KEYFRAME), UMX_OK);
-  }
-
-  pid_t pid = ::fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    umx::Node child(shm_opts);
-    auto sub = child.SubscribeFrames(shm_cam, umx::ConsumePolicy::kLatest);
-    if (!sub.valid()) _exit(10);
-    umx::FrameView v;
-    if (sub.TryTakeView(&v) != UMX_OK) _exit(11);
-    if ((reinterpret_cast<uintptr_t>(v.data()) % 64u) != 0u) _exit(12);
-    if (v.size() != kRawFrameBytes) _exit(13);
-    uint32_t magic = 0u;
-    std::memcpy(&magic, v.bytes(), sizeof(magic));
-    if (magic != 0x720D1234u) _exit(14);
-    if (v.bytes()[kRawFrameBytes / 2u] != 0x55u) _exit(15);
-    if (v.bytes()[kRawFrameBytes - 1u] != 0xEEu) _exit(16);
-    _exit(0);
-  }
-  int status = 0;
-  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
-  EXPECT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
-#endif
 }
 
 }  // namespace

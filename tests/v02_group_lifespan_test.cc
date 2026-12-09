@@ -14,11 +14,6 @@
 #include <thread>
 #include <vector>
 
-#if UMX_ENABLE_SHM
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -278,58 +273,6 @@ TEST(UmxV02Test, OnGroupBytesAndRawExportableFilter) {
   EXPECT_EQ(got_bytes, "jpeg0");
 
   // Raw group with exportable_only=true (requires SHM-backed or explicit Scope::kExportable).
-#if UMX_ENABLE_SHM
-  char dir_buf[128];
-  std::snprintf(dir_buf, sizeof(dir_buf), "/tmp/umx_v02_exp_%u",
-                static_cast<unsigned>(::getpid()));
-  ::mkdir(dir_buf, 0700);
-  struct DirCleanup {
-    std::string p;
-    ~DirCleanup() {
-      char cmd[256];
-      std::snprintf(cmd, sizeof(cmd), "rm -rf '%s'", p.c_str());
-      const int rc = std::system(cmd);
-      (void)rc;
-    }
-  } cleanup{dir_buf};
-
-  umx::NodeOptions shopts{};
-  shopts.domain = dom.c_str();
-  shopts.shm_dir = dir_buf;
-  umx::Node snode(shopts);
-  ASSERT_TRUE(snode);
-
-  umx::TopicQos mach_qos{};
-  mach_qos.scope = umx::Scope::kMachine;
-  mach_qos.queue_depth = 4u;
-  umx::TopicQos exp_qos = mach_qos;
-  exp_qos.scope = umx::Scope::kExportable;
-
-  auto p_local = snode.Advertise<SensorMsg>("/exp/local_only", mach_qos);
-  auto p_export = snode.Advertise<SensorMsg>("/exp/battery", exp_qos);
-  ASSERT_TRUE(p_local && p_export);
-  ASSERT_EQ(p_local.Publish(SensorMsg{1u, 11}), UMX_OK);
-  ASSERT_EQ(p_export.Publish(SensorMsg{2u, 85}), UMX_OK);
-
-  std::vector<std::string> exported_topics;
-  int32_t exported_val = 0;
-  auto h_raw = loop.OnGroupRawData(
-      snode, "/exp",
-      [&](const umx::TopicInfo &info, umx::RawSubscriber &rsub) {
-        SensorMsg m{};
-        if (rsub.TryTake(&m, sizeof(m)) == UMX_OK) {
-          exported_topics.emplace_back(info.topic);
-          exported_val = m.value;
-        }
-      },
-      gopts, /*exportable_only=*/true);
-  ASSERT_TRUE(h_raw);
-
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-  ASSERT_EQ(exported_topics.size(), 1u);
-  EXPECT_EQ(exported_topics[0], "/exp/battery");
-  EXPECT_EQ(exported_val, 85);
-#endif
 }
 
 // ============================================================================
@@ -409,86 +352,5 @@ TEST(UmxV02Test, OnGroupDataReentrantAndExternalAsyncRemove) {
 // 5. Cross-Process SHM Dynamic Group Discovery
 // ============================================================================
 
-#if UMX_ENABLE_SHM
-TEST(UmxV02Test, CrossProcessShmOnGroupDataHotDiscovery) {
-  char dir_buf[128];
-  std::snprintf(dir_buf, sizeof(dir_buf), "/tmp/umx_v02_xgrp_%u",
-                static_cast<unsigned>(::getpid()));
-  ::mkdir(dir_buf, 0700);
-  struct DirCleanup {
-    std::string p;
-    ~DirCleanup() {
-      char cmd[256];
-      std::snprintf(cmd, sizeof(cmd), "rm -rf '%s'", p.c_str());
-      const int rc = std::system(cmd);
-      (void)rc;
-    }
-  } cleanup{dir_buf};
-
-  const std::string dom = MakeUniqueDomain("xgrp");
-  umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
-  opts.shm_dir = dir_buf;
-
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kMachine;
-  qos.queue_depth = 4u;
-  qos.durability = umx::Durability::kTransientLocal;
-  const umx::TopicGroup<SensorMsg> kImu("/xgrp/imu", qos);
-
-  umx::Node parent(opts);
-  ASSERT_TRUE(parent);
-
-  umx::EventLoop loop;
-  std::map<std::string, int32_t> got;
-  umx::GroupWatchOptions gopts{};
-  gopts.poll_interval_ns = 15ULL * umx::pal::kNsPerMs;
-  auto gh = loop.OnGroupData(
-      parent, kImu,
-      [&](const char *key, const SensorMsg &m) { got[key] = m.value; }, gopts);
-  ASSERT_TRUE(gh);
-
-  int done_pipe[2] = {-1, -1};
-  ASSERT_EQ(::pipe(done_pipe), 0);
-
-  const pid_t pid = ::fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    ::close(done_pipe[1]);
-    umx::Node child(opts);
-    if (!child) _exit(1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    auto p0 = child.Advertise(kImu[0]);
-    auto p1 = child.Advertise(kImu[1]);
-    if (!p0 || !p1) _exit(2);
-    if (p0.Publish(SensorMsg{1u, 111}) != UMX_OK) _exit(3);
-    if (p1.Publish(SensorMsg{2u, 222}) != UMX_OK) _exit(4);
-    char ch = 0;
-    const ssize_t n = ::read(done_pipe[0], &ch, 1);
-    (void)n;
-    ::close(done_pipe[0]);
-    _exit(0);
-  }
-  ::close(done_pipe[0]);
-
-  const auto start = std::chrono::steady_clock::now();
-  while ((got.count("0") == 0u || got.count("1") == 0u) &&
-         std::chrono::steady_clock::now() - start < std::chrono::seconds(2)) {
-    (void)loop.RunOnce(200LL * static_cast<int64_t>(umx::pal::kNsPerMs));
-  }
-  const char wake = 'x';
-  const ssize_t wn = ::write(done_pipe[1], &wake, 1);
-  (void)wn;
-  ::close(done_pipe[1]);
-
-  int status = 0;
-  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
-  ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
-
-  EXPECT_EQ(got["0"], 111);
-  EXPECT_EQ(got["1"], 222);
-}
-#endif
 
 }  // namespace

@@ -19,10 +19,6 @@
 #include <optional>
 #endif
 
-#if UMX_ENABLE_SHM
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 #include <umx/codec_flatbuffers.h>
 #include <umx/codec_stl.h>
@@ -329,53 +325,6 @@ TEST(UmxSerializationTest, Cxx17ZeroMacroNestedAggregateRoundTripAndCorruption) 
   EXPECT_EQ(out_u32, 123u);
 }
 
-#if UMX_ENABLE_SHM
-TEST(UmxSerializationTest, CrossProcessShmZeroMacroStlAggregate) {
-  const std::string dom = UniqueSerDomain("shm_agg");
-  umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
-
-  auto qos = umx::EncodedTopic<MissionPlan>::DefaultQos();
-  qos.scope = umx::Scope::kMachine;
-  qos.durability = umx::Durability::kTransientLocal;
-  const umx::EncodedTopic<MissionPlan> kMission("/shm/mission", qos);
-
-  umx::Node parent_node(nopts);
-  ASSERT_TRUE(parent_node.valid());
-  auto pub = umx::AdvertiseEncoded(parent_node, kMission);
-  ASSERT_TRUE(pub.valid());
-
-  MissionPlan plan{};
-  plan.mission_id = 777u;
-  plan.name = "cross_proc_zero_macro";
-  plan.waypoints = {{3.0, 4.0, 1.0f, SensorKind::kImu}};
-  plan.note = "shm_ok";
-  ASSERT_EQ(pub.Publish(plan), UMX_OK);
-
-  const pid_t pid = ::fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    umx::Node child_node(nopts);
-    auto sub = umx::SubscribeEncoded(child_node, kMission);
-    if (!sub.valid()) ::_exit(10);
-    MissionPlan got{};
-    if (sub.Take(&got, 2000LL * umx::pal::kNsPerMs) != UMX_OK) ::_exit(11);
-    if (got.mission_id != 777u || got.name != "cross_proc_zero_macro" ||
-        got.waypoints.size() != 1u || !got.note.has_value() ||
-        *got.note != "shm_ok") {
-      ::_exit(12);
-    }
-    ::_exit(0);
-  }
-
-  int status = 0;
-  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
-  EXPECT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
-  pub.Close();
-  (void)parent_node.UnlinkTopic("/shm/mission");
-}
-#endif
 #endif  // __cplusplus >= 201703L
 
 // ============================================================================

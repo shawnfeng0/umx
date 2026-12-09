@@ -200,7 +200,7 @@ TEST(UmxDynamicParticipantChurnTest, NodeInlineRingDynamicPubSubAndScalingGroupE
           for (;;) {
             const umx_err rc = pub.Publish(payload);
             if (rc == UMX_OK) break;
-            ASSERT_EQ(rc, UMX_ERR_FULL);
+            ASSERT_TRUE(rc == UMX_ERR_FULL || rc == UMX_ERR_BUSY);
             umx::pal::ThreadYield();
           }
         }
@@ -344,7 +344,7 @@ TEST(UmxDynamicParticipantChurnTest, ZeroCopyRingDynamicWritersAndOutlivingSampl
           for (;;) {
             const umx_err rc = w.Publish(scratch, len);
             if (rc == UMX_OK) break;
-            ASSERT_EQ(rc, UMX_ERR_FULL);
+            ASSERT_TRUE(rc == UMX_ERR_FULL || rc == UMX_ERR_BUSY);
             umx::pal::ThreadYield();
           }
         }

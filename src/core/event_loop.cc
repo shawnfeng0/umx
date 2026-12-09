@@ -7,11 +7,7 @@ namespace umx {
 
 namespace {
 
-#if UMX_ENABLE_SHM
-constexpr size_t kMaxEventLoopWaitItems = kMaxWaitAnyChannels;
-#else
 constexpr size_t kMaxEventLoopWaitItems = 16u;
-#endif
 
 uint64_t AddSatU64(uint64_t a, uint64_t b) noexcept {
   return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);

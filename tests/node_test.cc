@@ -13,11 +13,6 @@
 #include <thread>
 #include <vector>
 
-#if UMX_ENABLE_SHM
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -110,29 +105,6 @@ std::string MakeUniqueDomain(const char *tag) {
   return std::string(buf);
 }
 
-#if UMX_ENABLE_SHM
-struct ScopedTempDir {
-  std::string path;
-
-  explicit ScopedTempDir(const char *tag) {
-    static std::atomic<uint32_t> seq{1u};
-    char buf[128];
-    std::snprintf(buf, sizeof(buf), "/tmp/umx_node_%s_%u_%u", tag,
-                  static_cast<unsigned>(::getpid()),
-                  seq.fetch_add(1u, std::memory_order_relaxed));
-    path = buf;
-    ::mkdir(path.c_str(), 0700);
-  }
-
-  ~ScopedTempDir() {
-    // Best-effort cleanup of test directory tree.
-    char cmd[256];
-    std::snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path.c_str());
-    const int rc = std::system(cmd);
-    (void)rc;
-  }
-};
-#endif
 
 // ============================================================================
 // 1. TypeHash<T> compile-time determinism, C ABI parity, and mismatch detection
@@ -582,129 +554,5 @@ TEST(UmxNodeTest, RawPubSubAutoDetectsInlineAndZeroCopy) {
 // 7. Cross-Process SHM Node Pub/Sub + Raw Discovery + UnlinkTopic
 // ============================================================================
 
-#if UMX_ENABLE_SHM
-TEST(UmxNodeTest, CrossProcessShmNodeTopicsAndDiscovery) {
-  ScopedTempDir tmp("shm");
-  const std::string dom = MakeUniqueDomain("xproc");
-
-  umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
-  opts.shm_dir = tmp.path.c_str();
-  opts.source_id = 7u;
-
-  umx::TopicQos iqos{};
-  iqos.scope = umx::Scope::kMachine;
-  iqos.queue_depth = 4u;
-  iqos.durability = umx::Durability::kTransientLocal;
-  const umx::Topic<ImuNamed> kImu("/xproc/imu", iqos);
-
-  umx::BytesTopicQos bqos{};
-  bqos.scope = umx::Scope::kExportable;
-  bqos.queue_depth = 4u;
-  bqos.arena_bytes = 4096u;
-  const umx::BytesTopic kBlob("/xproc/blob", bqos, 0xCAFE0001u);
-
-  {
-    umx::Node parent_node(opts);
-    ASSERT_TRUE(parent_node);
-
-    auto ipub = parent_node.Advertise(kImu);
-    auto bpub = parent_node.AdvertiseBytes(kBlob);
-    ASSERT_TRUE(ipub && bpub);
-
-    ImuNamed sample{987654321ULL, {11, -22, 33}, 0x5Au};
-    ASSERT_EQ(ipub.Publish(sample, 44444u, UMX_FLAG_KEYFRAME), UMX_OK);
-
-    const char blob_payload[] = "hello_across_shm_process_boundary";
-    ASSERT_EQ(bpub.Publish(blob_payload, sizeof(blob_payload), 55555u,
-                           UMX_FLAG_REMOTE),
-              UMX_OK);
-
-    const pid_t pid = ::fork();
-    ASSERT_GE(pid, 0);
-    if (pid == 0) {
-      umx::Node child_node(opts);
-      if (!child_node) _exit(10);
-
-      // 1. Discover both SHM topics via ListTopics.
-      struct Disc {
-        bool saw_imu{false};
-        bool saw_blob{false};
-        bool blob_exportable{false};
-      } disc{};
-      if (child_node.ListTopics(
-              "/xproc",
-              [](const umx::TopicInfo *info, void *raw) -> bool {
-                auto *d = static_cast<Disc *>(raw);
-                if (!info->is_shm) return false;
-                if (::strcmp(info->topic, "/xproc/imu") == 0) {
-                  d->saw_imu = (info->mode == umx::ChannelMode::kInline &&
-                                info->type_hash == umx::TypeHash<ImuNamed>());
-                } else if (::strcmp(info->topic, "/xproc/blob") == 0) {
-                  d->saw_blob = (info->mode == umx::ChannelMode::kZeroCopy &&
-                                 info->type_hash == 0xCAFE0001u);
-                  d->blob_exportable = (info->scope == umx::Scope::kExportable);
-                }
-                return true;
-              },
-              &disc) != UMX_OK) {
-        _exit(11);
-      }
-      if (!disc.saw_imu || !disc.saw_blob || !disc.blob_exportable) _exit(12);
-
-      // 2. Typed subscriber reads ImuNamed.
-      auto isub = child_node.Subscribe(kImu);
-      if (!isub) _exit(13);
-      ImuNamed got{};
-      umx::SampleMeta meta{};
-      if (isub.Take(&got, 1000LL * static_cast<int64_t>(umx::pal::kNsPerMs),
-                    &meta) != UMX_OK) {
-        _exit(14);
-      }
-      if (got.stamp_ticks != 987654321ULL || got.gyro_xyz[1] != -22 ||
-          meta.source_id != 7u || meta.flags != UMX_FLAG_KEYFRAME) {
-        _exit(15);
-      }
-
-      // 3. BytesSubscriber reads zero-copy BytesView.
-      auto bsub = child_node.SubscribeBytes(kBlob);
-      if (!bsub) _exit(16);
-      umx::BytesView bv;
-      if (bsub.TakeView(&bv,
-                        1000LL * static_cast<int64_t>(umx::pal::kNsPerMs)) !=
-          UMX_OK) {
-        _exit(17);
-      }
-      if (bv.size() != sizeof(blob_payload) ||
-          ::memcmp(bv.data(), blob_payload, sizeof(blob_payload)) != 0 ||
-          bv.meta().flags != UMX_FLAG_REMOTE) {
-        _exit(18);
-      }
-
-      // 4. RawSubscriber auto-detects SHM InlineRing without type headers.
-      auto rsub = child_node.SubscribeRaw("/xproc/imu");
-      if (!rsub || rsub.mode() != umx::ChannelMode::kInline) _exit(19);
-      ImuNamed raw_got{};
-      if (rsub.TryTake(&raw_got, sizeof(raw_got)) != UMX_OK ||
-          raw_got.stamp_ticks != 987654321ULL) {
-        _exit(20);
-      }
-
-      _exit(0);
-    }
-
-    int status = 0;
-    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
-    ASSERT_TRUE(WIFEXITED(status));
-    EXPECT_EQ(WEXITSTATUS(status), 0);
-  }
-
-  // After all holders closed, UnlinkTopic removes the SHM backing files cleanly.
-  umx::Node cleanup_node(opts);
-  ASSERT_TRUE(cleanup_node);
-  EXPECT_EQ(cleanup_node.UnlinkTopic("/xproc/imu"), UMX_OK);
-  EXPECT_EQ(cleanup_node.UnlinkTopic("/xproc/blob"), UMX_OK);
-}
-#endif
 
 }  // namespace

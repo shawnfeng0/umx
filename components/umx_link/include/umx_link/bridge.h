@@ -70,19 +70,11 @@ struct ImportRule {
 
 /// Bridge configuration & static/bounded resource budgets.
 struct BridgeOptions {
-#if defined(UMX_ENABLE_SHM) && UMX_ENABLE_SHM
-  uint32_t max_frame_payload{8192u};
-  uint32_t tx_ring_bytes{32768u};
-  uint32_t arq_window_size{8u};
-  uint32_t max_rules{16u};
-  uint32_t max_endpoints{32u};
-#else
   uint32_t max_frame_payload{512u};
   uint32_t tx_ring_bytes{2048u};
   uint32_t arq_window_size{4u};
   uint32_t max_rules{8u};
   uint32_t max_endpoints{8u};
-#endif
   uint64_t arq_rto_ns{20ULL * pal::kNsPerMs};  // ARQ retransmit timeout
   uint32_t arq_max_retries{20u};               // 0 = unlimited retries
   uint64_t discovery_interval_ns{50ULL * pal::kNsPerMs};

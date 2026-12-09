@@ -7,10 +7,6 @@
 #include <thread>
 #include <vector>
 
-#if UMX_ENABLE_SHM
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 #include <umx/frame_pool.h>
 #include <umx/node.h>
@@ -256,59 +252,5 @@ TEST(UmxFramePoolTest, DiscardReclaimOwnerAndMultiThreadStress) {
   EXPECT_GT(slow_reads.load(), 0u);
 }
 
-#if UMX_ENABLE_SHM
-TEST(UmxFramePoolTest, CrossProcessShmZeroCopyRawFrames) {
-  const std::string dom = UniqueFpDomain("shm_raw");
-  umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
-
-  umx::FrameTopicQos qos{};
-  qos.frame_bytes = 128u * 1024u;
-  qos.slot_count = 4u;
-  qos.payload_align = 64u;
-  qos.durability = umx::Durability::kTransientLocal;
-  qos.scope = umx::Scope::kMachine;
-
-  umx::Node parent_node(nopts);
-  ASSERT_TRUE(parent_node.valid());
-  auto pub = parent_node.AdvertiseFrames("/shm/raw_img", qos);
-  ASSERT_TRUE(pub.valid());
-
-  {
-    auto loan = pub.LoanFrame();
-    ASSERT_TRUE(loan.valid());
-    std::memset(loan.bytes(), 0x5Au, qos.frame_bytes);
-    uint32_t magic = 0xDEADBEEFu;
-    std::memcpy(loan.bytes(), &magic, sizeof(magic));
-    ASSERT_EQ(loan.SendFull(4242ULL, UMX_FLAG_KEYFRAME), UMX_OK);
-  }
-
-  const pid_t pid = ::fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    umx::Node child_node(nopts);
-    auto sub = child_node.SubscribeFrames("/shm/raw_img", qos);
-    if (!sub.valid()) ::_exit(10);
-    umx::FrameView view;
-    if (sub.TakeView(&view, 2000LL * umx::pal::kNsPerMs) != UMX_OK) ::_exit(11);
-    uint32_t magic = 0u;
-    std::memcpy(&magic, view.bytes(), sizeof(magic));
-    if (magic != 0xDEADBEEFu || view.size() != qos.frame_bytes ||
-        view.bytes()[qos.frame_bytes - 1u] != 0x5Au ||
-        (reinterpret_cast<uintptr_t>(view.data()) & 63u) != 0u) {
-      ::_exit(12);
-    }
-    ::_exit(0);
-  }
-
-  int status = 0;
-  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
-  EXPECT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
-
-  pub.Close();
-  (void)parent_node.UnlinkTopic("/shm/raw_img");
-}
-#endif
 
 }  // namespace

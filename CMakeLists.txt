@@ -10,14 +10,12 @@ endif ()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(UMX_ENABLE_SHM "Enable cross-process POSIX shared memory transport" ON)
 option(UMX_BUILD_TESTS "Build unit tests" OFF)
 option(UMX_BUILD_EXAMPLES "Build examples" OFF)
-option(UMX_BUILD_TOOLS "Build SHM diagnostic CLI tools (requires UMX_ENABLE_SHM=ON)" ON)
 
 include(cmake/git_version.cmake)
 set_git_version(UMX_GIT_TAG)
-message(STATUS "UMX version: ${PROJECT_VERSION} (${UMX_GIT_TAG}), SHM=${UMX_ENABLE_SHM}")
+message(STATUS "UMX version: ${PROJECT_VERSION} (${UMX_GIT_TAG}), mode=in-process")
 
 add_compile_options(-Wall -Wextra -Wshadow)
 
@@ -51,9 +49,6 @@ set(UMX_SOURCES
     src/core/easy_runtime.cc
     src/api/umx_c.cc
 )
-if (UMX_ENABLE_SHM)
-    list(APPEND UMX_SOURCES src/shm/shm_region.cc)
-endif ()
 
 add_library(umx STATIC ${UMX_SOURCES})
 target_include_directories(umx
@@ -68,11 +63,7 @@ target_compile_options(umx
         $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>
         -Wall -Wextra
 )
-if (UMX_ENABLE_SHM)
-    target_compile_definitions(umx PUBLIC UMX_ENABLE_SHM=1)
-else ()
-    target_compile_definitions(umx PUBLIC UMX_ENABLE_SHM=0)
-endif ()
+target_compile_definitions(umx PUBLIC UMX_ENABLE_SHM=0)
 target_link_libraries(umx PUBLIC umx_ev umx_pal zeroring::zeroring)
 
 # =============================================================================
@@ -84,15 +75,6 @@ add_subdirectory(components/umx_link)
 # Lightweight Zero-Heap WorkQueue for RTOS Tiered Scheduling (umx_wq)
 # =============================================================================
 add_subdirectory(components/umx_wq)
-
-# =============================================================================
-# Non-Intrusive SHM Diagnostic CLI Tool (umx-cli, REQ-CLI-01)
-# =============================================================================
-if (UMX_BUILD_TOOLS AND UMX_ENABLE_SHM)
-    add_executable(umx-cli tools/umx_cli/main.cc)
-    target_compile_options(umx-cli PRIVATE -fno-exceptions -fno-rtti)
-    target_link_libraries(umx-cli PRIVATE umx)
-endif ()
 
 # =============================================================================
 # Tests
@@ -120,20 +102,10 @@ if (UMX_BUILD_TESTS)
         components/umx_link/tests/umx_link_test.cc
         components/umx_wq/tests/umx_wq_test.cc
     )
-    if (UMX_ENABLE_SHM)
-        list(APPEND UMX_TEST_SOURCES tests/shm_region_test.cc)
-        if (UMX_BUILD_TOOLS)
-            list(APPEND UMX_TEST_SOURCES tests/cli_test.cc)
-        endif ()
-    endif ()
 
     add_executable(umx_test ${UMX_TEST_SOURCES})
     target_include_directories(umx_test PRIVATE components/umx_ev/src)
     target_link_libraries(umx_test PRIVATE umx umx_link umx_wq umx_ev umx_pal GTest::gtest_main)
-    if (UMX_ENABLE_SHM AND UMX_BUILD_TOOLS)
-        add_dependencies(umx_test umx-cli)
-        target_compile_definitions(umx_test PRIVATE UMX_CLI_BIN_PATH="$<TARGET_FILE:umx-cli>")
-    endif ()
     add_test(NAME umx_test COMMAND umx_test)
 
     # Pure C11 ABI verification target (strictly compiled with the C11 compiler).
@@ -196,9 +168,6 @@ install(TARGETS umx umx_link umx_wq umx_ev umx_pal
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
-if (UMX_BUILD_TOOLS AND UMX_ENABLE_SHM)
-    install(TARGETS umx-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-endif ()
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY components/umx_pal/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY components/umx_ev/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
