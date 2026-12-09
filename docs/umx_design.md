@@ -200,5 +200,43 @@
 
 ### 硬性非功能验收红线（Budget & Redlines）
 - **零外部运行时依赖**：核心库 0 第三方库依赖（POSIX 下仅链接系统 `pthread`）；
-- **MCU 裁剪体积预算**：`UMX_ENABLE_SHM=OFF` 静态核心代码段 `.text` **< 20 KB**，数据面热路径 **0 字节堆分配**；
-- **端到端延迟预算**：进程内小消息读写 **< 1 µs**；跨进程 SHM 唤醒 **< 10 µs**（忙时/自旋 **< 1 µs**）。
+- **MCU 裁剪体积预算**：纯进程内静态核心代码段 `.text` **< 20 KB**，数据面热路径 **0 字节堆分配**；
+- **端到端延迟预算**：进程内小消息读写 **< 1 µs**；远期跨进程 SHM 唤醒 **< 10 µs**（忙时/自旋 **< 1 µs**）。
+
+---
+
+## 7. 嵌入式极致体积下保留 C++ 模板的 5 条铁律（Thin Typed Shell + Type-Erased Core）
+
+为在 ARM Cortex-M 等资源受限 MCU 上同时实现 **极小 Flash/RAM 占用** 与 **C++ 编译期强类型安全**，所有模板组件必须严格遵守以下 5 条铁律：
+
+1. **基类承载一切实现，模板只做强类型薄壳（Hoisting）**：
+   - 所有锁、环形索引、侵入式链表、阻塞等待、生命周期与状态机必须沉入**非模板 `.cc` 核心**（仅操作 `void*` + `size_t`）。
+   - `Publisher<T>`、`Subscriber<T>`、`Topic<T>` 等模板类只保留 `static_assert` 校验与 1–2 行 `inline` 类型强转转发，使每新增 1 种消息类型 `T` 的 Flash 增量趋近于 **0 B**。
+2. **非类型模板参数只用于静态存储声明，绝不污染核心算法**：
+   - 如 `Depth`、`Capacity` 等编译期整数参数仅用于声明静态数组大小（例如 `alignas(T) uint8_t buf[sizeof(T) * Depth]`）并写入 Flash 常量描述符；核心队列算法永远从描述符读取尺寸，禁止按 `(T, Depth)` 组合复制多份机器码。
+3. **热路径与回调零虚函数、零 SBO `Callback`、零捕获 Lambda 模板膨胀**：
+   - MCU 回调与调度适配器统一采用 **函数指针 + `void* ctx`**（8 字节），需要 C++ 书写体验时优先使用可隐式退化为函数指针的**无捕获 Lambda**。
+   - 禁止为每种消息类型 `T` 单独实例化大块跳板函数（如 `RunTrampoline<T>`）；排空循环统一下沉至非模板基类。
+4. **编译期常量零 `.rodata` 残留 + 符号门禁**：
+   - `TypeHash<T>()`、`IsWireSafePod<T>` 等必须完全 `constexpr` 折叠为立即数，严禁将 `__PRETTY_FUNCTION__` 或类型名字符串残留进 `.rodata`。
+   - 交叉编译 CI 门禁强制检查：**0 `__atomic_*_8`**、**0 `__cxa_guard_*`**、**0 类型名 `.rodata` 泄漏**。
+5. **编译器与链接器选项锁死**：
+   - 嵌入式目标统一使用 `-Os -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -ffunction-sections -fdata-sections -Wl,--gc-sections`（使用 `lld` 时可叠加 `-Wl,--icf=safe` 折叠相同薄壳）。
+
+---
+
+## 8. 阶段演进策略：暂时移除多进程 SHM，聚焦进程内极致优化（含未来 SHM 扩展约束）
+
+### 8.1 阶段决策与历史归档
+- **Git 归档标签**：`archive/v0.2.1-shm`（完整保留移除前的跨进程 `ShmRegion`、基于 `zeroring v0.1.2` SHM 引擎的传输适配、POSIX `futex`/`os_sync` 跨进程唤醒、`umx-cli` 及 `fork`/`SIGKILL` 回归测试）。
+- **当前阶段目标**：暂时删除与多进程强耦合的 SHM 实现代码，卸下跨进程二进制布局税（128 B 缓存行头、2× 乒乓槽、40 B 每槽 `writer_pid`/`epoch` 信封、固定上限 `ConsumerTable`），集中精力把 **Linux 单进程 & RTOS（NuttX / Zephyr / Keil RTX5）** 的进程内实现做到空间、内存、延迟与无订阅者上限的极致。
+- **双后端长期演进方向**：未来恢复跨进程能力时，**不拆库、不强行共用同一块底层内存布局**，而是保持「一套上层 API + 进程内紧凑后端（`Scope::kProcess`）+ 跨进程 SHM 后端（`Scope::kMachine`）」的双传输后端架构。
+
+### 8.2 面向未来多进程 SHM 扩展的接口保留约束
+在优化进程内实现期间，所有对外 API 与核心概念必须守住以下边界，确保后续重新接入 SHM 后端时**业务代码零破坏、零返工**：
+
+1. **保留 `Scope` 与 QoS 枚举语义**：保留 `Scope`（`kProcess` / `kMachine` / `kExportable`）、`OverflowPolicy`、`Durability`、`RetentionPolicy`、`DeliveryMode`、`StartPosition`、`ConsumePolicy`、`Encoding` 等契约类型；当前阶段不破坏枚举值与调用签名。
+2. **坚持 Wire-Safe POD 与编译期 `TypeHash<T>` 约束**：`Topic<T>` / `Publisher<T>` / `Subscriber<T>` 继续要求 `IsWireSafePod<T>`（无指针、无虚表、标准布局），不可序列化的非平凡 C++ 对象严格隔离在 `LocalTopic<T>` / `ObjectRing<T>`（锁死 `Scope::kProcess`）。
+3. **句柄语义与所有权隔离（零裸指针越界）**：读端接口继续以值拷贝（`TryTake(T*)`）或 RAII 租约视图（`SampleView` / `FrameView`）暴露数据，不向用户泄露内部环形缓冲区裸指针或直接暴露全局链表指针，确保未来无缝切换为 SHM 偏移量寻址。
+4. **保持 `RegionView` / 静态外部内存抽象与 32-bit 原子基线**：通道初始化继续接受连续内存视图（`RegionView` / `StaticRegion` / `HeapRegion`）抽象，热路径原子变量继续坚持 32-bit lock-free，方便未来接入 `ShmRegion` 与异构多核共享 SRAM。
+5. **保持 L2/L3 零 OS 头文件与 Raw 字节接口**：所有线程/同步/时钟继续严格经由 `umx_pal`，保留 `RawPublisher` / `RawSubscriber` 与 `UMX_FLAG_REMOTE` 支撑 `umx_link` 跨链路桥接与未来跨进程观测。
