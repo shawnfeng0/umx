@@ -145,7 +145,7 @@
 | **REQ-CORE-02** | `[x]` | v0.1 | `InlineRing` 定长无锁 SeqLock 环（2x 物理槽、`writer_pid` `ESRCH` 确定性 `SIGKILL` 恢复）。 |
 | **REQ-CORE-03** | `[x]` | v0.1 | `ZeroCopyRing` 连续无空洞环形 `ByteArena`（消除固定分档内存空洞 + 自适应粒度单 32-bit 原子 CAS + **Shrink-on-Send** + `HeldTable` 跨进程 `SIGKILL` 租约与游标回收）。 |
 | **REQ-CORE-04** | `[x]` | v0.1 | 跨进程与进程内 `ChannelWake`（Vyukov `Eventcount` 零 RMW 通知快路径 + Linux `futex` / 5.16+ `SYS_futex_waitv` + macOS `os_sync_wait_on_address` + RTOS 零堆桶锁条件变量 + `EINTR` -> `UMX_ERR_CANCELED`）。 |
-| **REQ-CORE-05** | `[x]` | v0.2 Step 3 | **固定尺寸大内存原始帧零拷贝无阻塞通道（`FramePool` 模式）**：面向 720p/1080p/4K 原始图像等固定大尺寸帧，借鉴 `zeroring::LatestBuffer`（鸽巢原理 `N = MaxReaders + 2` 槽）与 `ChunkPool`（32-bit ABA 无锁空闲链表 + 跳过读者钉住槽位），支持 64B 对齐真零拷贝、1 写 N 读、慢读者长时持有单帧绝不阻塞发布者与快读者，并兼容跨进程 SHM + `HeldTable` `SIGKILL` 回收。 |
+| **REQ-CORE-05** | `[~]` | 远期（暂缓） | **大载荷租约零拷贝无阻塞广播通道（`kZeroCopy` 策略，暂不支持）**：面向 720p/1080p/4K 原始图像、大音频块等大尺寸载荷，后续统一基于 `zeroring::ZeroCopyBroadcast` + `ChunkPool`（引用计数池化租约 + 自动跳过慢读者钉住块）实现 1 写 N 读真零拷贝；当前进程内/RTOS 极致瘦身阶段暂不支持该策略（中小变长数据统一由 `SlotPubSubRing` 跨多槽变长与 `MpmcRing` 变长帧承载，详见 `REQ-FUTURE-08`）。 |
 | **REQ-CORE-06** | `[x]` | v0.2 Step 3 | **进程内非平凡对象通道（`ObjectRing<T>`，仅 `Scope::kProcess`）**：支撑含函数指针、回调、非平凡对象的进程内/RTOS 内通信，支持 placement-new 构造与析构生命周期管理、`kBestEffort`/`kStrict` 混合订阅与消费者组，编译期锁死禁止跨进程/跨系统导出。 |
 | **REQ-CORE-07** | `[x]` | v0.2 | **底层工程加固（吸收 `zeroring` 最新实践）**：单核 MCU `PauseOrYield()` / `SpinBackoffStep()` 防优先级反转；`CondVar::WaitUntilNs` 24 小时切片防 32-bit `time_t` 溢出；`InlineRing` 原子载荷读写采用 `__atomic_load_n`/`__atomic_store_n`；引入零同步 `SpscByteRing`（BipBuffer）供 `umx_link` 复用；ARM 交叉构建增加 `0 __atomic_*_8` 符号门禁。 |
 | **REQ-CORE-08** | `[x]` | v0.2 Step 6 | **RTOS 多调度器定向唤醒（消除全局 `AnyWakeHub` 惊群）**：针对进程内/RTOS 同时运行多个不同优先级 `EventLoop` 的场景，优化 `wake.cc` 当前全局单 `AnyWakeHub` 广播机制，支持按调度组/等待者定向通知，避免高频话题发布无效唤醒无关或低优先级调度线程。 |
@@ -195,7 +195,8 @@
 - **`REQ-FUTURE-04` `[ ]`**：多输入 DAG 确定性激活调度
 - **`REQ-FUTURE-05` `[ ]`**：轻量共享参数表（Blackboard）+ SHM 滚动黑匣子（Flight Recorder）+ 延迟直方图
 - **`REQ-FUTURE-06` `[ ]`**：非 POSIX 原生 RTOS PAL 后端（如纯原生 `pal_freertos.cc`、`UMX_SINGLE_THREADED` 无锁退化开关）
-- **`REQ-FUTURE-07` `[ ]`**：Relacy 弱内存序穷举并发模型校验（覆盖 `InlineRing` / `ZeroCopyRing` / `SnapshotPool` / `ChannelWake`）
+- **`REQ-FUTURE-07` `[ ]`**：Relacy 弱内存序穷举并发模型校验（覆盖底层队列与 `ChannelWake`）
+- **`REQ-FUTURE-08` `[~]`**：**`kZeroCopy` 大载荷租约零拷贝广播策略**（当前阶段暂不支持：后续统一对接 `zeroring::detail::ZeroCopyBroadcastCore` + `ChunkPoolCore`，面向大尺寸图像帧、音视频块、大块 FlatBuffers 提供引用计数池化租约 `SampleView`/`BytesView`，慢读者长时持有单块不阻塞发布者与快读者）
 
 ---
 
@@ -208,3 +209,4 @@
 | 2026-12-02 | 补充 RTOS 省内存共享订阅调度与 C++20 无栈协程需求：① 新增 `REQ-API-16`（分级 `AsyncDispatcher` 线程属性增强 + 独立零堆 `umx_wq` 工作队列组件与 `SubWorkItem` 适配层）；② 新增 `REQ-API-17`（可选 Header-Only C++20 无栈协程适配层 `<umx/coro.h>`，兼容 `-fno-exceptions` 与静态内存池）；③ 新增 `REQ-CORE-08`（RTOS 多 `EventLoop` 定向唤醒，消除全局 `AnyWakeHub` 惊群）。 |
 | 2026-12-02 | 敲定序列化与 IDL 架构决策（`REQ-API-15` & `REQ-NFR-01`）：确认项目支持 C++17（`-fno-exceptions -fno-rtti`）；采用方案 1（四层架构 + 严格零宏）——不要求用户手写任何字段声明宏，利用 C++17 `std::is_aggregate` + 结构化绑定自动反射聚合结构体与深层递归拦截指针/函数指针；不自研私有 IDL，v0.2 优先内置 FlatBuffers 零拷贝适配器（`<umx/codec_flatbuffers.h>` + `TypedBytesView`），核心库 `libumx.a` 继续保持 C++14/C++17 双兼容与纯 C11 ABI。 |
 | 2026-12-03 | **UMX v0.2 全量需求交付与 4 平台验证完成**（Step 1~7 全部落地并验收通过）：`Lifespan`+`OnGroupData`、底层加固+Kafka 风格同话题混合可靠度/消费组、Mode C `FramePool`+四层零宏序列化/`ObjectRing<T>`、5 大常驻业务场景回归测试与示例、`components/umx_link/`（COBS+CRC32C+ARQ+随机 UART 故障注入）、`components/umx_wq/`+定向多 `EventLoop` 唤醒、以及 `umx-cli` 诊断工具。 |
+| 2026-12-09 | **进程内/RTOS 底层队列架构定稿**：① 将 `kZeroCopy` 大载荷租约零拷贝广播策略标记为暂缓支持（记录为 `REQ-FUTURE-08` 及 `REQ-CORE-05` `[~]`）；② 底层统一收敛至 `zeroring` 双核心（`kBestEffort` → `SlotPubSubRingCore` 定长+跨多槽变长；`kReliable` → `MpmcRingCore` 严格/混合订阅/多消费组/非平凡对象），移除 `umx` 内重复造轮子的队列实现；③ 确立 **Topic 级固定 QoS**（后续挂载不一致返回 `UMX_ERR_QOS_MISMATCH`）与 **默认 0B 裸载荷直传 + 按需紧凑元数据头**（仅在显式开启元数据、`Scope::kExportable` 或 `Lifespan` 时附加）。 |

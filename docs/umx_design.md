@@ -240,3 +240,23 @@
 3. **句柄语义与所有权隔离（零裸指针越界）**：读端接口继续以值拷贝（`TryTake(T*)`）或 RAII 租约视图（`SampleView` / `FrameView`）暴露数据，不向用户泄露内部环形缓冲区裸指针或直接暴露全局链表指针，确保未来无缝切换为 SHM 偏移量寻址。
 4. **保持 `RegionView` / 静态外部内存抽象与 32-bit 原子基线**：通道初始化继续接受连续内存视图（`RegionView` / `StaticRegion` / `HeapRegion`）抽象，热路径原子变量继续坚持 32-bit lock-free，方便未来接入 `ShmRegion` 与异构多核共享 SRAM。
 5. **保持 L2/L3 零 OS 头文件与 Raw 字节接口**：所有线程/同步/时钟继续严格经由 `umx_pal`，保留 `RawPublisher` / `RawSubscriber` 与 `UMX_FLAG_REMOTE` 支撑 `umx_link` 跨链路桥接与未来跨进程观测。
+
+### 8.3 进程内/RTOS 底层队列收敛定稿（全面复用 `zeroring` 双核心，零重复造轮子）
+
+在 `zeroring` 完成非模板擦除内核化、无内置通知（统一 `NotifyHooks`）及极限 RAM 裁剪后，`umx` 数据面不再自行维护手写无锁环，而是统一收敛至以下 **双核心策略**：
+
+1. **双核心底层队列映射（不向用户暴露发布者/订阅者数量参数）**：
+   - **`kBestEffort`（默认丢旧保新策略）** → 统一映射至 **`zeroring::detail::SlotPubSubRingCore`**：
+     - 覆盖定长 `Topic<T>` 与跨多槽变长 `BytesTopic`（`ver[N] + data[N*G]` 分离）；
+     - 100% 无锁、零自旋，天然支持无限发布者并发与零注册无限订阅者（Cortex-M4 控制块仅 **20 B**，订阅端仅 **12 B / 16 B**）。
+   - **`kReliable`（严格可靠 / 混合订阅 / 多消费组 / 非平凡对象策略）** → 统一映射至 **`zeroring::detail::MpmcRingCore`**：
+     - 覆盖 `OverflowPolicy::kRejectNew`、同话题混挂 `kStrict + kBestEffort` 订阅者、`RetentionPolicy::kAtLeastOneConsumed`、Kafka 多 `group_id` 竞争消费组，以及 `Scope::kProcess` 进程内非平凡 C++ 对象 `LocalTopic<T>`（原地构造、移动与确定性析构）；
+     - 无锁多发布者 + 侵入式无限广播订阅者 + 按需消费组（Cortex-M4 Core **164 B**）。
+   - **`kZeroCopy`（大载荷引用计数租约广播）**：当前阶段**暂不支持**（已归入 `docs/requirements.md` `REQ-FUTURE-08` 远期需求，后续统一对接 `zeroring::ZeroCopyBroadcastCore` + `ChunkPoolCore`）；点对点内部缓冲（如 `umx_link`）继续复用 `zeroring::detail::SpscCore` / `SpscRingCore`。
+2. **Topic 级固定 QoS 契约**：
+   - 话题的底层队列策略（`kBestEffort` vs `kReliable`）及配置由 **`Topic<T>` 契约或话题创建时的 Topic 级 QoS 一次性定死**；
+   - 无论 `Publisher` 或 `Subscriber` 谁先初始化，首次创建时按 Topic 契约实例化对应队列，后续端点挂载时严格做契约一致性校验，不一致直接返回 `UMX_ERR_QOS_MISMATCH`（彻底消除因发布者初始化顺序不同导致的队列类型漂移）。
+3. **默认 0 B 裸载荷直传 + 按需紧凑元数据头**：
+   - **默认 `0 B` 信封开销**：普通进程内/RTOS 话题每槽直接存放纯业务载荷 `T`（不强制附加原 32 B `SampleHeader`），使小消息队列内存真正收敛至 `4B * N + sizeof(T) * N`；
+   - **按需附带紧凑元数据头**：仅当话题显式开启元数据，或配置了依赖元数据的高级特性（如 `Scope::kExportable` 跨链路桥接防回环、`Lifespan` 保鲜期过期过滤）时，才按需在槽载荷前封装紧凑元数据头（时间戳 / `source_id` / `flags`）。
+
