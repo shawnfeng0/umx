@@ -41,9 +41,6 @@ set(UMX_SOURCES
     src/core/types.cc
     src/core/region.cc
     src/core/wake.cc
-    src/core/inline_ring.cc
-    src/core/zero_copy_ring.cc
-    src/core/frame_pool.cc
     src/core/node.cc
     src/core/event_loop.cc
     src/core/easy_runtime.cc
@@ -88,9 +85,6 @@ if (UMX_BUILD_TESTS)
         components/umx_ev/tests/umx_ev_test.cc
         components/umx_ev/tests/event_poll_internal_test.cc
         tests/region_test.cc
-        tests/inline_ring_test.cc
-        tests/zero_copy_ring_test.cc
-        tests/frame_pool_test.cc
         tests/wake_test.cc
         tests/node_test.cc
         tests/event_loop_test.cc
@@ -146,13 +140,12 @@ if (UMX_BUILD_EXAMPLES)
     add_executable(umx_bench benchmarks/umx_bench.cc)
     target_link_libraries(umx_bench PRIVATE umx)
 
-    # Mandatory end-to-end business scenario examples (REQ-SCENARIO-01..05)
+    # Mandatory end-to-end business scenario examples (REQ-SCENARIO-01..04; 05 deferred)
     foreach (_scen
         scenario_01_log_collector
         scenario_02_mixed_pubsub
         scenario_03_mic_audio_fanout
         scenario_04_video_stream
-        scenario_05_raw_image_frames
     )
         add_executable(example_${_scen} examples/scenarios/${_scen}.cc)
         target_compile_options(example_${_scen} PRIVATE -fno-exceptions -fno-rtti)

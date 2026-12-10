@@ -31,6 +31,7 @@ int main(void) {
   qos.payload_size = (uint32_t)sizeof(temp_sample_t);
   qos.payload_align = (uint32_t)alignof(temp_sample_t);
   qos.scope = UMX_SCOPE_PROCESS;
+  qos.enable_meta = true;
 
   umx_pub_t *pub = NULL;
   umx_sub_t *sub = NULL;

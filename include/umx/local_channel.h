@@ -3,26 +3,24 @@
  * Tier 0: Process-local / RTOS-local non-trivial C++ object channel
  * (`ObjectRing<T>` & `LocalTopic<T>`), strictly locked to `Scope::kProcess`.
  *
- * Designed for types that CANNOT be serialized across processes or physical
- * links — e.g. structs containing raw C function pointers (`void(*)()`),
- * `std::function`, raw pointers (`T*`), `std::shared_ptr`, `std::unique_ptr`,
- * OS handles, or non-trivial C++ classes with custom constructors/destructors.
- *
- * Capabilities:
+ * Thin typed shell over non-template `zeroring::detail::MpmcRingCore` +
+ * 16-byte `ChannelHotHeader` notification:
+ *   - 100% lock-free MPMC data path (zero global mutex on Publish / TryTake)
  *   - Full placement-new construction (`Publish`, `Emplace`) & deterministic `~T()`
- *   - Supports both copyable objects (N-subscriber broadcast + competing groups)
+ *     (does NOT require `T` to be default-constructible!)
+ *   - Supports both copyable objects (unlimited broadcast + competing groups)
  *     and move-only objects (`std::unique_ptr`, via `TryTakeMove`)
- *   - Same-topic mixed `kStrict` / `kBestEffort` subscribers
- *   - `RetentionPolicy::kAtLeastOneConsumed` & Kafka competing `ConsumerGroup`
- *   - `OverflowPolicy::kOverwriteOldest` / `kRejectNew`, `Durability`, `StartPosition`,
- *     `Lifespan` (`SetMaxAgeNs`), and blocking `WaitForData` / `Take`
- *   - Zero STL containers, zero exceptions, zero RTTI (uses `umx::pal` only)
+ *   - Same-topic mixed `kStrict` / `kBestEffort` subscribers,
+ *     `RetentionPolicy::kAtLeastOneConsumed`, and Kafka competing `ConsumerGroup`
+ *   - 0B default bare object slot (`enable_meta == false`), optional 24B
+ *     `CompactMetaHeader` when `enable_meta == true`
  */
 
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <atomic>
 #include <new>
@@ -31,7 +29,9 @@
 
 #include <umx/channel_header.h>
 #include <umx/types.h>
+#include <umx/wake.h>
 #include <umx_pal/pal.h>
+#include <zeroring/detail/mpmc_core.h>
 
 namespace umx {
 
@@ -40,7 +40,7 @@ struct LocalChannelConfig {
   OverflowPolicy overflow{OverflowPolicy::kOverwriteOldest};
   Durability durability{Durability::kTransientLocal};
   RetentionPolicy retention{RetentionPolicy::kDefault};
-  uint32_t max_tracked_consumers{16u};
+  bool enable_meta{false};
 };
 
 /// Compile-time descriptor for a process-local (never cross-process/exported)
@@ -60,18 +60,127 @@ struct LocalTopic {
       : path(p), config(cfg) {}
 };
 
+namespace detail {
+
+constexpr uint32_t LocalRoundUpPow2U32(uint32_t v) noexcept {
+  if (v <= 1u) return 1u;
+  uint32_t p = 1u;
+  while (p < v) {
+    p <<= 1u;
+  }
+  return p;
+}
+
+template <typename T, uint32_t MetaOffset>
+void LocalDestroyObjectSlot(void *raw, size_t count) noexcept {
+  // ObjectRing always commits 1 object per power-of-2 padded frame.
+  (void)count;
+  auto *obj = reinterpret_cast<T *>(static_cast<uint8_t *>(raw) + MetaOffset);
+  obj->~T();
+}
+
+inline void OnLocalRingPublished(void *ctx) noexcept {
+  auto *hot = static_cast<ChannelHotHeader *>(ctx);
+#if defined(__SANITIZE_THREAD__)
+  hot->published_count.fetch_add(1u, std::memory_order_seq_cst);
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+  hot->published_count.fetch_add(1u, std::memory_order_seq_cst);
+#endif
+#endif
+  NotifyChannel(hot, /*shared=*/false);
+}
+
+inline zeroring::SubscribeStart LocalResolveStart(
+    StartPosition sp, const LocalChannelConfig &cfg) noexcept {
+  if (sp == StartPosition::kFromCurrent) {
+    return zeroring::SubscribeStart::kTail;
+  }
+  if (sp == StartPosition::kFromLatest) {
+    return zeroring::SubscribeStart::kLatestSample;
+  }
+  if (sp == StartPosition::kFromEarliest) {
+    return zeroring::SubscribeStart::kOldestAvailable;
+  }
+  if (cfg.retention == RetentionPolicy::kAtLeastOneConsumed) {
+    return zeroring::SubscribeStart::kOldestAvailable;
+  }
+  if (cfg.durability == Durability::kTransientLocal) {
+    return (cfg.overflow == OverflowPolicy::kRejectNew)
+               ? zeroring::SubscribeStart::kOldestAvailable
+               : zeroring::SubscribeStart::kLatestSample;
+  }
+  return zeroring::SubscribeStart::kTail;
+}
+
+inline bool LocalMpmcHasData(
+    const zeroring::detail::MpmcRingCore &c,
+    const zeroring::detail::MpmcRingCore::GroupSlot *group) noexcept {
+  if (!group) return false;
+  const uint32_t cp = group->cons_pos.load(std::memory_order_acquire);
+  const uint32_t wp = c.load_write_pos_acquire();
+  if (cp == wp) return false;
+  const uint32_t dist = wp - cp;
+  if (dist > c.capacity_bytes()) return true;
+
+  uint32_t scan = cp;
+  while ((scan - cp) < dist) {
+    const uint32_t hdr = c.load_header(scan & c.mask(), std::memory_order_acquire);
+    const uint32_t kind = hdr & zeroring::detail::MpmcRingCore::kKindMask;
+    if (zeroring::detail::IsFrameDataKind(kind)) return true;
+    if (kind == zeroring::detail::MpmcRingCore::kKindSkip) {
+      const uint32_t step = hdr & zeroring::detail::MpmcRingCore::kPayloadMask;
+      if (step == 0u || step > dist - (scan - cp)) break;
+      scan += step;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
+#if ZERORING_HAS_PMR
+class LocalPalMemoryResource final : public std::pmr::memory_resource {
+ protected:
+  void *do_allocate(size_t bytes, size_t alignment) override {
+    return pal::AllocAligned(bytes, alignment);
+  }
+  void do_deallocate(void *p, size_t /*bytes*/, size_t /*alignment*/) override {
+    pal::FreeAligned(p);
+  }
+  bool do_is_equal(
+      const std::pmr::memory_resource &other) const noexcept override {
+    return this == &other;
+  }
+};
+
+inline zeroring::MemoryResource *GetLocalPalMr() noexcept {
+  static LocalPalMemoryResource s_mr;
+  return &s_mr;
+}
+#else
+inline zeroring::MemoryResource *GetLocalPalMr() noexcept { return nullptr; }
+#endif
+
+}  // namespace detail
+
 template <typename T>
 class ObjectReader;
 
-/// Process-local / RTOS-local ring buffer for arbitrary non-trivial C++ objects.
-/// Physically cannot be placed in SHM or exported across `umx_link`.
+/// Process-local / RTOS-local lock-free MPMC ring for arbitrary non-trivial C++ objects.
 template <typename T>
 class ObjectRing {
  public:
   static_assert(std::is_destructible<T>::value,
                 "umx::ObjectRing<T> requires destructible type T");
   static constexpr Scope kScope = Scope::kProcess;
-  static constexpr uint32_t kMaxGroups = 16u;
+  static constexpr uint32_t kObjAlign =
+      static_cast<uint32_t>(alignof(T) > 4u ? alignof(T) : 4u);
+  static constexpr uint32_t kMetaWireAlign =
+      kObjAlign > 8u ? kObjAlign : 8u;
+  static constexpr uint32_t kMetaOffset =
+      (static_cast<uint32_t>(sizeof(CompactMetaHeader)) + (kObjAlign - 1u)) &
+      ~(kObjAlign - 1u);
 
   ObjectRing() noexcept = default;
   explicit ObjectRing(const LocalChannelConfig &cfg) noexcept {
@@ -88,61 +197,77 @@ class ObjectRing {
     if (cfg.queue_depth == 0u || cfg.queue_depth > 65536u) {
       return UMX_ERR_INVALID;
     }
-    const uint32_t qd = RoundUpPow2(cfg.queue_depth);
-    const size_t align = alignof(Slot) > 64u ? alignof(Slot) : size_t{64};
-    auto *mem =
-        static_cast<Slot *>(pal::AllocAligned(sizeof(Slot) * qd, align));
-    if (!mem) {
-      return UMX_ERR_NO_MEM;
-    }
-    for (uint32_t i = 0u; i < qd; ++i) {
-      ::new (mem + i) Slot{};
+    const uint32_t qd = detail::LocalRoundUpPow2U32(
+        cfg.queue_depth < 2u ? 2u : cfg.queue_depth);
+
+    const uint32_t frame_align = cfg.enable_meta ? kMetaWireAlign : kObjAlign;
+    const uint32_t payload_off = frame_align;
+    const uint32_t meta_off = cfg.enable_meta ? kMetaOffset : 0u;
+    const uint32_t raw_wire =
+        meta_off + static_cast<uint32_t>(sizeof(T));
+    const uint32_t raw_fb = zeroring::detail::FrameBytesRuntime(
+        1u, raw_wire, frame_align, payload_off);
+    const uint32_t stride_fb = detail::LocalRoundUpPow2U32(raw_fb);
+    if (static_cast<uint64_t>(stride_fb) * qd >
+        zeroring::detail::MpmcRingCore::kMaxBufferBytes) {
+      return UMX_ERR_INVALID;
     }
 
-    slots_ = mem;
-    capacity_ = qd;
-    mask_ = qd - 1u;
+    const uint32_t padded_elem_sz = stride_fb - payload_off;
+    const uint32_t cap_bytes = stride_fb * qd;
+
+    hot_.published_count.store(0u, std::memory_order_relaxed);
+    hot_.bell.store(0u, std::memory_order_relaxed);
+    hot_.waiters.store(0u, std::memory_order_relaxed);
+    hot_.active_endpoints.store(0u, std::memory_order_relaxed);
+    hooks_.ctx = &hot_;
+    hooks_.on_publish = &detail::OnLocalRingPublished;
+
+    zeroring::MpmcOptions mopt{};
+    mopt.capacity_bytes = cap_bytes;
+    mopt.overflow_policy = (cfg.overflow == OverflowPolicy::kRejectNew)
+                               ? zeroring::OverflowPolicy::kWaitAllReaders
+                               : zeroring::OverflowPolicy::kDropOldest;
+    mopt.retention_policy =
+        (cfg.retention == RetentionPolicy::kAtLeastOneConsumed)
+            ? zeroring::RetentionPolicy::kAtLeastOneConsumed
+            : zeroring::RetentionPolicy::kDefault;
+    mopt.drop_when_no_readers =
+        (cfg.overflow == OverflowPolicy::kOverwriteOldest &&
+         cfg.retention == RetentionPolicy::kDefault);
+    mopt.notify_hooks = &hooks_;
+    mopt.memory = detail::GetLocalPalMr();
+
+    auto *state = pal::New<CoreHolder>(mopt, padded_elem_sz, frame_align,
+                                       payload_off, cfg.enable_meta);
+    if (!state) return UMX_ERR_NO_MEM;
+    if (state->core.arena().data() == nullptr) {
+      pal::Delete(state);
+      return UMX_ERR_NO_MEM;
+    }
+
+    holder_ = state;
     cfg_ = cfg;
     cfg_.queue_depth = qd;
-    write_seq_ = 0u;
-    published_count_ = 0u;
-    floor_seq_ = 0u;
-    consumed_seq_ = 0u;
-    active_subs_ = 0u;
-    for (uint32_t i = 0u; i < kMaxGroups; ++i) {
-      consumers_[i] = TrackedConsumer{};
-    }
+    meta_offset_ = meta_off;
+    capacity_ = qd;
     return UMX_OK;
   }
 
   void Destroy() noexcept {
-    if (!slots_) return;
-    {
-      pal::LockGuard<pal::Mutex> lk(mu_);
-      for (uint32_t i = 0u; i < capacity_; ++i) {
-        if (slots_[i].occupied) {
-          slots_[i].Ptr()->~T();
-          slots_[i].occupied = false;
-        }
-        slots_[i].~Slot();
-      }
-      pal::FreeAligned(slots_);
-      slots_ = nullptr;
-      capacity_ = 0u;
-      mask_ = 0u;
+    if (holder_) {
+      pal::Delete(holder_);
+      holder_ = nullptr;
     }
+    capacity_ = 0u;
+    meta_offset_ = 0u;
   }
 
-  bool valid() const noexcept { return slots_ != nullptr; }
+  bool valid() const noexcept { return holder_ != nullptr; }
   explicit operator bool() const noexcept { return valid(); }
   uint32_t capacity() const noexcept { return capacity_; }
+  uint32_t SubscriberCount() const noexcept { return hot_.active_subs(); }
 
-  uint32_t SubscriberCount() const noexcept {
-    pal::LockGuard<pal::Mutex> lk(mu_);
-    return active_subs_;
-  }
-
-  /// Publish by copy (available when T is copy-constructible).
   template <typename U = T,
             typename std::enable_if<std::is_copy_constructible<U>::value,
                                     int>::type = 0>
@@ -151,7 +276,6 @@ class ObjectRing {
     return Emplace(stamp_ns, flags, source_id, value);
   }
 
-  /// Publish by move (available when T is move-constructible).
   template <typename U = T,
             typename std::enable_if<std::is_move_constructible<U>::value,
                                     int>::type = 0>
@@ -160,168 +284,67 @@ class ObjectRing {
     return Emplace(stamp_ns, flags, source_id, std::move(value));
   }
 
-  /// Construct T in-place inside the ring slot (zero intermediate object copy).
   template <typename... Args>
   umx_err Emplace(uint64_t stamp_ns, uint16_t flags, uint32_t source_id,
                   Args &&...args) noexcept {
-    if (!valid()) return UMX_ERR_INVALID;
-    {
-      pal::LockGuard<pal::Mutex> lk(mu_);
-      uint64_t min_protected = write_seq_;
-      if (HasBackpressureFloorLocked(&min_protected)) {
-        if (write_seq_ - min_protected >= capacity_) {
-          return UMX_ERR_FULL;
-        }
-      }
-
-      const uint64_t seq = write_seq_;
-      Slot &slot = slots_[seq & mask_];
-      if (slot.occupied) {
-        slot.Ptr()->~T();
-        slot.occupied = false;
-      }
-
-      ::new (static_cast<void *>(&slot.storage)) T(std::forward<Args>(args)...);
-      const uint64_t now_ns = pal::MonotonicTimeNs();
-      slot.occupied = true;
-      slot.moved_out = false;
-      slot.consumed = false;
-      slot.seq = seq;
-      slot.meta.seq = static_cast<uint32_t>(seq & detail::kSeqMask);
-      slot.meta.epoch = 1u;
-      slot.meta.published_ns = now_ns;
-      slot.meta.stamp_ns = (stamp_ns != 0u) ? stamp_ns : now_ns;
-      slot.meta.source_id = source_id;
-      slot.meta.payload_len = static_cast<uint32_t>(sizeof(T));
-      slot.meta.flags = flags;
-
-      ++write_seq_;
-      ++published_count_;
+    if (!holder_) return UMX_ERR_INVALID;
+    auto &c = holder_->core;
+    uint32_t frame_pos = 0u;
+    uint32_t fb = 0u;
+    if (!c.try_reserve_raw(1u, frame_pos, fb)) {
+      return UMX_ERR_FULL;
     }
-    cv_.NotifyAll();
+    const uint32_t frame_off = frame_pos & c.mask();
+    auto *base = static_cast<uint8_t *>(c.payload_ptr(frame_off));
+    if (cfg_.enable_meta) {
+      const uint64_t now_ns = pal::MonotonicTimeNs();
+      CompactMetaHeader m{};
+      m.published_ns = now_ns;
+      m.stamp_ns = (stamp_ns != 0u) ? stamp_ns : now_ns;
+      m.source_id = source_id;
+      m.flags = flags;
+      m.reserved = 0u;
+      ::memcpy(base, &m, sizeof(m));
+    }
+    ::new (static_cast<void *>(base + meta_offset_))
+        T(std::forward<Args>(args)...);
+    c.store_header(frame_off, zeroring::detail::MpmcRingCore::kKindData | 1u,
+                   std::memory_order_release);
+    c.on_frame_committed(1u);
     return UMX_OK;
   }
 
  private:
   friend class ObjectReader<T>;
 
-  struct Slot {
-    typename std::aligned_storage<sizeof(T), alignof(T)>::type storage;
-    SampleMeta meta{};
-    uint64_t seq{0u};
-    bool occupied{false};
-    bool moved_out{false};
-    bool consumed{false};
-
-    T *Ptr() noexcept { return reinterpret_cast<T *>(&storage); }
-    const T *Ptr() const noexcept {
-      return reinterpret_cast<const T *>(&storage);
+  static constexpr zeroring::detail::TypeErasedDestroyRangeFn SelectDestroyFn(
+      bool enable_meta) noexcept {
+    if (std::is_trivially_destructible<T>::value) {
+      return nullptr;
     }
+    return enable_meta ? &detail::LocalDestroyObjectSlot<T, kMetaOffset>
+                       : &detail::LocalDestroyObjectSlot<T, 0u>;
+  }
+
+  struct CoreHolder {
+    zeroring::detail::MpmcRingCore::GroupSlot inline_groups[2]{};
+    zeroring::detail::MpmcRingCore core;
+
+    CoreHolder(const zeroring::MpmcOptions &mopt, uint32_t elem_sz,
+               uint32_t frame_align, uint32_t payload_off,
+               bool enable_meta) noexcept
+        : core(mopt, elem_sz, frame_align, payload_off,
+               std::is_trivially_copyable<T>::value,
+               std::is_copy_assignable<T>::value, SelectDestroyFn(enable_meta),
+               inline_groups, 2u) {}
   };
 
-  struct TrackedConsumer {
-    bool active{false};
-    bool is_strict{false};
-    uint32_t group_id{0u};
-    uint32_t members{0u};
-    uint64_t cursor{0u};
-  };
-
-  static uint32_t RoundUpPow2(uint32_t v) noexcept {
-    if (v <= 1u) return 1u;
-    --v;
-    v |= v >> 1u;
-    v |= v >> 2u;
-    v |= v >> 4u;
-    v |= v >> 8u;
-    v |= v >> 16u;
-    return v + 1u;
-  }
-
-  void AdvanceConsumedLocked() noexcept {
-    while (consumed_seq_ < write_seq_) {
-      const Slot &s = slots_[consumed_seq_ & mask_];
-      if (s.occupied && s.seq == consumed_seq_ && s.consumed) {
-        ++consumed_seq_;
-      } else {
-        break;
-      }
-    }
-  }
-
-  bool HasBackpressureFloorLocked(uint64_t *out_min) noexcept {
-    bool has_floor = false;
-    uint64_t min_seq = write_seq_;
-
-    bool any_strict = false;
-    for (uint32_t i = 0u; i < kMaxGroups; ++i) {
-      if (consumers_[i].active && consumers_[i].is_strict) {
-        any_strict = true;
-        if (!has_floor || consumers_[i].cursor < min_seq) {
-          min_seq = consumers_[i].cursor;
-          has_floor = true;
-        }
-      }
-    }
-
-    if (!any_strict && cfg_.overflow == OverflowPolicy::kRejectNew) {
-      if (!has_floor || floor_seq_ < min_seq) {
-        min_seq = floor_seq_;
-        has_floor = true;
-      }
-    }
-
-    if (cfg_.retention == RetentionPolicy::kAtLeastOneConsumed) {
-      AdvanceConsumedLocked();
-      if (!has_floor || consumed_seq_ < min_seq) {
-        min_seq = consumed_seq_;
-        has_floor = true;
-      }
-    }
-
-    if (out_min) *out_min = min_seq;
-    return has_floor;
-  }
-
-  uint64_t ComputeInitialCursorLocked(StartPosition sp) const noexcept {
-    if (sp == StartPosition::kFromCurrent) return write_seq_;
-    if (sp == StartPosition::kFromLatest) {
-      return published_count_ > 0u ? (write_seq_ - 1u) : write_seq_;
-    }
-    if (sp == StartPosition::kFromEarliest) {
-      if (published_count_ == 0u) return write_seq_;
-      return write_seq_ > capacity_ ? (write_seq_ - capacity_) : 0u;
-    }
-
-    // StartPosition::kAuto
-    if (cfg_.retention == RetentionPolicy::kAtLeastOneConsumed &&
-        published_count_ > 0u && consumed_seq_ < write_seq_ &&
-        (write_seq_ - consumed_seq_) <= capacity_) {
-      return consumed_seq_;
-    }
-    if (cfg_.durability == Durability::kTransientLocal &&
-        published_count_ > 0u) {
-      if (cfg_.overflow == OverflowPolicy::kRejectNew &&
-          floor_seq_ < write_seq_ && (write_seq_ - floor_seq_) <= capacity_) {
-        return floor_seq_;
-      }
-      return write_seq_ - 1u;
-    }
-    return write_seq_;
-  }
-
-  mutable pal::Mutex mu_{};
-  pal::CondVar cv_{};
-  Slot *slots_{nullptr};
-  uint32_t capacity_{0u};
-  uint32_t mask_{0u};
+  CoreHolder *holder_{nullptr};
+  ChannelHotHeader hot_{};
+  zeroring::NotifyHooks hooks_{};
   LocalChannelConfig cfg_{};
-  uint64_t write_seq_{0u};
-  uint64_t published_count_{0u};
-  uint64_t floor_seq_{0u};
-  uint64_t consumed_seq_{0u};
-  uint32_t active_subs_{0u};
-  TrackedConsumer consumers_[kMaxGroups]{};
+  uint32_t capacity_{0u};
+  uint32_t meta_offset_{0u};
 };
 
 /// Subscriber endpoint attached to a process-local `ObjectRing<T>`.
@@ -336,32 +359,26 @@ class ObjectReader {
 
   ObjectReader(ObjectReader &&other) noexcept
       : ring_(other.ring_),
-        policy_(other.policy_),
-        group_id_(other.group_id_),
-        is_strict_(other.is_strict_),
-        cursor_(other.cursor_),
-        dropped_count_(other.dropped_count_),
+        state_(other.state_),
         max_age_ns_(other.max_age_ns_),
-        expired_count_(other.expired_count_),
-        consumer_slot_(other.consumer_slot_) {
+        expired_count_(other.expired_count_) {
     other.ring_ = nullptr;
-    other.consumer_slot_ = -1;
+    other.state_ = nullptr;
+    other.max_age_ns_ = 0u;
+    other.expired_count_ = 0u;
   }
 
   ObjectReader &operator=(ObjectReader &&other) noexcept {
     if (this != &other) {
       Close();
       ring_ = other.ring_;
-      policy_ = other.policy_;
-      group_id_ = other.group_id_;
-      is_strict_ = other.is_strict_;
-      cursor_ = other.cursor_;
-      dropped_count_ = other.dropped_count_;
+      state_ = other.state_;
       max_age_ns_ = other.max_age_ns_;
       expired_count_ = other.expired_count_;
-      consumer_slot_ = other.consumer_slot_;
       other.ring_ = nullptr;
-      other.consumer_slot_ = -1;
+      other.state_ = nullptr;
+      other.max_age_ns_ = 0u;
+      other.expired_count_ = 0u;
     }
     return *this;
   }
@@ -382,129 +399,121 @@ class ObjectReader {
     if (eff_strict && opts.consume == ConsumePolicy::kLatest) {
       return UMX_ERR_INVALID;
     }
-
-    Close();
-    pal::LockGuard<pal::Mutex> lk(ring.mu_);
-    int8_t slot_idx = -1;
-    uint64_t init_cur = ring.ComputeInitialCursorLocked(opts.start_pos);
-
-    if (eff_strict || opts.group_id != 0u) {
-      if (opts.group_id != 0u) {
-        for (uint32_t i = 0u; i < ObjectRing<T>::kMaxGroups; ++i) {
-          auto &c = ring.consumers_[i];
-          if (c.active && c.group_id == opts.group_id) {
-            if (c.is_strict != eff_strict) {
-              return UMX_ERR_QOS_MISMATCH;
-            }
-            ++c.members;
-            slot_idx = static_cast<int8_t>(i);
-            init_cur = c.cursor;
-            break;
-          }
-        }
-      }
-      if (slot_idx < 0) {
-        for (uint32_t i = 0u; i < ObjectRing<T>::kMaxGroups; ++i) {
-          auto &c = ring.consumers_[i];
-          if (!c.active) {
-            c.active = true;
-            c.is_strict = eff_strict;
-            c.group_id = opts.group_id;
-            c.members = 1u;
-            c.cursor = init_cur;
-            slot_idx = static_cast<int8_t>(i);
-            break;
-          }
-        }
-        if (slot_idx < 0) {
-          return UMX_ERR_BUSY;
-        }
-      }
+    if ((opts.group_id &
+         zeroring::detail::ConsumerGroupTable::kExclusiveSubBit) != 0u) {
+      return UMX_ERR_INVALID;
     }
 
-    ++ring.active_subs_;
+    Close();
+
+    auto *rs = pal::New<ReaderState>();
+    if (!rs) return UMX_ERR_NO_MEM;
+
+    auto &c = ring.holder_->core;
+    const zeroring::SubscribeStart start =
+        detail::LocalResolveStart(opts.start_pos, ring.cfg_);
+    const zeroring::DeliveryMode deliv =
+        (opts.delivery == DeliveryMode::kStrict)
+            ? zeroring::DeliveryMode::kStrict
+            : ((opts.delivery == DeliveryMode::kBestEffort)
+                   ? zeroring::DeliveryMode::kBestEffort
+                   : zeroring::DeliveryMode::kAuto);
+    const zeroring::ConsumePolicy cons =
+        (opts.consume == ConsumePolicy::kLatest)
+            ? zeroring::ConsumePolicy::kLatest
+            : zeroring::ConsumePolicy::kSequential;
+
+    const bool use_consumer =
+        !std::is_copy_assignable<T>::value || (opts.group_id != 0u);
+    bool ok = false;
+    if (use_consumer) {
+      zeroring::ConsumerOptions copts{opts.group_id, start, deliv, cons};
+      rs->is_subscriber = false;
+      ok = c.init_consumer(copts, rs->group_id, rs->delivery_mode,
+                           rs->consume_policy, rs->is_strict, rs->group,
+                           rs->primary_pin);
+    } else {
+      zeroring::SubscriberOptions sopts{start, deliv, cons};
+      rs->is_subscriber = true;
+      rs->group = &rs->embedded_group;
+      ok = c.init_subscriber(sopts, &rs->embedded_group, rs->delivery_mode,
+                             rs->consume_policy, rs->is_strict, rs->primary_pin);
+    }
+
+    if (!ok) {
+      pal::Delete(rs);
+      if (opts.group_id != 0u && c.group_members(opts.group_id) > 0u) {
+        return UMX_ERR_QOS_MISMATCH;
+      }
+      return UMX_ERR_NO_MEM;
+    }
+
+    ring.hot_.active_endpoints.fetch_add(ChannelHotHeader::kSubStep,
+                                         std::memory_order_acq_rel);
     ring_ = &ring;
-    policy_ = opts.consume;
-    group_id_ = opts.group_id;
-    is_strict_ = eff_strict;
-    cursor_ = init_cur;
-    dropped_count_ = 0u;
+    state_ = rs;
     expired_count_ = 0u;
-    consumer_slot_ = slot_idx;
     return UMX_OK;
   }
 
   void Close() noexcept {
-    if (!ring_) return;
-    pal::LockGuard<pal::Mutex> lk(ring_->mu_);
-    if (consumer_slot_ >= 0) {
-      auto &c = ring_->consumers_[consumer_slot_];
-      if (c.active) {
-        if (c.members > 1u) {
-          --c.members;
-        } else {
-          c = typename ObjectRing<T>::TrackedConsumer{};
-        }
+    if (ring_ && state_) {
+      ring_->holder_->core.teardown_reader(state_->pending, state_->primary_pin,
+                                           state_->group, state_->is_subscriber);
+      pal::Delete(state_);
+      state_ = nullptr;
+      ring_->hot_.active_endpoints.fetch_sub(ChannelHotHeader::kSubStep,
+                                             std::memory_order_acq_rel);
+      ring_ = nullptr;
+    } else {
+      if (state_) {
+        pal::Delete(state_);
+        state_ = nullptr;
       }
-      consumer_slot_ = -1;
+      ring_ = nullptr;
     }
-    if (ring_->active_subs_ > 0u) {
-      --ring_->active_subs_;
-    }
-    ring_ = nullptr;
-    is_strict_ = false;
-    group_id_ = 0u;
   }
 
-  bool valid() const noexcept { return ring_ != nullptr; }
+  bool valid() const noexcept { return ring_ != nullptr && state_ != nullptr; }
   explicit operator bool() const noexcept { return valid(); }
 
   void SetMaxAgeNs(uint64_t max_age_ns) noexcept { max_age_ns_ = max_age_ns; }
   uint64_t max_age_ns() const noexcept { return max_age_ns_; }
-  uint64_t dropped_count() const noexcept { return dropped_count_; }
   uint64_t expired_count() const noexcept { return expired_count_; }
-  uint32_t group_id() const noexcept { return group_id_; }
-  bool is_strict() const noexcept { return is_strict_; }
+  uint32_t group_id() const noexcept { return state_ ? state_->group_id : 0u; }
+  bool is_strict() const noexcept { return state_ && state_->is_strict; }
+
+  uint64_t dropped_count() const noexcept {
+    return (state_ && state_->group)
+               ? state_->group->dropped_frames.load(std::memory_order_acquire)
+               : 0u;
+  }
 
   bool HasData() const noexcept {
-    if (!ring_) return false;
-    pal::LockGuard<pal::Mutex> lk(ring_->mu_);
-    return HasDataLocked();
+    return valid() &&
+           detail::LocalMpmcHasData(ring_->holder_->core, state_->group);
+  }
+
+  WaitChannelItem MakeWaitItem() const noexcept {
+    if (!valid()) return WaitChannelItem{};
+    WaitChannelItem item{};
+    item.hot = &ring_->hot_;
+    item.pred = &ObjectReader::HasDataPred;
+    item.ctx = const_cast<ObjectReader *>(this);
+    item.shared = false;
+    return item;
   }
 
   umx_err WaitForData(int64_t timeout_ns,
                       const std::atomic<bool> *cancel = nullptr) const noexcept {
-    if (!ring_) return UMX_ERR_INVALID;
-    pal::UniqueLock<pal::Mutex> lk(ring_->mu_);
-    if (HasDataLocked()) return UMX_OK;
-    if (cancel && cancel->load(std::memory_order_acquire)) {
-      return UMX_ERR_CANCELED;
-    }
-    if (timeout_ns == 0) return UMX_ERR_TIMEOUT;
-
-    const bool infinite = (timeout_ns < 0);
-    const uint64_t deadline =
-        infinite ? UINT64_MAX
-                 : (pal::MonotonicTimeNs() + static_cast<uint64_t>(timeout_ns));
-    while (!HasDataLocked()) {
-      if (cancel && cancel->load(std::memory_order_acquire)) {
-        return UMX_ERR_CANCELED;
-      }
-      if (infinite) {
-        ring_->cv_.WaitForNs(ring_->mu_, 5ULL * pal::kNsPerMs);
-      } else {
-        const uint64_t now = pal::MonotonicTimeNs();
-        if (now >= deadline) return UMX_ERR_TIMEOUT;
-        const uint64_t rem = deadline - now;
-        const uint64_t slice =
-            (cancel && rem > 5ULL * pal::kNsPerMs) ? (5ULL * pal::kNsPerMs) : rem;
-        ring_->cv_.WaitForNs(ring_->mu_, slice);
-      }
-    }
-    return UMX_OK;
+    if (!valid()) return UMX_ERR_INVALID;
+    WakeOptions wopts{};
+    wopts.shared = false;
+    return WaitChannelBell(&ring_->hot_, &ObjectReader::HasDataPred,
+                           const_cast<ObjectReader *>(this), timeout_ns, wopts,
+                           cancel);
   }
 
-  /// Copy-take next object (supports N-subscriber broadcast & competing groups).
   template <typename U = T,
             typename std::enable_if<std::is_copy_assignable<U>::value,
                                     int>::type = 0>
@@ -512,8 +521,6 @@ class ObjectReader {
     return TryTakeImpl(out, meta_out, /*move_out=*/false);
   }
 
-  /// Move-take next object (required for move-only types like std::unique_ptr;
-  /// transfers ownership out of the ring slot so only one consumer receives it).
   template <typename U = T,
             typename std::enable_if<std::is_move_assignable<U>::value,
                                     int>::type = 0>
@@ -539,82 +546,65 @@ class ObjectReader {
   }
 
  private:
-  uint64_t &ActiveCursorLocked() noexcept {
-    return (group_id_ != 0u && consumer_slot_ >= 0)
-               ? ring_->consumers_[consumer_slot_].cursor
-               : cursor_;
-  }
+  struct ReaderState {
+    zeroring::detail::MpmcRingCore::GroupSlot embedded_group{};
+    zeroring::detail::MpmcRingCore::GroupSlot *group{nullptr};
+    zeroring::detail::MpmcRingCore::PinSlot *primary_pin{nullptr};
+    zeroring::detail::MpmcCompactPendingFrame pending{};
+    uint32_t group_id{0u};
+    zeroring::DeliveryMode delivery_mode{zeroring::DeliveryMode::kAuto};
+    zeroring::ConsumePolicy consume_policy{zeroring::ConsumePolicy::kSequential};
+    bool is_strict{false};
+    bool is_subscriber{false};
+  };
 
-  uint64_t ReadCursorLocked() const noexcept {
-    return (group_id_ != 0u && consumer_slot_ >= 0)
-               ? ring_->consumers_[consumer_slot_].cursor
-               : cursor_;
-  }
-
-  bool HasDataLocked() const noexcept {
-    if (ring_->published_count_ == 0u) return false;
-    return ReadCursorLocked() < ring_->write_seq_;
+  static bool HasDataPred(void *ctx) noexcept {
+    return static_cast<const ObjectReader *>(ctx)->HasData();
   }
 
   umx_err TryTakeImpl(T *out, SampleMeta *meta_out, bool move_out) noexcept {
-    if (!ring_ || !out) return UMX_ERR_INVALID;
-    pal::LockGuard<pal::Mutex> lk(ring_->mu_);
+    if (!valid() || !out) return UMX_ERR_INVALID;
+    auto &c = ring_->holder_->core;
+    const bool has_meta = ring_->cfg_.enable_meta;
+
     for (;;) {
-      if (ring_->published_count_ == 0u) return UMX_ERR_EMPTY;
-      uint64_t &cur = ActiveCursorLocked();
-      if (cur >= ring_->write_seq_) return UMX_ERR_EMPTY;
+      zeroring::detail::MpmcClaimedSpan span{};
+      zeroring::detail::MpmcRingCore::PinSlot *pin =
+          state_->is_subscriber
+              ? c.claim_sub_batch_raw(state_->group, state_->primary_pin,
+                                      state_->consume_policy, 1u, span)
+              : c.claim_competing_batch_raw(state_->group, state_->primary_pin,
+                                            state_->consume_policy,
+                                            state_->is_strict, 1u, span);
+      if (!pin) return UMX_ERR_EMPTY;
 
-      uint64_t desired = cur;
-      if (policy_ == ConsumePolicy::kLatest) {
-        const uint64_t latest = ring_->write_seq_ - 1u;
-        if (latest > cur) {
-          dropped_count_ += (latest - cur);
-        }
-        desired = latest;
-      } else {
-        const uint64_t oldest = (ring_->write_seq_ > ring_->capacity_)
-                                    ? (ring_->write_seq_ - ring_->capacity_)
-                                    : 0u;
-        if (desired < oldest) {
-          dropped_count_ += (oldest - desired);
-          desired = oldest;
-        }
-      }
-
-      auto &slot = ring_->slots_[desired & ring_->mask_];
-      cur = desired + 1u;
-      if (group_id_ == 0u && consumer_slot_ >= 0) {
-        ring_->consumers_[consumer_slot_].cursor = cur;
-      }
-      if (is_strict_ && cur > ring_->floor_seq_) {
-        ring_->floor_seq_ = cur;
-      }
-
-      if (!slot.occupied || slot.seq != desired || slot.moved_out) {
-        continue;
-      }
-
-      if (max_age_ns_ > 0u) {
-        const uint64_t now = pal::MonotonicTimeNs();
-        if (now > slot.meta.published_ns &&
-            (now - slot.meta.published_ns) > max_age_ns_) {
-          ++expired_count_;
-          slot.consumed = true;
-          if (ring_->cfg_.retention == RetentionPolicy::kAtLeastOneConsumed) {
-            ring_->AdvanceConsumedLocked();
+      auto *base = static_cast<uint8_t *>(c.payload_ptr(span.first_data_off));
+      SampleMeta m{};
+      if (has_meta) {
+        CompactMetaHeader hdr{};
+        ::memcpy(&hdr, base, sizeof(hdr));
+        if (max_age_ns_ > 0u) {
+          const uint64_t now = pal::MonotonicTimeNs();
+          if (now > hdr.published_ns &&
+              (now - hdr.published_ns) > max_age_ns_) {
+            c.release_pin_batch(pin);
+            ++expired_count_;
+            continue;
           }
-          continue;
         }
+        m.published_ns = hdr.published_ns;
+        m.stamp_ns = hdr.stamp_ns;
+        m.source_id = hdr.source_id;
+        m.payload_len = static_cast<uint32_t>(sizeof(T));
+        m.flags = hdr.flags;
+      } else {
+        m.payload_len = static_cast<uint32_t>(sizeof(T));
       }
 
-      AssignValue(out, slot, move_out);
-      slot.consumed = true;
-      if (ring_->cfg_.retention == RetentionPolicy::kAtLeastOneConsumed) {
-        ring_->AdvanceConsumedLocked();
-      }
-      if (meta_out) {
-        *meta_out = slot.meta;
-      }
+      auto *obj = reinterpret_cast<T *>(base + ring_->meta_offset_);
+      AssignOut(out, obj, move_out && !state_->is_subscriber);
+      c.release_pin_batch(pin);
+      if (meta_out) *meta_out = m;
       return UMX_OK;
     }
   }
@@ -623,13 +613,11 @@ class ObjectReader {
             typename std::enable_if<std::is_copy_assignable<U>::value &&
                                         std::is_move_assignable<U>::value,
                                     int>::type = 0>
-  static void AssignValue(T *out, typename ObjectRing<T>::Slot &slot,
-                          bool move_out) noexcept {
+  static void AssignOut(T *dst, T *src, bool move_out) noexcept {
     if (move_out) {
-      *out = std::move(*slot.Ptr());
-      slot.moved_out = true;
+      *dst = std::move(*src);
     } else {
-      *out = *slot.Ptr();
+      *dst = *src;
     }
   }
 
@@ -637,24 +625,21 @@ class ObjectReader {
             typename std::enable_if<std::is_copy_assignable<U>::value &&
                                         !std::is_move_assignable<U>::value,
                                     int>::type = 0>
-  static void AssignValue(T *out, typename ObjectRing<T>::Slot &slot,
-                          bool /*move_out*/) noexcept {
-    *out = *slot.Ptr();
+  static void AssignOut(T *dst, T *src, bool /*move_out*/) noexcept {
+    *dst = *src;
   }
 
   template <typename U = T,
             typename std::enable_if<!std::is_copy_assignable<U>::value &&
                                         std::is_move_assignable<U>::value,
                                     int>::type = 0>
-  static void AssignValue(T *out, typename ObjectRing<T>::Slot &slot,
-                          bool /*move_out*/) noexcept {
-    *out = std::move(*slot.Ptr());
-    slot.moved_out = true;
+  static void AssignOut(T *dst, T *src, bool /*move_out*/) noexcept {
+    *dst = std::move(*src);
   }
 
   umx_err TakeLoop(T *out, int64_t timeout_ns, SampleMeta *meta_out,
                    const std::atomic<bool> *cancel, bool move_out) noexcept {
-    if (!ring_ || !out) return UMX_ERR_INVALID;
+    if (!valid() || !out) return UMX_ERR_INVALID;
     const bool infinite = (timeout_ns < 0);
     const uint64_t deadline =
         (timeout_ns > 0)
@@ -676,14 +661,9 @@ class ObjectReader {
   }
 
   ObjectRing<T> *ring_{nullptr};
-  ConsumePolicy policy_{ConsumePolicy::kSequential};
-  uint32_t group_id_{0u};
-  bool is_strict_{false};
-  uint64_t cursor_{0u};
-  uint64_t dropped_count_{0u};
+  ReaderState *state_{nullptr};
   uint64_t max_age_ns_{0u};
   uint64_t expired_count_{0u};
-  int8_t consumer_slot_{-1};
 };
 
 }  // namespace umx

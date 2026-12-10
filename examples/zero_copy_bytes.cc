@@ -72,7 +72,9 @@ int main() {
   qos.queue_depth = 8u;
   qos.arena_bytes = 8192u;
   qos.payload_align = 64u;
+  qos.policy = umx::QueuePolicy::kReliable;
   qos.encoding = umx::Codec<PointBatch>::kEncoding;
+  qos.enable_meta = true;
 
   const umx::BytesTopic kLidar("/lidar/points", qos,
                                umx::Codec<PointBatch>::kTypeHash);

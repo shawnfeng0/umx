@@ -347,6 +347,7 @@ TEST(UmxEventLoopTest, EasyFacadeOneLinePublishReadAndSubscriptionGuard) {
   umx::TopicQos qos{};
   qos.scope = umx::Scope::kProcess;
   qos.queue_depth = 4u;
+  qos.enable_meta = true;
   const umx::Topic<ImuMsg> kImu("/easy/imu", qos);
 
   // 1. One-line Publish & Read (zero background threads started yet!)

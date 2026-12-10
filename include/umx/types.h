@@ -58,6 +58,12 @@ typedef enum {
 } umx_scope_t;
 
 typedef enum {
+  UMX_QUEUE_POLICY_AUTO = 0,        /**< Infer from overflow/retention (default kBestEffort) */
+  UMX_QUEUE_POLICY_BEST_EFFORT = 1, /**< Lock-free 0-spin SlotPubSubRingCore (drop-oldest broadcast) */
+  UMX_QUEUE_POLICY_RELIABLE = 2,    /**< Lock-free MpmcRingCore (strict/mixed/groups/pin zero-copy) */
+} umx_queue_policy_t;
+
+typedef enum {
   UMX_OVERFLOW_OVERWRITE_OLDEST = 0, /**< Never block publisher; overwrite oldest */
   UMX_OVERFLOW_REJECT_NEW = 1,       /**< Return UMX_ERR_FULL when ring/pool is full */
 } umx_overflow_policy_t;
@@ -128,6 +134,12 @@ enum class Scope : uint8_t {
   kExportable = UMX_SCOPE_EXPORTABLE,
 };
 
+enum class QueuePolicy : uint8_t {
+  kAuto = UMX_QUEUE_POLICY_AUTO,
+  kBestEffort = UMX_QUEUE_POLICY_BEST_EFFORT,
+  kReliable = UMX_QUEUE_POLICY_RELIABLE,
+};
+
 enum class OverflowPolicy : uint8_t {
   kOverwriteOldest = UMX_OVERFLOW_OVERWRITE_OLDEST,
   kRejectNew = UMX_OVERFLOW_REJECT_NEW,
@@ -142,6 +154,17 @@ enum class RetentionPolicy : uint8_t {
   kDefault = UMX_RETENTION_DEFAULT,
   kAtLeastOneConsumed = UMX_RETENTION_AT_LEAST_ONE,
 };
+
+inline constexpr QueuePolicy ResolveQueuePolicy(
+    QueuePolicy policy, OverflowPolicy overflow,
+    RetentionPolicy retention) noexcept {
+  return (policy != QueuePolicy::kAuto)
+             ? policy
+             : ((overflow == OverflowPolicy::kRejectNew ||
+                 retention == RetentionPolicy::kAtLeastOneConsumed)
+                    ? QueuePolicy::kReliable
+                    : QueuePolicy::kBestEffort);
+}
 
 enum class DeliveryMode : uint8_t {
   kAuto = UMX_DELIVERY_AUTO,

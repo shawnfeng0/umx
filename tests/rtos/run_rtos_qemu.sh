@@ -70,9 +70,6 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/types.cc" -o "${BDIR}/types.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/region.cc" -o "${BDIR}/region.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/wake.cc" -o "${BDIR}/wake.o"
-  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/inline_ring.cc" -o "${BDIR}/inline_ring.o"
-  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/zero_copy_ring.cc" -o "${BDIR}/zero_copy_ring.o"
-  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/frame_pool.cc" -o "${BDIR}/frame_pool.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/node.cc" -o "${BDIR}/node.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/event_loop.cc" -o "${BDIR}/event_loop.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/api/umx_c.cc" -o "${BDIR}/umx_c.o"
@@ -85,7 +82,7 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   fi
   echo "[PASS] ARM Cortex-M3 0 __atomic_*_8 symbol gate passed!"
   arm-none-eabi-size "${BDIR}/pal_posix.o" "${BDIR}/types.o" "${BDIR}/region.o" \
-    "${BDIR}/wake.o" "${BDIR}/inline_ring.o" "${BDIR}/zero_copy_ring.o"
+    "${BDIR}/wake.o" "${BDIR}/node.o" "${BDIR}/event_loop.o"
 
   BOARD_LIB="$(find "${NUTTX}" -name "libboard.a" | head -n 1)"
   HEAD_OBJ="$(find "${NUTTX}/arch/arm/src" -maxdepth 1 -name "*vector*.o" | head -n 1)"
@@ -99,8 +96,8 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
     "${HEAD_OBJ}" \
     "${BDIR}/pal_posix.o" "${BDIR}/umx_ev.o" "${BDIR}/umx_ev_source.o" \
     "${BDIR}/umx_link_codec.o" "${BDIR}/umx_link_bridge.o" "${BDIR}/umx_wq.o" \
-    "${BDIR}/types.o" "${BDIR}/region.o" "${BDIR}/wake.o" "${BDIR}/inline_ring.o" \
-    "${BDIR}/zero_copy_ring.o" "${BDIR}/frame_pool.o" "${BDIR}/node.o" "${BDIR}/event_loop.o" "${BDIR}/umx_c.o" \
+    "${BDIR}/types.o" "${BDIR}/region.o" "${BDIR}/wake.o" \
+    "${BDIR}/node.o" "${BDIR}/event_loop.o" "${BDIR}/umx_c.o" \
     "${BDIR}/umx_rtos_smoke.o" \
     --start-group \
     "${BOARD_LIB}" \

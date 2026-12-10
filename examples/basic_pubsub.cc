@@ -25,10 +25,13 @@ UMX_ASSERT_WIRE_POD(ImuSample, 28);
 
 static constexpr umx::TopicQos kProcessQos = {
     8u,
+    umx::QueuePolicy::kAuto,
     umx::OverflowPolicy::kOverwriteOldest,
     umx::Durability::kTransientLocal,
     umx::Scope::kProcess,
     umx::Encoding::kRawPod,
+    umx::RetentionPolicy::kDefault,
+    true,
 };
 
 static constexpr umx::TopicGroup<ImuSample> kImuGroup("/sensor/imu", kProcessQos);

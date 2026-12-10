@@ -33,9 +33,10 @@ int main() {
   umx::BytesTopicQos qos{};
   qos.arena_bytes = 128u * 1024u;
   qos.queue_depth = 32u;
-  qos.max_subscribers = 8u;
+  qos.policy = umx::QueuePolicy::kReliable;
   qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
   qos.scope = umx::Scope::kProcess;
+  qos.enable_meta = true;
 
   umx::BytesTopic mic("/example/audio/mic", qos);
   auto pub = node.AdvertiseBytes(mic);

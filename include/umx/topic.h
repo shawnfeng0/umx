@@ -170,11 +170,13 @@ constexpr uint32_t TypeHash() noexcept {
 
 struct TopicQos {
   uint32_t queue_depth{8u};
+  QueuePolicy policy{QueuePolicy::kAuto};
   OverflowPolicy overflow{OverflowPolicy::kOverwriteOldest};
   Durability durability{Durability::kTransientLocal};
   Scope scope{Scope::kMachine};
   Encoding encoding{Encoding::kRawPod};
   RetentionPolicy retention{RetentionPolicy::kDefault};
+  bool enable_meta{false};
 };
 
 struct BytesTopicQos {
@@ -182,22 +184,13 @@ struct BytesTopicQos {
   size_t arena_bytes{65536u};
   uint32_t payload_align{64u};
   uint32_t max_payload_size{0u};
-  uint32_t max_subscribers{8u};
+  QueuePolicy policy{QueuePolicy::kAuto};
   OverflowPolicy overflow{OverflowPolicy::kOverwriteOldest};
   Durability durability{Durability::kTransientLocal};
   Scope scope{Scope::kMachine};
   Encoding encoding{Encoding::kRawBytes};
   RetentionPolicy retention{RetentionPolicy::kDefault};
-};
-
-struct FrameTopicQos {
-  uint32_t frame_bytes{0u};      ///< Fixed max byte size per raw frame (required > 0)
-  uint32_t slot_count{4u};       ///< Total frame slots in [2, 256]; >= MaxPinned + 2
-  uint32_t payload_align{64u};   ///< Power of 2 in [8, 128]; default 64B (SIMD/DMA)
-  uint32_t max_subscribers{8u};  ///< HeldTable slots in [1, 16]
-  Durability durability{Durability::kTransientLocal};
-  Scope scope{Scope::kMachine};
-  Encoding encoding{Encoding::kRawBytes};
+  bool enable_meta{false};
 };
 
 // ============================================================================
@@ -401,57 +394,6 @@ struct BytesTopicGroup {
 
   BoundBytesTopic operator[](const char *key) const noexcept {
     return BoundBytesTopic{TopicPath::MakeFromKey(prefix, key), qos, type_hash};
-  }
-};
-
-// ============================================================================
-// Fixed-Size Large-Frame Zero-Copy FrameTopic & FrameTopicGroup (Mode C)
-// ============================================================================
-
-struct FrameTopic {
-  const char *path;
-  FrameTopicQos qos;
-  uint32_t type_hash;
-
-  constexpr explicit FrameTopic(const char *p,
-                                FrameTopicQos q = FrameTopicQos{},
-                                uint32_t hash = 0u) noexcept
-      : path(p), qos(q), type_hash(hash) {}
-};
-
-struct BoundFrameTopic {
-  TopicPath path;
-  FrameTopicQos qos;
-  uint32_t type_hash;
-
-  const char *c_str() const noexcept { return path.c_str(); }
-};
-
-struct FrameTopicGroup {
-  const char *prefix;
-  FrameTopicQos qos;
-  uint32_t type_hash;
-
-  constexpr explicit FrameTopicGroup(const char *pfx,
-                                     FrameTopicQos q = FrameTopicQos{},
-                                     uint32_t hash = 0u) noexcept
-      : prefix(pfx), qos(q), type_hash(hash) {}
-
-  template <typename Int,
-            typename std::enable_if<std::is_integral<Int>::value &&
-                                        !std::is_same<Int, bool>::value,
-                                    int>::type = 0>
-  BoundFrameTopic operator[](Int index) const noexcept {
-    uint32_t idx = 0u;
-    if (!detail::ToTopicIndex(index, &idx)) {
-      return BoundFrameTopic{TopicPath{}, qos, type_hash};
-    }
-    return BoundFrameTopic{TopicPath::MakeFromIndex(prefix, idx), qos,
-                           type_hash};
-  }
-
-  BoundFrameTopic operator[](const char *key) const noexcept {
-    return BoundFrameTopic{TopicPath::MakeFromKey(prefix, key), qos, type_hash};
   }
 };
 

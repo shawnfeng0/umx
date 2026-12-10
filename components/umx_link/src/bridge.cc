@@ -415,6 +415,7 @@ Bridge::ImportEndpoint *Bridge::FindOrCreateImportEndpoint(
     cfg.durability = rule.durability;
     cfg.scope = rule.local_scope;
     cfg.encoding = hdr.encoding;
+    cfg.enable_meta = true;
     pub = node_->AdvertiseRaw(local_topic, cfg);
   }
   if (!pub.valid()) {

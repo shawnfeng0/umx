@@ -65,12 +65,14 @@ TEST(UmxV02Test, LifespanFiltersStaleInlineBytesAndRawSamples) {
   iqos.scope = umx::Scope::kProcess;
   iqos.queue_depth = 8u;
   iqos.durability = umx::Durability::kVolatile;
+  iqos.enable_meta = true;
 
   umx::BytesTopicQos bqos{};
   bqos.scope = umx::Scope::kProcess;
   bqos.queue_depth = 8u;
   bqos.arena_bytes = 2048u;
   bqos.durability = umx::Durability::kVolatile;
+  bqos.enable_meta = true;
 
   auto ipub = node.Advertise<SensorMsg>("/life/sensor", iqos);
   auto isub = node.Subscribe<SensorMsg>("/life/sensor", iqos);
@@ -166,6 +168,7 @@ TEST(UmxV02Test, EventLoopOnGroupDataHotDiscoveryAndFiltering) {
   qos.scope = umx::Scope::kProcess;
   qos.queue_depth = 4u;
   qos.durability = umx::Durability::kTransientLocal;
+  qos.enable_meta = true;
 
   const umx::TopicGroup<SensorMsg> kSensors("/grp/imu", qos);
 

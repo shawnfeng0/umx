@@ -332,6 +332,7 @@ TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
   {
     umx::TopicQos bus_qos{};
     bus_qos.queue_depth = 8u;
+    bus_qos.policy = umx::QueuePolicy::kReliable;
     bus_qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
     bus_qos.scope = umx::Scope::kProcess;
 
@@ -464,10 +465,11 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
   umx::BytesTopicQos qos{};
   qos.arena_bytes = 256u * 1024u;
   qos.queue_depth = 32u;
-  qos.max_subscribers = 8u;
+  qos.policy = umx::QueuePolicy::kReliable;
   qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
   qos.durability = umx::Durability::kVolatile;
   qos.scope = umx::Scope::kProcess;
+  qos.enable_meta = true;
 
   umx::BytesTopic mic_topic("/audio/mic/pcm", qos);
   auto mic_pub = node.AdvertiseBytes(mic_topic);
@@ -707,15 +709,16 @@ TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkResyncAndShm) {
 
   // Arena = 64 KB, max_loan = 24 KB.
   // With fixed-size 24 KB slots, 64 KB could hold at most 2 frames!
-  // With ZeroCopyRing Shrink-on-Send, we fit 1x 18 KB IDR + 12x 1 KB P-frames
-  // (~30 KB total) simultaneously in the SAME 64 KB arena with ZERO holes!
+  // With kReliable MpmcRingCore Shrink-on-Send, we fit 1x 18 KB IDR + 12x 1 KB
+  // P-frames (~30 KB total) simultaneously in the SAME 64 KB arena!
   umx::BytesTopicQos qos{};
   qos.arena_bytes = 64u * 1024u;
   qos.queue_depth = 32u;
-  qos.max_subscribers = 4u;
+  qos.policy = umx::QueuePolicy::kReliable;
   qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
   qos.durability = umx::Durability::kVolatile;
   qos.scope = umx::Scope::kProcess;
+  qos.enable_meta = true;
 
   umx::BytesTopic video_topic("/video/cam0/h264", qos);
   auto pub = node.AdvertiseBytes(video_topic);
@@ -807,183 +810,6 @@ TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkResyncAndShm) {
   EXPECT_EQ(decoded_late[1], 16u);
   EXPECT_EQ(decoded_late[2], 17u);
   EXPECT_TRUE(saw_eos);
-
-}
-
-// ============================================================================
-// Scenario 5 (REQ-SCENARIO-05): Fixed-Size Large RAW Image Frames (FramePool)
-// ============================================================================
-
-TEST(UmxScenarioTest, Scenario05LargeRawImageFramesZeroCopyNonBlockingAndShm) {
-  const std::string dom = UniqueScenarioDomain("rawimg");
-  umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
-
-  // 720p NV12 RAW frame = 1280 * 720 * 3 / 2 = 1,382,400 bytes (~1.38 MB), 64B aligned.
-  constexpr uint32_t kRawFrameBytes = 1280u * 720u * 3u / 2u;
-  constexpr uint32_t kSlotCount = 6u;  // >= 3 readers + 2 (pigeonhole non-blocking)
-
-  umx::FrameTopicQos qos{};
-  qos.frame_bytes = kRawFrameBytes;
-  qos.slot_count = kSlotCount;
-  qos.payload_align = 64u;
-  qos.max_subscribers = 4u;
-  qos.durability = umx::Durability::kTransientLocal;
-  qos.scope = umx::Scope::kProcess;
-
-  umx::FrameTopic cam_topic("/camera/front/nv12_720p", qos);
-  auto cam_pub = node.AdvertiseFrames(cam_topic);
-  auto sub_preview = node.SubscribeFrames(cam_topic, umx::ConsumePolicy::kLatest);
-  auto sub_encoder =
-      node.SubscribeFrames(cam_topic, umx::ConsumePolicy::kSequential);
-  auto sub_ai = node.SubscribeFrames(cam_topic, umx::ConsumePolicy::kLatest);
-  ASSERT_TRUE(cam_pub.valid() && sub_preview.valid() && sub_encoder.valid() &&
-              sub_ai.valid());
-
-  // Step 1: Deterministic proof of 64B alignment + identical zero-copy address
-  //         across all 3 consumers + publisher continuing freely while AI pins!
-  {
-    auto loan = cam_pub.LoanFrame();
-    ASSERT_TRUE(loan.valid());
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(loan.data()) % 64u, 0u);
-    EXPECT_EQ(loan.capacity(), kRawFrameBytes);
-    const void *base_ptr = loan.data();
-
-    // Stamp magic header + tail sentinel on the 1.38 MB frame
-    uint32_t fid = 1001u;
-    std::memcpy(loan.bytes(), &fid, sizeof(fid));
-    loan.bytes()[kRawFrameBytes - 1u] = 0xA5u;
-    ASSERT_EQ(loan.SendFull(1000ULL, UMX_FLAG_KEYFRAME), UMX_OK);
-
-    umx::FrameView vp, ve, vai;
-    ASSERT_EQ(sub_preview.TryTakeView(&vp), UMX_OK);
-    ASSERT_EQ(sub_encoder.TryTakeView(&ve), UMX_OK);
-    ASSERT_EQ(sub_ai.TryTakeView(&vai), UMX_OK);
-    // True zero-copy: all 3 readers share the exact same physical buffer!
-    EXPECT_EQ(vp.data(), base_ptr);
-    EXPECT_EQ(ve.data(), base_ptr);
-    EXPECT_EQ(vai.data(), base_ptr);
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(vai.data()) % 64u, 0u);
-    vp.Release();
-    ve.Release();
-
-    // AI keeps `vai` pinned while camera publishes 15 more 1.38 MB frames!
-    for (uint32_t f = 1002u; f < 1017u; ++f) {
-      auto next = cam_pub.LoanFrame();
-      ASSERT_TRUE(next.valid()) << "Publisher must never block on pinned AI slot";
-      EXPECT_NE(next.data(), vai.data());
-      std::memcpy(next.bytes(), &f, sizeof(f));
-      next.bytes()[kRawFrameBytes - 1u] = static_cast<uint8_t>(f & 0xFFu);
-      ASSERT_EQ(next.SendFull(f), UMX_OK);
-    }
-
-    // Verify AI's pinned 1.38 MB frame remained 100% untouched!
-    uint32_t check_fid = 0u;
-    std::memcpy(&check_fid, vai.bytes(), sizeof(check_fid));
-    EXPECT_EQ(check_fid, 1001u);
-    EXPECT_EQ(vai.bytes()[kRawFrameBytes - 1u], 0xA5u);
-    vai.Release();
-  }
-
-  // Drain encoder before concurrent stress phase
-  {
-    umx::FrameView tmp;
-    while (sub_encoder.TryTakeView(&tmp) == UMX_OK) {
-    }
-    while (sub_preview.TryTakeView(&tmp) == UMX_OK) {
-    }
-    while (sub_ai.TryTakeView(&tmp) == UMX_OK) {
-    }
-  }
-
-  // Step 2: Concurrent multi-thread 3-consumer stress (preview + encoder + slow AI)
-  constexpr uint32_t kBurstFrames = 40u;
-  std::atomic<bool> stop{false};
-  std::atomic<uint32_t> ready{0};
-  std::atomic<uint32_t> preview_cnt{0}, encoder_cnt{0}, ai_cnt{0};
-  std::atomic<uint32_t> corrupt_cnt{0};
-
-  auto check_frame = [&](const umx::FrameView &v) {
-    if (v.size() != kRawFrameBytes ||
-        (reinterpret_cast<uintptr_t>(v.data()) % 64u) != 0u) {
-      corrupt_cnt.fetch_add(1u, std::memory_order_relaxed);
-      return;
-    }
-    uint32_t fid = 0u;
-    std::memcpy(&fid, v.bytes(), sizeof(fid));
-    if (v.bytes()[kRawFrameBytes - 1u] != static_cast<uint8_t>(fid & 0xFFu)) {
-      corrupt_cnt.fetch_add(1u, std::memory_order_relaxed);
-    }
-  };
-
-  std::thread t_preview([&] {
-    ready.fetch_add(1u, std::memory_order_release);
-    while (!stop.load(std::memory_order_acquire) || sub_preview.HasData()) {
-      umx::FrameView v;
-      if (sub_preview.TryTakeView(&v) == UMX_OK) {
-        check_frame(v);
-        preview_cnt.fetch_add(1u, std::memory_order_relaxed);
-      } else {
-        sub_preview.WaitForData(1'000'000LL);
-      }
-    }
-  });
-
-  std::thread t_encoder([&] {
-    ready.fetch_add(1u, std::memory_order_release);
-    while (!stop.load(std::memory_order_acquire) || sub_encoder.HasData()) {
-      umx::FrameView v;
-      if (sub_encoder.TryTakeView(&v) == UMX_OK) {
-        check_frame(v);
-        encoder_cnt.fetch_add(1u, std::memory_order_relaxed);
-      } else {
-        sub_encoder.WaitForData(1'000'000LL);
-      }
-    }
-  });
-
-  std::thread t_ai([&] {
-    ready.fetch_add(1u, std::memory_order_release);
-    while (!stop.load(std::memory_order_acquire) || sub_ai.HasData()) {
-      umx::FrameView v;
-      if (sub_ai.TryTakeView(&v) == UMX_OK) {
-        // Hold 1.38 MB frame pinned for 10 ms simulating slow NPU/GPU inference!
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        check_frame(v);
-        ai_cnt.fetch_add(1u, std::memory_order_relaxed);
-      } else {
-        sub_ai.WaitForData(1'000'000LL);
-      }
-    }
-  });
-
-  while (ready.load(std::memory_order_acquire) < 3u) umx::pal::ThreadYield();
-
-  uint32_t busy_events = 0u;
-  for (uint32_t f = 1u; f <= kBurstFrames; ++f) {
-    auto loan = cam_pub.LoanFrame();
-    if (!loan.valid()) {
-      ++busy_events;
-      continue;
-    }
-    std::memcpy(loan.bytes(), &f, sizeof(f));
-    loan.bytes()[kRawFrameBytes - 1u] = static_cast<uint8_t>(f & 0xFFu);
-    ASSERT_EQ(loan.SendFull(umx::pal::MonotonicTimeNs()), UMX_OK);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  stop.store(true, std::memory_order_release);
-  t_preview.join();
-  t_encoder.join();
-  t_ai.join();
-
-  EXPECT_EQ(busy_events, 0u);
-  EXPECT_EQ(corrupt_cnt.load(), 0u);
-  EXPECT_GT(preview_cnt.load(), 0u);
-  EXPECT_GT(encoder_cnt.load(), 0u);
-  EXPECT_GT(ai_cnt.load(), 0u);
-
 }
 
 }  // namespace

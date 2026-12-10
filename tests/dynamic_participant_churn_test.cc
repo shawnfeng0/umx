@@ -8,11 +8,8 @@
 #include <thread>
 #include <vector>
 
-#include <umx/frame_pool.h>
-#include <umx/inline_ring.h>
 #include <umx/node.h>
-#include <umx/region.h>
-#include <umx/zero_copy_ring.h>
+#include <umx/topic.h>
 #include <umx_pal/pal.h>
 
 namespace {
@@ -34,7 +31,8 @@ struct UmxChurnPod {
 
   bool intact() const noexcept {
     return magic == 0x5A3C96E1u &&
-           checksum == ((writer_id * 2654435761u) ^ (seq * 2246822519u) ^ magic);
+           checksum ==
+               ((writer_id * 2654435761u) ^ (seq * 2246822519u) ^ magic);
   }
 };
 UMX_ASSERT_WIRE_POD(UmxChurnPod, 16);
@@ -45,12 +43,14 @@ std::string UniqueChurnDomain(const char *tag) {
          std::to_string(ctr.fetch_add(1u, std::memory_order_relaxed));
 }
 
-// 1. Node + InlineRing: Dynamic Advertise/Subscribe + Scaling Competing Group + Tight ConsumerTable Churn
-TEST(UmxDynamicParticipantChurnTest, NodeInlineRingDynamicPubSubAndScalingGroupExactDelivery) {
+// 1. Node + kReliable Typed Topic: Dynamic Advertise/Subscribe + Scaling Competing Group + Unlimited Subscribers
+TEST(UmxDynamicParticipantChurnTest,
+     NodeReliableTypedDynamicPubSubAndScalingGroupExactDelivery) {
   umx::NodeOptions nopts{};
   const std::string dom = UniqueChurnDomain("inline");
   nopts.domain = dom.c_str();
   umx::Node node(nopts);
+  ASSERT_TRUE(node.valid());
 
   umx::TopicQos qos{};
   qos.queue_depth = 16u;
@@ -63,8 +63,7 @@ TEST(UmxDynamicParticipantChurnTest, NodeInlineRingDynamicPubSubAndScalingGroupE
   constexpr uint32_t kMsgsPerWave = 25u;
   constexpr uint32_t kTotalMsgs = kWriters * kWaves * kMsgsPerWave;
 
-  // Anchor topic with one publisher handle so the channel stays created across waves,
-  // while dynamic writer threads continuously Advertise()/destroy Publishers.
+  // Anchor topic so the channel stays alive across waves while dynamic writers churn.
   auto anchor_pub = node.Advertise<UmxChurnPod>("/churn/inline", qos);
   ASSERT_TRUE(anchor_pub.valid());
 
@@ -117,10 +116,13 @@ TEST(UmxDynamicParticipantChurnTest, NodeInlineRingDynamicPubSubAndScalingGroupE
       bad.fetch_add(1u, std::memory_order_relaxed);
       return;
     }
-    const uint32_t idx = (m.writer_id - 1u) * (kWaves * kMsgsPerWave) + (m.seq - 1u);
+    const uint32_t idx =
+        (m.writer_id - 1u) * (kWaves * kMsgsPerWave) + (m.seq - 1u);
     {
       std::lock_guard<std::mutex> lk(g42_mu);
-      if (g42_seen[idx] != 0u) g42_dupes.fetch_add(1u, std::memory_order_relaxed);
+      if (g42_seen[idx] != 0u) {
+        g42_dupes.fetch_add(1u, std::memory_order_relaxed);
+      }
       g42_seen[idx] = 1u;
     }
     g42_total.fetch_add(1u, std::memory_order_release);
@@ -156,7 +158,7 @@ TEST(UmxDynamicParticipantChurnTest, NodeInlineRingDynamicPubSubAndScalingGroupE
     });
   }
 
-  // 4 dynamic subscriber churn threads hitting max_tracked_consumers=4 boundary!
+  // 4 dynamic subscriber churn threads continuously attaching & detaching!
   std::vector<std::thread> sub_churners;
   for (uint32_t c = 0u; c < 4u; ++c) {
     sub_churners.emplace_back([&, c]() {
@@ -172,9 +174,11 @@ TEST(UmxDynamicParticipantChurnTest, NodeInlineRingDynamicPubSubAndScalingGroupE
         sopt.start_pos = starts[(c + iter) % 3u];
         sopt.delivery = ((iter % 3u) == 0u) ? umx::DeliveryMode::kStrict
                                             : umx::DeliveryMode::kBestEffort;
-        sopt.consume = (sopt.delivery == umx::DeliveryMode::kBestEffort && (iter & 1u) != 0u)
-                           ? umx::ConsumePolicy::kLatest
-                           : umx::ConsumePolicy::kSequential;
+        sopt.consume =
+            (sopt.delivery == umx::DeliveryMode::kBestEffort &&
+             (iter & 1u) != 0u)
+                ? umx::ConsumePolicy::kLatest
+                : umx::ConsumePolicy::kSequential;
         auto sub = node.Subscribe<UmxChurnPod>("/churn/inline", qos, sopt);
         if (sub.valid()) {
           if (sub.TryTake(&m) == UMX_OK && !m.intact()) {
@@ -223,49 +227,56 @@ TEST(UmxDynamicParticipantChurnTest, NodeInlineRingDynamicPubSubAndScalingGroupE
     ASSERT_EQ(g42_seen[i], 1u);
   }
 
-  // Close resident subscribers and verify zero consumer-table slot leaks!
+  // Close resident subscribers and verify UNLIMITED (>16, e.g. 32!) strict subscribers attach cleanly!
   base_sub.Close();
   g42_res.Close();
+  constexpr size_t kUnlimitedVerify = 32u;
   std::vector<umx::Subscriber<UmxChurnPod>> verify;
-  verify.reserve(umx::kDefaultTrackedConsumers);
-  for (size_t i = 0u; i < umx::kDefaultTrackedConsumers; ++i) {
+  verify.reserve(kUnlimitedVerify);
+  for (size_t i = 0u; i < kUnlimitedVerify; ++i) {
     auto s = node.Subscribe<UmxChurnPod>("/churn/inline", qos, base_opt);
     ASSERT_TRUE(s.valid());
     verify.push_back(std::move(s));
   }
-  auto overflow_sub = node.Subscribe<UmxChurnPod>("/churn/inline", qos, base_opt);
-  ASSERT_FALSE(overflow_sub.valid());
 }
 
-// 2. ZeroCopyRing: Dynamic Multi-Writer & Multi-Reader Churn with Outliving SampleView
-TEST(UmxDynamicParticipantChurnTest, ZeroCopyRingDynamicWritersAndOutlivingSampleViewChurn) {
-  umx::ZeroCopyRingConfig cfg{};
-  cfg.payload_align = 32u;
-  cfg.queue_depth = 16u;
-  cfg.arena_bytes = 8192u;
-  cfg.max_subscribers = 6u;
-  cfg.max_tracked_consumers = 6u;
-  cfg.overflow = umx::OverflowPolicy::kRejectNew;
-  cfg.durability = umx::Durability::kVolatile;
+// 2. Node + kReliable BytesTopic: Dynamic Multi-Writer & Multi-Reader Churn with Outliving BytesView
+TEST(UmxDynamicParticipantChurnTest,
+     NodeReliableBytesDynamicWritersAndOutlivingBytesViewChurn) {
+  umx::NodeOptions nopts{};
+  const std::string dom = UniqueChurnDomain("bytes_rel");
+  nopts.domain = dom.c_str();
+  umx::Node node(nopts);
+  ASSERT_TRUE(node.valid());
 
-  umx::HeapRegion mem;
-  ASSERT_EQ(mem.Allocate(umx::ZeroCopyRing::RequiredBytes(cfg), 64u), UMX_OK);
-  umx::ZeroCopyRing ring;
-  ASSERT_EQ(ring.Init(mem.view(), cfg), UMX_OK);
+  umx::BytesTopicQos qos{};
+  qos.payload_align = 32u;
+  qos.queue_depth = 16u;
+  qos.arena_bytes = 8192u;
+  qos.overflow = umx::OverflowPolicy::kRejectNew;
+  qos.durability = umx::Durability::kVolatile;
+  qos.scope = umx::Scope::kProcess;
 
   constexpr uint32_t kWriters = 3u;
   constexpr uint32_t kWaves = 6u;
   constexpr uint32_t kMsgsPerWave = 20u;
   constexpr uint32_t kTotalMsgs = kWriters * kWaves * kMsgsPerWave;
 
-  umx::ZeroCopyReader base_r;
-  ASSERT_EQ(base_r.Bind(ring), UMX_OK);
+  auto anchor_pub = node.AdvertiseBytes("/churn/bytes_rel", qos);
+  ASSERT_TRUE(anchor_pub.valid());
+
+  umx::SubscribeOptions base_opt{};
+  base_opt.delivery = umx::DeliveryMode::kStrict;
+  base_opt.start_pos = umx::StartPosition::kFromEarliest;
+  auto base_r = node.SubscribeBytes("/churn/bytes_rel", qos, 0u, base_opt);
+  ASSERT_TRUE(base_r.valid());
 
   std::atomic<bool> writers_done{false};
   std::atomic<uint32_t> bad{0u};
   std::atomic<uint32_t> churn_reads{0u};
 
-  auto check_view = [&](const umx::SampleView &v, uint32_t &wid, uint32_t &seq) -> bool {
+  auto check_view = [&](const umx::BytesView &v, uint32_t &wid,
+                        uint32_t &seq) -> bool {
     if (v.size() < sizeof(UmxChurnPod)) return false;
     UmxChurnPod hdr{};
     std::memcpy(&hdr, v.bytes(), sizeof(hdr));
@@ -279,7 +290,7 @@ TEST(UmxDynamicParticipantChurnTest, ZeroCopyRingDynamicWritersAndOutlivingSampl
   uint32_t base_count = 0u;
   std::thread base_t([&]() {
     while (base_count < kTotalMsgs) {
-      umx::SampleView v;
+      umx::BytesView v;
       if (base_r.TryTakeView(&v) == UMX_OK) {
         uint32_t wid = 0u, seq = 0u;
         if (!check_view(v, wid, seq) || wid == 0u || wid > kWriters ||
@@ -296,24 +307,25 @@ TEST(UmxDynamicParticipantChurnTest, ZeroCopyRingDynamicWritersAndOutlivingSampl
     }
   });
 
-  // 5 dynamic reader churn threads (> max_subscribers=6 including base_r!) with outliving SampleView!
+  // 6 dynamic reader churn threads with BytesView outliving destroyed BytesSubscriber!
   std::vector<std::thread> churners;
-  for (uint32_t c = 0u; c < 5u; ++c) {
-    churners.emplace_back([&, c]() {
+  for (uint32_t c = 0u; c < 6u; ++c) {
+    churners.emplace_back([&]() {
       uint32_t iter = 0u;
       while (!writers_done.load(std::memory_order_acquire)) {
-        umx::SampleView outliving;
+        umx::BytesView outliving;
         {
-          umx::ZeroCopyReader r;
           umx::SubscribeOptions sopt{};
           sopt.delivery = ((iter & 3u) == 0u) ? umx::DeliveryMode::kStrict
                                               : umx::DeliveryMode::kBestEffort;
-          sopt.start_pos = ((iter & 1u) == 0u) ? umx::StartPosition::kFromCurrent
-                                               : umx::StartPosition::kFromLatest;
-          if (r.Bind(ring, sopt) == UMX_OK) {
+          sopt.start_pos = ((iter & 1u) == 0u)
+                               ? umx::StartPosition::kFromCurrent
+                               : umx::StartPosition::kFromLatest;
+          auto r = node.SubscribeBytes("/churn/bytes_rel", qos, 0u, sopt);
+          if (r.valid()) {
             (void)r.TryTakeView(&outliving);
           }
-        }  // Reader closes while `outliving` still pins the zero-copy view!
+        }  // BytesSubscriber closes while `outliving` still pins the zero-copy slot!
         if (outliving.valid()) {
           uint32_t wid = 0u, seq = 0u;
           if (!check_view(outliving, wid, seq)) {
@@ -328,17 +340,18 @@ TEST(UmxDynamicParticipantChurnTest, ZeroCopyRingDynamicWritersAndOutlivingSampl
     });
   }
 
-  // 3 dynamic writer threads creating/binding/closing ZeroCopyWriter each wave!
+  // 3 dynamic writer threads creating/closing BytesPublisher each wave!
   std::vector<std::thread> writers;
   for (uint32_t wid = 1u; wid <= kWriters; ++wid) {
     writers.emplace_back([&, wid]() {
       uint32_t next_seq = 1u;
       uint8_t scratch[128]{};
       for (uint32_t wave = 0u; wave < kWaves; ++wave) {
-        umx::ZeroCopyWriter w;
-        ASSERT_EQ(w.Bind(ring, wid * 100u + wave), UMX_OK);
+        auto w = node.AdvertiseBytes("/churn/bytes_rel", qos);
+        ASSERT_TRUE(w.valid());
         for (uint32_t i = 0u; i < kMsgsPerWave; ++i) {
-          const uint32_t len = static_cast<uint32_t>(sizeof(UmxChurnPod)) + ((i * 13u + wid * 7u) % 80u);
+          const uint32_t len = static_cast<uint32_t>(sizeof(UmxChurnPod)) +
+                               ((i * 13u + wid * 7u) % 80u);
           const UmxChurnPod hdr = UmxChurnPod::Make(wid, next_seq++);
           std::memcpy(scratch, &hdr, sizeof(hdr));
           for (;;) {
@@ -361,60 +374,82 @@ TEST(UmxDynamicParticipantChurnTest, ZeroCopyRingDynamicWritersAndOutlivingSampl
   ASSERT_EQ(bad.load(std::memory_order_acquire), 0u);
   ASSERT_EQ(base_count, kTotalMsgs);
 
-  // All max_subscribers slots must be cleanly reusable after churn!
-  std::vector<umx::ZeroCopyReader> verify(cfg.max_subscribers);
-  for (uint32_t i = 0u; i < cfg.max_subscribers; ++i) {
-    ASSERT_EQ(verify[i].Bind(ring), UMX_OK);
+  // Verify 24 concurrent BytesSubscribers attach cleanly after churn!
+  std::vector<umx::BytesSubscriber> verify;
+  verify.reserve(24u);
+  for (uint32_t i = 0u; i < 24u; ++i) {
+    auto r = node.SubscribeBytes("/churn/bytes_rel", qos);
+    ASSERT_TRUE(r.valid());
+    verify.push_back(std::move(r));
   }
 }
 
-// 3. FramePool: Dynamic Multi-Writer & Tight max_subscribers Outliving FramePoolView Churn
-TEST(UmxDynamicParticipantChurnTest, FramePoolDynamicWritersAndOutlivingViewChurn) {
-  umx::FramePoolConfig cfg{};
-  cfg.type_hash = 0xBEEF0001u;
-  cfg.frame_bytes = 128u;
-  cfg.slot_count = 8u;
-  cfg.payload_align = 64u;
-  cfg.max_subscribers = 4u;
-  cfg.durability = umx::Durability::kTransientLocal;
-  cfg.scope = umx::Scope::kProcess;
+// 3. Node + kBestEffort (SlotPubSubRingCore): Multi-Publisher & Unlimited Subscriber Churn (Fixed + Multi-Slot VarLen)
+TEST(UmxDynamicParticipantChurnTest,
+     NodeBestEffortSlotPubSubDynamicMultiPublisherAndVarLenChurn) {
+  umx::NodeOptions nopts{};
+  const std::string dom = UniqueChurnDomain("slot_be");
+  nopts.domain = dom.c_str();
+  umx::Node node(nopts);
+  ASSERT_TRUE(node.valid());
 
-  umx::HeapRegion mem;
-  ASSERT_EQ(mem.Allocate(umx::FramePool::RequiredBytes(cfg), 64u), UMX_OK);
-  umx::FramePool pool;
-  ASSERT_EQ(pool.Init(mem.view(), cfg), UMX_OK);
+  umx::TopicQos fqos{};
+  fqos.queue_depth = 16u;
+  fqos.overflow = umx::OverflowPolicy::kOverwriteOldest;
+  fqos.durability = umx::Durability::kTransientLocal;
+  fqos.scope = umx::Scope::kProcess;
+
+  umx::BytesTopicQos vqos{};
+  vqos.queue_depth = 16u;
+  vqos.arena_bytes = 2048u;  // 64 slots * 32B granule -> tests multi-slot wrap under contention!
+  vqos.payload_align = 8u;
+  vqos.overflow = umx::OverflowPolicy::kOverwriteOldest;
+  vqos.durability = umx::Durability::kTransientLocal;
+  vqos.scope = umx::Scope::kProcess;
+
+  auto anchor_f = node.Advertise<UmxChurnPod>("/churn/be_fixed", fqos);
+  auto anchor_v = node.AdvertiseBytes("/churn/be_var", vqos);
+  ASSERT_TRUE(anchor_f.valid() && anchor_v.valid());
 
   std::atomic<bool> done{false};
   std::atomic<uint32_t> readers_ready{0u};
   std::atomic<uint32_t> bad{0u};
   std::atomic<uint32_t> reads{0u};
 
-  constexpr uint32_t kReaderThreads = 6u;
+  constexpr uint32_t kReaderThreads = 8u;
   std::vector<std::thread> readers;
   for (uint32_t c = 0u; c < kReaderThreads; ++c) {
-    readers.emplace_back([&, c]() {
+    readers.emplace_back([&]() {
       readers_ready.fetch_add(1u, std::memory_order_release);
       uint32_t iter = 0u;
       while (!done.load(std::memory_order_acquire)) {
-        umx::FramePoolView v;
+        const auto pol = ((iter & 1u) != 0u) ? umx::ConsumePolicy::kLatest
+                                             : umx::ConsumePolicy::kSequential;
         {
-          umx::FramePoolReader r;
-          const auto pol = ((iter & 1u) != 0u) ? umx::ConsumePolicy::kLatest
-                                               : umx::ConsumePolicy::kSequential;
-          if (r.Bind(pool, pol, 100u + c) == UMX_OK) {
-            (void)r.TryTakeView(&v);
+          auto sub_f = node.Subscribe<UmxChurnPod>("/churn/be_fixed", fqos, pol);
+          ASSERT_TRUE(sub_f.valid());
+          UmxChurnPod m{};
+          if (sub_f.TryTake(&m) == UMX_OK) {
+            if (!m.intact()) bad.fetch_add(1u, std::memory_order_relaxed);
+            reads.fetch_add(1u, std::memory_order_relaxed);
           }
-        }  // Reader closes while FramePoolView still pinned!
-        if (v.valid()) {
-          if (v.size() != sizeof(UmxChurnPod)) {
+        }
+        umx::BytesView outliving_v;
+        {
+          auto sub_v = node.SubscribeBytes("/churn/be_var", vqos, 0u, pol);
+          ASSERT_TRUE(sub_v.valid());
+          (void)sub_v.TryTakeView(&outliving_v);
+        }
+        if (outliving_v.valid()) {
+          if (outliving_v.size() < sizeof(UmxChurnPod)) {
             bad.fetch_add(1u, std::memory_order_relaxed);
           } else {
             UmxChurnPod m{};
-            std::memcpy(&m, v.bytes(), sizeof(m));
+            std::memcpy(&m, outliving_v.bytes(), sizeof(m));
             if (!m.intact()) bad.fetch_add(1u, std::memory_order_relaxed);
           }
           reads.fetch_add(1u, std::memory_order_relaxed);
-          v.Release();
+          outliving_v.Release();
         }
         ++iter;
         if ((iter & 3u) == 0u) umx::pal::ThreadYield();
@@ -427,23 +462,21 @@ TEST(UmxDynamicParticipantChurnTest, FramePoolDynamicWritersAndOutlivingViewChur
   }
 
   std::vector<std::thread> writers;
-  for (uint32_t wid = 1u; wid <= 3u; ++wid) {
+  for (uint32_t wid = 1u; wid <= 4u; ++wid) {
     writers.emplace_back([&, wid]() {
       uint32_t seq = 1u;
+      uint8_t var_buf[256]{};
       for (uint32_t wave = 0u; wave < 6u; ++wave) {
-        umx::FramePoolWriter w;
-        ASSERT_EQ(w.Bind(pool, 500u + wid * 20u + wave), UMX_OK);
-        for (uint32_t i = 0u; i < 35u; ++i) {
-          for (;;) {
-            umx::FramePoolLoan loan;
-            if (w.LoanFrame(&loan) == UMX_OK) {
-              const UmxChurnPod m = UmxChurnPod::Make(wid, seq++);
-              std::memcpy(loan.bytes(), &m, sizeof(m));
-              ASSERT_EQ(loan.Send(sizeof(m)), UMX_OK);
-              break;
-            }
-            umx::pal::ThreadYield();
-          }
+        auto pub_f = node.Advertise<UmxChurnPod>("/churn/be_fixed", fqos);
+        auto pub_v = node.AdvertiseBytes("/churn/be_var", vqos);
+        ASSERT_TRUE(pub_f.valid() && pub_v.valid());
+        for (uint32_t i = 0u; i < 40u; ++i) {
+          const UmxChurnPod m = UmxChurnPod::Make(wid, seq++);
+          ASSERT_EQ(pub_f.Publish(m), UMX_OK);
+          // Alternate small single-granule (20 B) and multi-granule (160 B) frames!
+          const uint32_t vlen = ((i & 3u) == 0u) ? 160u : 20u;
+          std::memcpy(var_buf, &m, sizeof(m));
+          ASSERT_EQ(pub_v.Publish(var_buf, vlen), UMX_OK);
         }
       }
     });
@@ -456,13 +489,14 @@ TEST(UmxDynamicParticipantChurnTest, FramePoolDynamicWritersAndOutlivingViewChur
   ASSERT_EQ(bad.load(std::memory_order_acquire), 0u);
   ASSERT_GT(reads.load(std::memory_order_acquire), 0u);
 
-  // All 4 subscriber slots must be cleanly reusable, and the 5th must fail with UMX_ERR_BUSY!
-  std::vector<umx::FramePoolReader> verify(cfg.max_subscribers);
-  for (uint32_t i = 0u; i < cfg.max_subscribers; ++i) {
-    ASSERT_EQ(verify[i].Bind(pool, umx::ConsumePolicy::kSequential, 900u + i), UMX_OK);
+  // Verify 64 zero-registration kBestEffort subscribers attach simultaneously with 0 limits!
+  std::vector<umx::Subscriber<UmxChurnPod>> many_subs;
+  many_subs.reserve(64u);
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    auto s = node.Subscribe<UmxChurnPod>("/churn/be_fixed", fqos);
+    ASSERT_TRUE(s.valid());
+    many_subs.push_back(std::move(s));
   }
-  umx::FramePoolReader extra;
-  ASSERT_EQ(extra.Bind(pool, umx::ConsumePolicy::kSequential, 999u), UMX_ERR_BUSY);
 }
 
 }  // namespace

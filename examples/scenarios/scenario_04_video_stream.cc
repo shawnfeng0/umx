@@ -24,9 +24,10 @@ int main() {
   umx::BytesTopicQos qos{};
   qos.arena_bytes = 64u * 1024u;
   qos.queue_depth = 32u;
-  qos.max_subscribers = 4u;
+  qos.policy = umx::QueuePolicy::kReliable;
   qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
   qos.scope = umx::Scope::kProcess;
+  qos.enable_meta = true;
 
   umx::BytesTopic stream("/example/video/h264", qos);
   auto pub = node.AdvertiseBytes(stream);

@@ -71,6 +71,7 @@ void CopyTopicInfoToC(const umx::TopicInfo &src,
   ::memset(dst, 0, sizeof(umx_topic_info_t));
   ::memcpy(dst->topic, src.topic, sizeof(dst->topic));
   dst->mode = static_cast<umx_channel_mode_t>(src.mode);
+  dst->policy = static_cast<umx_queue_policy_t>(src.policy);
   dst->scope = static_cast<umx_scope_t>(src.scope);
   dst->encoding = static_cast<umx_encoding_t>(src.encoding);
   dst->overflow = static_cast<umx_overflow_policy_t>(src.overflow);
@@ -81,6 +82,7 @@ void CopyTopicInfoToC(const umx::TopicInfo &src,
   dst->queue_depth = src.queue_depth;
   dst->active_pubs = src.active_pubs;
   dst->active_subs = src.active_subs;
+  dst->enable_meta = src.enable_meta;
   dst->is_shm = src.is_shm;
 }
 
@@ -90,12 +92,14 @@ umx::RawChannelConfig MakeInlineRawCfg(const umx_topic_qos_t *qos) noexcept {
   cfg.type_hash = qos->type_hash;
   cfg.payload_size = qos->payload_size;
   cfg.payload_align = (qos->payload_align != 0u) ? qos->payload_align : 8u;
-  cfg.queue_depth = (qos->queue_depth != 0u) ? qos->queue_depth : 8u;
+  cfg.queue_depth = qos->queue_depth;
+  cfg.policy = static_cast<umx::QueuePolicy>(qos->policy);
   cfg.overflow = static_cast<umx::OverflowPolicy>(qos->overflow);
   cfg.durability = static_cast<umx::Durability>(qos->durability);
   cfg.scope = static_cast<umx::Scope>(qos->scope);
   cfg.encoding = static_cast<umx::Encoding>(qos->encoding);
   cfg.retention = static_cast<umx::RetentionPolicy>(qos->retention);
+  cfg.enable_meta = qos->enable_meta;
   return cfg;
 }
 
@@ -106,12 +110,13 @@ umx::BytesTopicQos MakeBytesQos(const umx_bytes_qos_t *qos) noexcept {
   out.arena_bytes = (qos->arena_bytes != 0u) ? qos->arena_bytes : 65536u;
   out.payload_align = (qos->payload_align != 0u) ? qos->payload_align : 64u;
   out.max_payload_size = qos->max_payload_size;
-  out.max_subscribers = (qos->max_subscribers != 0u) ? qos->max_subscribers : 8u;
+  out.policy = static_cast<umx::QueuePolicy>(qos->policy);
   out.overflow = static_cast<umx::OverflowPolicy>(qos->overflow);
   out.durability = static_cast<umx::Durability>(qos->durability);
   out.scope = static_cast<umx::Scope>(qos->scope);
   out.encoding = static_cast<umx::Encoding>(qos->encoding);
   out.retention = static_cast<umx::RetentionPolicy>(qos->retention);
+  out.enable_meta = qos->enable_meta;
   return out;
 }
 
@@ -163,10 +168,12 @@ void umx_topic_qos_default(umx_topic_qos_t *qos) {
   ::memset(qos, 0, sizeof(*qos));
   qos->payload_align = 8u;
   qos->queue_depth = 8u;
+  qos->policy = UMX_QUEUE_POLICY_AUTO;
   qos->overflow = UMX_OVERFLOW_OVERWRITE_OLDEST;
   qos->durability = UMX_DURABILITY_TRANSIENT_LOCAL;
   qos->scope = UMX_SCOPE_MACHINE;
   qos->encoding = UMX_ENCODING_RAW_POD;
+  qos->enable_meta = false;
 }
 
 void umx_bytes_qos_default(umx_bytes_qos_t *qos) {
@@ -175,12 +182,13 @@ void umx_bytes_qos_default(umx_bytes_qos_t *qos) {
   qos->queue_depth = 8u;
   qos->arena_bytes = 65536u;
   qos->payload_align = 64u;
-  qos->max_subscribers = 8u;
+  qos->policy = UMX_QUEUE_POLICY_AUTO;
   qos->overflow = UMX_OVERFLOW_OVERWRITE_OLDEST;
   qos->durability = UMX_DURABILITY_TRANSIENT_LOCAL;
   qos->scope = UMX_SCOPE_MACHINE;
   qos->encoding = UMX_ENCODING_RAW_BYTES;
   qos->retention = UMX_RETENTION_DEFAULT;
+  qos->enable_meta = false;
 }
 
 void umx_sub_options_default(umx_sub_options_t *opts) {

@@ -32,7 +32,6 @@ typedef struct umx_sample_view_s umx_sample_view_t;
 typedef enum {
   UMX_CHANNEL_INLINE = 0,
   UMX_CHANNEL_ZERO_COPY = 1,
-  UMX_CHANNEL_FRAME_POOL = 2,
 } umx_channel_mode_t;
 
 typedef enum {
@@ -52,11 +51,13 @@ typedef struct {
   uint32_t payload_size;
   uint32_t payload_align;  /* 0 => default 8 */
   uint32_t queue_depth;    /* 0 => default 8 (or wildcard on attach) */
+  umx_queue_policy_t policy;
   umx_overflow_policy_t overflow;
   umx_durability_t durability;
   umx_scope_t scope;
   umx_encoding_t encoding;
   umx_retention_policy_t retention;
+  bool enable_meta;
 } umx_topic_qos_t;
 
 typedef struct {
@@ -64,13 +65,14 @@ typedef struct {
   uint32_t queue_depth;       /* 0 => default 8 */
   size_t arena_bytes;         /* 0 => default 65536 */
   uint32_t payload_align;     /* 0 => default 64 */
-  uint32_t max_payload_size;  /* 0 => up to arena_bytes / 2 */
-  uint32_t max_subscribers;   /* 0 => default 8 */
+  uint32_t max_payload_size;  /* 0 => up to arena capacity */
+  umx_queue_policy_t policy;
   umx_overflow_policy_t overflow;
   umx_durability_t durability;
   umx_scope_t scope;
   umx_encoding_t encoding;
   umx_retention_policy_t retention;
+  bool enable_meta;
 } umx_bytes_qos_t;
 
 typedef struct {
@@ -94,6 +96,7 @@ typedef struct {
 typedef struct {
   char topic[121];
   umx_channel_mode_t mode;
+  umx_queue_policy_t policy;
   umx_scope_t scope;
   umx_encoding_t encoding;
   umx_overflow_policy_t overflow;
@@ -104,6 +107,7 @@ typedef struct {
   uint32_t queue_depth;
   uint32_t active_pubs;
   uint32_t active_subs;
+  bool enable_meta;
   bool is_shm;
 } umx_topic_info_t;
 

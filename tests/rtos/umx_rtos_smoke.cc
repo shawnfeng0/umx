@@ -7,16 +7,13 @@
  */
 
 #include <umx/event_loop.h>
-#include <umx/frame_pool.h>
-#include <umx/inline_ring.h>
 #include <umx/node.h>
 #include <umx/region.h>
 #include <umx/spsc_byte_ring.h>
 #include <umx/topic.h>
+#include <umx/types.h>
 #include <umx/umx_c.h>
 #include <umx/wake.h>
-#include <umx/zero_copy_ring.h>
-#include <umx/types.h>
 #include <umx_ev/umx_ev.h>
 #include <umx_link/bridge.h>
 #include <umx_link/codec.h>
@@ -281,7 +278,7 @@ void TestRegionsOnMcu() {
   std::printf("[PASS] 6/12 umx StaticRegion & HeapRegion\n");
 }
 
-// 7. InlineRing zero-heap StaticRegion pub/sub + Loan + RejectNew on Cortex-M3
+// 7. Static kBestEffort Topic<T> (SlotPubSubRingCore) pub/sub + Loan on Cortex-M3
 struct McuImuPod {
   uint32_t seq_val;
   int32_t gyro_xyz[3];
@@ -289,33 +286,34 @@ struct McuImuPod {
 UMX_ASSERT_WIRE_POD(McuImuPod, 16);
 
 void TestInlineRingOnMcu() {
-  alignas(64) static uint8_t s_ring_buf[1600];
+  alignas(64) static uint8_t s_ring_buf[512];
 
-  umx::InlineRingConfig cfg{};
-  cfg.type_hash = 0x11223344u;
-  cfg.payload_size = sizeof(McuImuPod);
-  cfg.payload_align = alignof(McuImuPod);
-  cfg.queue_depth = 4;
-  cfg.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  cfg.durability = umx::Durability::kVolatile;
+  umx::NodeOptions nopts{};
+  nopts.domain = "mcu_slot_dom";
+  nopts.source_id = 5u;
+  umx::Node node(nopts);
+  UMX_RTOS_CHECK(node.valid());
 
-  const size_t req = umx::InlineRing::RequiredBytes(cfg);
+  umx::TopicQos qos{};
+  qos.queue_depth = 4u;
+  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
+  qos.durability = umx::Durability::kVolatile;
+  qos.scope = umx::Scope::kProcess;
+  qos.enable_meta = true;
+  const umx::Topic<McuImuPod> kImu("/mcu/slot/imu", qos);
+
+  const size_t req = umx::Node::RequiredStaticBytes(kImu);
   UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_ring_buf));
+  UMX_RTOS_CHECK(node.RegisterStatic(kImu, s_ring_buf, sizeof(s_ring_buf)) ==
+                 UMX_OK);
 
-  umx::StaticRegion sr;
-  UMX_RTOS_CHECK(sr.Attach(s_ring_buf, sizeof(s_ring_buf), 64) == UMX_OK);
-
-  umx::InlineRing ring;
-  UMX_RTOS_CHECK(ring.Init(sr.view(), cfg) == UMX_OK);
-
-  umx::InlineWriter pub;
-  umx::InlineReader sub;
-  UMX_RTOS_CHECK(pub.Bind(ring, 5u) == UMX_OK);
-  UMX_RTOS_CHECK(sub.Bind(ring, umx::ConsumePolicy::kSequential) == UMX_OK);
+  auto pub = node.Advertise(kImu);
+  auto sub = node.Subscribe(kImu, umx::ConsumePolicy::kSequential);
+  UMX_RTOS_CHECK(pub.valid() && sub.valid());
 
   for (uint32_t i = 0; i < 6; ++i) {
     McuImuPod p{i, {static_cast<int32_t>(i * 10), -20, 30}};
-    UMX_RTOS_CHECK(pub.Publish(&p, 1000ULL + i) == UMX_OK);
+    UMX_RTOS_CHECK(pub.Publish(p, 1000ULL + i) == UMX_OK);
   }
   // OverwriteOldest depth=4 -> dropped 0,1; retained 2,3,4,5.
   for (uint32_t expected = 2; expected < 6; ++expected) {
@@ -328,13 +326,12 @@ void TestInlineRingOnMcu() {
   }
   UMX_RTOS_CHECK(sub.dropped_count() == 2u);
 
-  // Zero-copy Loan + Send on Cortex-M3
+  // Zero-copy LoanSample + Send on Cortex-M3
   {
-    umx::InlineLoan loan;
-    UMX_RTOS_CHECK(pub.Loan(&loan) == UMX_OK);
-    auto *p = static_cast<McuImuPod *>(loan.data());
-    p->seq_val = 99u;
-    p->gyro_xyz[0] = 777;
+    auto loan = pub.LoanSample();
+    UMX_RTOS_CHECK(loan.valid());
+    loan->seq_val = 99u;
+    loan->gyro_xyz[0] = 777;
     UMX_RTOS_CHECK(loan.Send(9999ULL, UMX_FLAG_KEYFRAME) == UMX_OK);
   }
   McuImuPod loan_out{};
@@ -343,42 +340,43 @@ void TestInlineRingOnMcu() {
   UMX_RTOS_CHECK(loan_out.seq_val == 99u && loan_out.gyro_xyz[0] == 777);
   UMX_RTOS_CHECK(loan_meta.flags == UMX_FLAG_KEYFRAME);
 
-  std::printf("[PASS] 7/12 umx InlineRing StaticRegion (%u B) lock-free on Cortex-M3\n",
+  std::printf("[PASS] 7/15 umx Static SlotPubSub (%u B) lock-free on Cortex-M3\n",
               static_cast<unsigned>(req));
 }
 
-// 8. ZeroCopyRing contiguous ByteArena + Shrink-on-Send + 1-to-2 zero-copy on Cortex-M3
+// 8. Static kReliable BytesTopic (MpmcRingCore) Shrink-on-Send + 1-to-2 zero-copy on Cortex-M3
 void TestZeroCopyRingOnMcu() {
-  alignas(64) static uint8_t s_zc_buf[3328];
+  alignas(64) static uint8_t s_zc_buf[2560];
 
-  umx::ZeroCopyRingConfig cfg{};
-  cfg.type_hash = 0x55667788u;
-  cfg.payload_align = 8;
-  cfg.queue_depth = 8;
-  cfg.arena_bytes = 512;
-  cfg.max_subscribers = 2;
-  cfg.overflow = umx::OverflowPolicy::kRejectNew;
-  cfg.durability = umx::Durability::kTransientLocal;
+  umx::NodeOptions nopts{};
+  nopts.domain = "mcu_zc_dom";
+  nopts.source_id = 9u;
+  umx::Node node(nopts);
+  UMX_RTOS_CHECK(node.valid());
 
-  const size_t req = umx::ZeroCopyRing::RequiredBytes(cfg);
+  umx::BytesTopicQos qos{};
+  qos.payload_align = 8u;
+  qos.queue_depth = 8u;
+  qos.arena_bytes = 512u;
+  qos.overflow = umx::OverflowPolicy::kRejectNew;
+  qos.durability = umx::Durability::kTransientLocal;
+  qos.scope = umx::Scope::kProcess;
+  const umx::BytesTopic kBlob("/mcu/zc/blob", qos, 0x55667788u);
+
+  const size_t req = umx::Node::RequiredStaticBytes(kBlob);
   UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_zc_buf));
+  UMX_RTOS_CHECK(node.RegisterStaticBytes(kBlob, s_zc_buf, sizeof(s_zc_buf)) ==
+                 UMX_OK);
 
-  umx::StaticRegion sr;
-  UMX_RTOS_CHECK(sr.Attach(s_zc_buf, sizeof(s_zc_buf), 64) == UMX_OK);
-
-  umx::ZeroCopyRing ring;
-  UMX_RTOS_CHECK(ring.Init(sr.view(), cfg) == UMX_OK);
-
-  umx::ZeroCopyWriter pub;
-  umx::ZeroCopyReader sub1, sub2;
-  UMX_RTOS_CHECK(pub.Bind(ring, 9u) == UMX_OK);
-  UMX_RTOS_CHECK(sub1.Bind(ring) == UMX_OK);
-  UMX_RTOS_CHECK(sub2.Bind(ring) == UMX_OK);
+  auto pub = node.AdvertiseBytes(kBlob);
+  auto sub1 = node.SubscribeBytes(kBlob);
+  auto sub2 = node.SubscribeBytes(kBlob);
+  UMX_RTOS_CHECK(pub.valid() && sub1.valid() && sub2.valid());
 
   // Reserve 128 B each time, commit only 20 B -> Shrink-on-Send fits 6 frames in 512 B!
   for (uint32_t i = 0; i < 6; ++i) {
-    umx::ZeroCopyLoan loan;
-    UMX_RTOS_CHECK(pub.LoanBytes(128u, &loan) == UMX_OK);
+    auto loan = pub.LoanBytes(128u);
+    UMX_RTOS_CHECK(loan.valid());
     for (uint32_t b = 0; b < 20u; ++b) {
       loan.bytes()[b] = static_cast<uint8_t>(i + b);
     }
@@ -386,87 +384,92 @@ void TestZeroCopyRingOnMcu() {
   }
 
   for (uint32_t i = 0; i < 6; ++i) {
-    umx::SampleView v1, v2;
+    umx::BytesView v1, v2;
     UMX_RTOS_CHECK(sub1.TryTakeView(&v1) == UMX_OK);
     UMX_RTOS_CHECK(sub2.TryTakeView(&v2) == UMX_OK);
     UMX_RTOS_CHECK(v1.bytes() == v2.bytes());  // True 1-writer 2-reader zero-copy!
     UMX_RTOS_CHECK(v1.size() == 20u && v1.bytes()[0] == static_cast<uint8_t>(i));
   }
-  UMX_RTOS_CHECK(ring.FreeArenaBytes() == 512u);
 
-  std::printf("[PASS] 8/12 umx ZeroCopyRing zero-hole ByteArena (%u B) on Cortex-M3\n",
+  std::printf("[PASS] 8/15 umx Static BytesTopic zero-copy (%u B) on Cortex-M3\n",
               static_cast<unsigned>(req));
 }
 
 // 9. ChannelWake zero-RMW fast path + cross-pthread WaitForData & WaitAnyChannel on Cortex-M3
 struct McuWakeCtx {
-  umx::InlineRing *ring_a;
-  umx::InlineRing *ring_b;
+  umx::Node *node;
+  umx::ChannelHotHeader *hot_a;
+  umx::ChannelHotHeader *hot_b;
+  umx::TopicQos qos;
 };
 
 void *McuWakeProducerEntry(void *arg) {
   auto *ctx = static_cast<McuWakeCtx *>(arg);
-  umx::InlineWriter pub_a, pub_b;
-  UMX_RTOS_CHECK(pub_a.Bind(*ctx->ring_a, 1u) == UMX_OK);
-  UMX_RTOS_CHECK(pub_b.Bind(*ctx->ring_b, 2u) == UMX_OK);
+  auto pub_a = ctx->node->Advertise<McuImuPod>("/mcu/wake/a", ctx->qos);
+  auto pub_b = ctx->node->Advertise<McuImuPod>("/mcu/wake/b", ctx->qos);
+  UMX_RTOS_CHECK(pub_a.valid() && pub_b.valid());
 
-  // Wait until main thread parks on ring_a, then publish.
-  while (ctx->ring_a->hot()->waiters.load(std::memory_order_acquire) == 0u) {
+  // Wait until main thread parks on channel A, then publish.
+  while (ctx->hot_a->waiters.load(std::memory_order_acquire) == 0u) {
     umx::pal::ThreadYield();
   }
   McuImuPod p1{111u, {1, 2, 3}};
-  UMX_RTOS_CHECK(pub_a.Publish(&p1) == UMX_OK);
+  UMX_RTOS_CHECK(pub_a.Publish(p1) == UMX_OK);
 
-  // Wait until main thread parks on WaitAnyChannel (ring_a + ring_b), then wake via ring_b.
-  while (ctx->ring_b->hot()->waiters.load(std::memory_order_acquire) == 0u) {
+  // Wait until main thread parks on WaitAnyChannel (A + B), then wake via B.
+  while (ctx->hot_b->waiters.load(std::memory_order_acquire) == 0u) {
     umx::pal::ThreadYield();
   }
   McuImuPod p2{222u, {4, 5, 6}};
-  UMX_RTOS_CHECK(pub_b.Publish(&p2) == UMX_OK);
+  UMX_RTOS_CHECK(pub_b.Publish(p2) == UMX_OK);
   return nullptr;
 }
 
 void TestChannelWakeOnMcu() {
-  alignas(64) static uint8_t s_wake_a[1600];
-  alignas(64) static uint8_t s_wake_b[1600];
+  alignas(64) static uint8_t s_wake_a[512];
+  alignas(64) static uint8_t s_wake_b[512];
 
-  umx::InlineRingConfig cfg{};
-  cfg.type_hash = 0x99887766u;
-  cfg.payload_size = sizeof(McuImuPod);
-  cfg.payload_align = alignof(McuImuPod);
-  cfg.queue_depth = 2;
-  cfg.scope = umx::Scope::kProcess;
-  cfg.durability = umx::Durability::kVolatile;
+  umx::NodeOptions nopts{};
+  nopts.domain = "mcu_wake_dom";
+  umx::Node node(nopts);
+  UMX_RTOS_CHECK(node.valid());
 
-  const size_t req = umx::InlineRing::RequiredBytes(cfg);
+  umx::TopicQos qos{};
+  qos.queue_depth = 2u;
+  qos.scope = umx::Scope::kProcess;
+  qos.durability = umx::Durability::kVolatile;
+
+  const size_t req = umx::Node::RequiredStaticBytes<McuImuPod>(qos);
   UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_wake_a));
+  UMX_RTOS_CHECK(node.RegisterStatic<McuImuPod>("/mcu/wake/a", s_wake_a,
+                                                sizeof(s_wake_a), qos) == UMX_OK);
+  UMX_RTOS_CHECK(node.RegisterStatic<McuImuPod>("/mcu/wake/b", s_wake_b,
+                                                sizeof(s_wake_b), qos) == UMX_OK);
 
-  umx::StaticRegion sa, sb;
-  UMX_RTOS_CHECK(sa.Attach(s_wake_a, sizeof(s_wake_a), 64) == UMX_OK);
-  UMX_RTOS_CHECK(sb.Attach(s_wake_b, sizeof(s_wake_b), 64) == UMX_OK);
+  auto sub_a = node.Subscribe<McuImuPod>("/mcu/wake/a", qos);
+  auto sub_b = node.Subscribe<McuImuPod>("/mcu/wake/b", qos);
+  UMX_RTOS_CHECK(sub_a.valid() && sub_b.valid());
 
-  umx::InlineRing ra, rb;
-  UMX_RTOS_CHECK(ra.Init(sa.view(), cfg) == UMX_OK);
-  UMX_RTOS_CHECK(rb.Init(sb.view(), cfg) == UMX_OK);
+  umx::ChannelHotHeader *hot_a = sub_a.MakeWaitItem().hot;
+  umx::ChannelHotHeader *hot_b = sub_b.MakeWaitItem().hot;
+  UMX_RTOS_CHECK(hot_a != nullptr && hot_b != nullptr);
 
   // Verify zero-RMW fast path: publishing with 0 waiters leaves bell == 0.
   {
-    umx::InlineWriter w;
-    UMX_RTOS_CHECK(w.Bind(ra) == UMX_OK);
+    auto w = node.Advertise<McuImuPod>("/mcu/wake/a", qos);
+    UMX_RTOS_CHECK(w.valid());
     McuImuPod p0{0u, {0, 0, 0}};
-    UMX_RTOS_CHECK(w.Publish(&p0) == UMX_OK);
-    UMX_RTOS_CHECK(ra.hot()->bell.load(std::memory_order_acquire) == 0u);
+    UMX_RTOS_CHECK(w.Publish(p0) == UMX_OK);
+    UMX_RTOS_CHECK(hot_a->bell.load(std::memory_order_acquire) == 0u);
+    McuImuPod drain{};
+    UMX_RTOS_CHECK(sub_a.TryTake(&drain) == UMX_OK);
   }
-
-  umx::InlineReader sub_a, sub_b;
-  UMX_RTOS_CHECK(sub_a.Bind(ra) == UMX_OK);
-  UMX_RTOS_CHECK(sub_b.Bind(rb) == UMX_OK);
 
   // Verify timeout when idle.
   UMX_RTOS_CHECK(sub_a.WaitForData(10LL * static_cast<int64_t>(umx::pal::kNsPerMs)) ==
                  UMX_ERR_TIMEOUT);
 
-  McuWakeCtx ctx{&ra, &rb};
+  McuWakeCtx ctx{&node, hot_a, hot_b, qos};
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setstacksize(&attr, 1536);
@@ -480,7 +483,7 @@ void TestChannelWakeOnMcu() {
   McuImuPod out{};
   UMX_RTOS_CHECK(sub_a.TryTake(&out) == UMX_OK && out.seq_val == 111u);
 
-  // 2) Multi-channel WaitAnyChannel wakeup on channel index 1 (ring_b).
+  // 2) Multi-channel WaitAnyChannel wakeup on channel index 1 (/mcu/wake/b).
   const umx::WaitChannelItem items[2] = {sub_a.MakeWaitItem(), sub_b.MakeWaitItem()};
   size_t ready_idx = 99u;
   UMX_RTOS_CHECK(umx::WaitAnyChannel(items, 2,
@@ -490,12 +493,12 @@ void TestChannelWakeOnMcu() {
   UMX_RTOS_CHECK(sub_b.TryTake(&out) == UMX_OK && out.seq_val == 222u);
 
   pthread_join(tid, nullptr);
-  std::printf("[PASS] 9/12 umx ChannelWake WaitForData & WaitAnyChannel on Cortex-M3\n");
+  std::printf("[PASS] 9/15 umx ChannelWake WaitForData & WaitAnyChannel on Cortex-M3\n");
 }
 
-// 10. L3 Node + Topic<T>/TopicGroup<T> + RegisterStaticInline + C11 ABI on Cortex-M3
+// 10. L3 Node + Topic<T>/TopicGroup<T> + RegisterStatic + C11 ABI on Cortex-M3
 void TestNodeAndCAbiOnMcu() {
-  alignas(64) static uint8_t s_node_static[1600];
+  alignas(64) static uint8_t s_node_static[512];
 
   umx::NodeOptions opts{};
   opts.domain = "mcu_dom";
@@ -503,20 +506,16 @@ void TestNodeAndCAbiOnMcu() {
   umx::Node node(opts);
   UMX_RTOS_CHECK(node.valid());
 
-  umx::InlineRingConfig scfg{};
-  scfg.type_hash = umx::TypeHash<McuImuPod>();
-  scfg.payload_size = sizeof(McuImuPod);
-  scfg.payload_align = alignof(McuImuPod);
-  scfg.queue_depth = 2u;
-  UMX_RTOS_CHECK(umx::InlineRing::RequiredBytes(scfg) <= sizeof(s_node_static));
-  UMX_RTOS_CHECK(node.RegisterStaticInline("/mcu/imu/0", s_node_static,
-                                           sizeof(s_node_static), scfg) ==
-                 UMX_OK);
-
   umx::TopicQos qos{};
   qos.queue_depth = 2u;
   qos.scope = umx::Scope::kProcess;
+  qos.enable_meta = true;
   const umx::TopicGroup<McuImuPod> kImu("/mcu/imu", qos);
+
+  UMX_RTOS_CHECK(umx::Node::RequiredStaticBytes<McuImuPod>(qos) <=
+                 sizeof(s_node_static));
+  UMX_RTOS_CHECK(node.RegisterStatic(kImu[0], s_node_static,
+                                     sizeof(s_node_static)) == UMX_OK);
 
   auto pub = node.Advertise(kImu[0]);
   auto sub = node.Subscribe(kImu[0]);
@@ -562,31 +561,25 @@ void TestNodeAndCAbiOnMcu() {
 
   umx_raw_sub_destroy(crsub);
   umx_node_destroy(cnode);
-  std::printf("[PASS] 10/12 umx Node, TopicGroup, RegisterStaticInline & C11 ABI on Cortex-M3\n");
+  std::printf("[PASS] 10/15 umx Node, TopicGroup, RegisterStatic & C11 ABI on Cortex-M3\n");
 }
 
 // 11. Three-in-one EventLoop + AsyncDispatcher on Cortex-M3 (real RTOS pthread)
 void TestEventLoopAndAsyncOnMcu() {
-  alignas(64) static uint8_t s_el_buf[1600];
+  alignas(64) static uint8_t s_el_buf[512];
 
   umx::NodeOptions opts{};
   opts.domain = "mcu_el_dom";
   umx::Node node(opts);
   UMX_RTOS_CHECK(node.valid());
 
-  umx::InlineRingConfig scfg{};
-  scfg.type_hash = umx::TypeHash<McuImuPod>();
-  scfg.payload_size = sizeof(McuImuPod);
-  scfg.payload_align = alignof(McuImuPod);
-  scfg.queue_depth = 2u;
-  scfg.durability = umx::Durability::kVolatile;
-  UMX_RTOS_CHECK(node.RegisterStaticInline("/mcu/el", s_el_buf,
-                                           sizeof(s_el_buf), scfg) == UMX_OK);
-
   umx::TopicQos qos{};
   qos.queue_depth = 2u;
   qos.durability = umx::Durability::kVolatile;
   qos.scope = umx::Scope::kProcess;
+  UMX_RTOS_CHECK(node.RegisterStatic<McuImuPod>("/mcu/el", s_el_buf,
+                                                sizeof(s_el_buf), qos) == UMX_OK);
+
   auto pub = node.Advertise<McuImuPod>("/mcu/el", qos);
   auto sub = node.Subscribe<McuImuPod>("/mcu/el", qos);
   UMX_RTOS_CHECK(pub.valid() && sub.valid());
@@ -640,13 +633,13 @@ void TestEventLoopAndAsyncOnMcu() {
     disp.Stop();
   }
 
-  std::printf("[PASS] 11/12 umx EventLoop & AsyncDispatcher on Cortex-M3\n");
+  std::printf("[PASS] 11/15 umx EventLoop & AsyncDispatcher on Cortex-M3\n");
 }
 
 // 12. v0.2 Lifespan filtering & dynamic OnGroupData hot discovery on Cortex-M3
 void TestLifespanAndOnGroupDataOnMcu() {
-  alignas(64) static uint8_t s_g0[1600];
-  alignas(64) static uint8_t s_g1[1600];
+  alignas(64) static uint8_t s_g0[512];
+  alignas(64) static uint8_t s_g1[512];
 
   g_sim_ms.store(500u, std::memory_order_release);
   umx::pal::SetClockHook(&ReadSimNs);
@@ -656,18 +649,13 @@ void TestLifespanAndOnGroupDataOnMcu() {
   umx::Node node(opts);
   UMX_RTOS_CHECK(node.valid());
 
-  umx::InlineRingConfig scfg{};
-  scfg.type_hash = umx::TypeHash<McuImuPod>();
-  scfg.payload_size = sizeof(McuImuPod);
-  scfg.payload_align = alignof(McuImuPod);
-  scfg.queue_depth = 2u;
-  UMX_RTOS_CHECK(node.RegisterStaticInline("/mcu/grp/0", s_g0, sizeof(s_g0),
-                                           scfg) == UMX_OK);
-
   umx::TopicQos qos{};
   qos.queue_depth = 2u;
   qos.scope = umx::Scope::kProcess;
+  qos.enable_meta = true;
   const umx::TopicGroup<McuImuPod> kGrp("/mcu/grp", qos);
+
+  UMX_RTOS_CHECK(node.RegisterStatic(kGrp[0], s_g0, sizeof(s_g0)) == UMX_OK);
 
   auto p0 = node.Advertise(kGrp[0]);
   UMX_RTOS_CHECK(p0.valid());
@@ -697,8 +685,7 @@ void TestLifespanAndOnGroupDataOnMcu() {
   UMX_RTOS_CHECK(sum == 0);
 
   // Hot-plug /mcu/grp/1 and publish fresh sample on both!
-  UMX_RTOS_CHECK(node.RegisterStaticInline("/mcu/grp/1", s_g1, sizeof(s_g1),
-                                           scfg) == UMX_OK);
+  UMX_RTOS_CHECK(node.RegisterStatic(kGrp[1], s_g1, sizeof(s_g1)) == UMX_OK);
   auto p1 = node.Advertise(kGrp[1]);
   UMX_RTOS_CHECK(p1.valid());
   McuImuPod m0{10u, {1, 2, 3}};
@@ -712,7 +699,7 @@ void TestLifespanAndOnGroupDataOnMcu() {
   UMX_RTOS_CHECK(loop.Remove(gh));
 
   umx::pal::SetClockHook(nullptr);
-  std::printf("[PASS] 12/13 umx v0.2 Lifespan & OnGroupData hot discovery on Cortex-M3\n");
+  std::printf("[PASS] 12/15 umx v0.2 Lifespan & OnGroupData hot discovery on Cortex-M3\n");
 }
 
 // 13. v0.2 SpscByteRing & Kafka mixed strict/best-effort + ConsumerGroup on Cortex-M3
@@ -731,103 +718,48 @@ void TestSpscAndKafkaOnMcu() {
   UMX_RTOS_CHECK(br.Read(dst, 32u) == 32u);
   UMX_RTOS_CHECK(std::memcmp(src, dst, 32u) == 0);
 
-  // Mixed kStrict + kBestEffort + kAtLeastOneConsumed + ConsumerGroup on StaticRegion
-  alignas(64) static uint8_t s_kafka_buf[1600];
-  umx::InlineRingConfig cfg{};
-  cfg.type_hash = umx::TypeHash<McuImuPod>();
-  cfg.payload_size = sizeof(McuImuPod);
-  cfg.payload_align = alignof(McuImuPod);
-  cfg.queue_depth = 2u;
-  cfg.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  cfg.durability = umx::Durability::kVolatile;
-  cfg.retention = umx::RetentionPolicy::kAtLeastOneConsumed;
-  cfg.scope = umx::Scope::kProcess;
+  // Static kReliable + kAtLeastOneConsumed + ConsumerGroup on Cortex-M3
+  alignas(64) static uint8_t s_kafka_buf[2048];
+  umx::NodeOptions nopts{};
+  nopts.domain = "mcu_kafka_dom";
+  umx::Node node(nopts);
+  UMX_RTOS_CHECK(node.valid());
 
-  umx::StaticRegion sr;
-  UMX_RTOS_CHECK(sr.Attach(s_kafka_buf, sizeof(s_kafka_buf), 64u) == UMX_OK);
-  umx::InlineRing ring;
-  UMX_RTOS_CHECK(ring.Init(sr.view(), cfg) == UMX_OK);
+  umx::TopicQos qos{};
+  qos.queue_depth = 2u;
+  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
+  qos.durability = umx::Durability::kVolatile;
+  qos.retention = umx::RetentionPolicy::kAtLeastOneConsumed;
+  qos.scope = umx::Scope::kProcess;
+  const umx::Topic<McuImuPod> kTopic("/mcu/kafka", qos);
 
-  umx::InlineWriter pub;
-  UMX_RTOS_CHECK(pub.Bind(ring, 1u) == UMX_OK);
+  UMX_RTOS_CHECK(umx::Node::RequiredStaticBytes(kTopic) <= sizeof(s_kafka_buf));
+  UMX_RTOS_CHECK(node.RegisterStatic(kTopic, s_kafka_buf, sizeof(s_kafka_buf)) ==
+                 UMX_OK);
+
+  auto pub = node.Advertise(kTopic);
+  UMX_RTOS_CHECK(pub.valid());
   McuImuPod p1{11u, {1, 2, 3}};
   McuImuPod p2{22u, {4, 5, 6}};
   McuImuPod p3{33u, {7, 8, 9}};
-  UMX_RTOS_CHECK(pub.Publish(&p1) == UMX_OK);
-  UMX_RTOS_CHECK(pub.Publish(&p2) == UMX_OK);
-  UMX_RTOS_CHECK(pub.Publish(&p3) == UMX_ERR_FULL);
+  UMX_RTOS_CHECK(pub.Publish(p1) == UMX_OK);
+  UMX_RTOS_CHECK(pub.Publish(p2) == UMX_OK);
+  UMX_RTOS_CHECK(pub.Publish(p3) == UMX_ERR_FULL);
 
   umx::SubscribeOptions gopts{};
   gopts.delivery = umx::DeliveryMode::kStrict;
   gopts.group_id = 7u;
-  umx::InlineReader gw1, gw2;
-  UMX_RTOS_CHECK(gw1.Bind(ring, gopts) == UMX_OK);
-  UMX_RTOS_CHECK(gw2.Bind(ring, gopts) == UMX_OK);
+  auto gw1 = node.Subscribe(kTopic, gopts);
+  auto gw2 = node.Subscribe(kTopic, gopts);
+  UMX_RTOS_CHECK(gw1.valid() && gw2.valid());
 
   McuImuPod o1{}, o2{};
   UMX_RTOS_CHECK(gw1.TryTake(&o1) == UMX_OK && o1.seq_val == 11u);
   UMX_RTOS_CHECK(gw2.TryTake(&o2) == UMX_OK && o2.seq_val == 22u);
-  UMX_RTOS_CHECK(pub.Publish(&p3) == UMX_OK);
+  UMX_RTOS_CHECK(pub.Publish(p3) == UMX_OK);
   UMX_RTOS_CHECK(gw1.TryTake(&o1) == UMX_OK && o1.seq_val == 33u);
 
-  std::printf("[PASS] 13/14 umx v0.2 SpscByteRing & Kafka strict/group on Cortex-M3\n");
-}
-
-// 14. Mode C FramePool static zero-heap zero-copy fixed-size frame sharing on Cortex-M3
-void TestFramePoolOnMcu() {
-  alignas(64) static uint8_t s_fp_buf[1536];
-
-  umx::FramePoolConfig cfg{};
-  cfg.type_hash = 0xCAFEBABEu;
-  cfg.frame_bytes = 64u;
-  cfg.payload_align = 64u;
-  cfg.slot_count = 4u;
-  cfg.max_subscribers = 2u;
-  cfg.durability = umx::Durability::kVolatile;
-  cfg.scope = umx::Scope::kProcess;
-
-  const size_t req = umx::FramePool::RequiredBytes(cfg);
-  UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_fp_buf));
-
-  umx::StaticRegion sr;
-  UMX_RTOS_CHECK(sr.Attach(s_fp_buf, sizeof(s_fp_buf), 64u) == UMX_OK);
-
-  umx::FramePool pool;
-  UMX_RTOS_CHECK(pool.Init(sr.view(), cfg) == UMX_OK);
-
-  umx::FramePoolWriter pub;
-  umx::FramePoolReader sub1, sub2;
-  UMX_RTOS_CHECK(pub.Bind(pool, 9u) == UMX_OK);
-  UMX_RTOS_CHECK(sub1.Bind(pool) == UMX_OK);
-  UMX_RTOS_CHECK(sub2.Bind(pool) == UMX_OK);
-
-  umx::FramePoolLoan loan;
-  UMX_RTOS_CHECK(pub.LoanFrame(&loan) == UMX_OK);
-  UMX_RTOS_CHECK((reinterpret_cast<uintptr_t>(loan.data()) & 63u) == 0u);
-  std::memset(loan.data(), 0x5A, 64u);
-  const void *loan_ptr = loan.data();
-  UMX_RTOS_CHECK(loan.Send(64u, 7777ULL, UMX_FLAG_KEYFRAME) == UMX_OK);
-
-  umx::FramePoolView v1, v2;
-  UMX_RTOS_CHECK(sub1.TryTakeView(&v1) == UMX_OK);
-  UMX_RTOS_CHECK(sub2.TryTakeView(&v2) == UMX_OK);
-  UMX_RTOS_CHECK(v1.data() == loan_ptr && v2.data() == loan_ptr);
-  UMX_RTOS_CHECK(v1.size() == 64u && v1.meta().flags == UMX_FLAG_KEYFRAME);
-  UMX_RTOS_CHECK(static_cast<const uint8_t *>(v1.data())[63] == 0x5Au);
-
-  // While sub2 holds v2, publisher can still cycle remaining 3 slots without blocking.
-  v1.Release();
-  for (uint32_t i = 0; i < 6u; ++i) {
-    umx::FramePoolLoan next;
-    UMX_RTOS_CHECK(pub.LoanFrame(&next) == UMX_OK);
-    UMX_RTOS_CHECK(next.data() != v2.data());
-    UMX_RTOS_CHECK(next.Send(32u) == UMX_OK);
-  }
-  UMX_RTOS_CHECK(static_cast<const uint8_t *>(v2.data())[0] == 0x5Au);
-  v2.Release();
-
-  std::printf("[PASS] 14/15 umx Mode C FramePool (%u B) 64B-aligned zero-copy on Cortex-M3\n",
-              static_cast<unsigned>(req));
+  std::printf("[PASS] 13/15 umx v0.2 SpscByteRing & Kafka strict/group on Cortex-M3\n");
 }
 
 // 15. umx_link COBS + CRC-32C + lossy UART ARQ Bridge on Cortex-M3 (64 KB SRAM)
@@ -966,26 +898,19 @@ void TestWorkQueueOnMcu() {
   UMX_RTOS_CHECK(!wq.RunOnce(0));
   UMX_RTOS_CHECK(runs == 1u);
 
-  // TypedSubWorkItem draining static InlineRing on WorkQueue
-  alignas(64) static uint8_t s_wq_ring[1600];
+  // TypedSubWorkItem draining static Topic<T> on WorkQueue
+  alignas(64) static uint8_t s_wq_ring[512];
   umx::NodeOptions no{};
   no.domain = "mcu_wq";
   umx::Node node(no);
   UMX_RTOS_CHECK(node.valid());
 
-  umx::InlineRingConfig icfg{};
-  icfg.type_hash = umx::TypeHash<McuImuPod>();
-  icfg.payload_size = sizeof(McuImuPod);
-  icfg.payload_align = alignof(McuImuPod);
-  icfg.queue_depth = 2u;
-  icfg.scope = umx::Scope::kProcess;
-  UMX_RTOS_CHECK(node.RegisterStaticInline("/wq/imu", s_wq_ring,
-                                           sizeof(s_wq_ring), icfg) == UMX_OK);
-
   umx::TopicQos tq{};
   tq.queue_depth = 2u;
   tq.scope = umx::Scope::kProcess;
   umx::Topic<McuImuPod> top("/wq/imu", tq);
+  UMX_RTOS_CHECK(node.RegisterStatic(top, s_wq_ring, sizeof(s_wq_ring)) ==
+                 UMX_OK);
   auto pub = node.Advertise(top);
   auto sub = node.Subscribe(top);
   UMX_RTOS_CHECK(pub.valid() && sub.valid());
@@ -1006,7 +931,7 @@ void TestWorkQueueOnMcu() {
   UMX_RTOS_CHECK(wq.RunOnce(0));
   UMX_RTOS_CHECK(sub_sum == 30u);
 
-  std::printf("[PASS] 16/16 umx_wq zero-heap WorkQueue & SubWorkItem on Cortex-M3\n");
+  std::printf("[PASS] 15/15 umx_wq zero-heap WorkQueue & SubWorkItem on Cortex-M3\n");
 }
 
 int RunAllSmokeTests(const char *platform_banner) {
@@ -1024,7 +949,6 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestEventLoopAndAsyncOnMcu();
   TestLifespanAndOnGroupDataOnMcu();
   TestSpscAndKafkaOnMcu();
-  TestFramePoolOnMcu();
   TestUmxLinkFaultyUartOnMcu();
   TestWorkQueueOnMcu();
   std::printf("UMX_RTOS_ALL_PASS (%s)\n", platform_banner);

@@ -89,7 +89,6 @@ struct EventLoop::GroupEntry {
 
 EventLoop::EventLoop() noexcept {
   ::new (&wakeup_hot_) ChannelHotHeader{};
-  wakeup_hot_.ready_flag.store(1u, std::memory_order_relaxed);
   wakeup_hot_.bell.store(0u, std::memory_order_relaxed);
   wakeup_hot_.waiters.store(0u, std::memory_order_relaxed);
 }

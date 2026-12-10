@@ -76,6 +76,7 @@ int main(void) {
   tqos.payload_align = (uint32_t)alignof(c_vel_t);
   tqos.queue_depth = 4u;
   tqos.scope = UMX_SCOPE_PROCESS;
+  tqos.enable_meta = true;
 
   umx_sub_t *sub = NULL;
   C_CHECK(umx_sub_create(node, "/c_test/vel", &tqos, UMX_CONSUME_SEQUENTIAL,
@@ -139,6 +140,7 @@ int main(void) {
   bqos.payload_align = 16u;
   bqos.scope = UMX_SCOPE_PROCESS;
   bqos.encoding = UMX_ENCODING_RAW_BYTES;
+  bqos.enable_meta = true;
 
   umx_bytes_pub_t *bpub = NULL;
   umx_bytes_sub_t *bsub = NULL;

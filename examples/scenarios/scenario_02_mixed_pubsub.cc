@@ -76,6 +76,7 @@ int main() {
   // 3) Same topic with mixed kStrict + stalled kBestEffort + competing group
   umx::TopicQos bus_qos{};
   bus_qos.queue_depth = 8u;
+  bus_qos.policy = umx::QueuePolicy::kReliable;
   bus_qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
   bus_qos.scope = umx::Scope::kProcess;
   umx::Topic<CommandMsg> bus_topic("/example/bus/mixed", bus_qos);

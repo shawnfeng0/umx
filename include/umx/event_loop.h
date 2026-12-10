@@ -368,10 +368,13 @@ struct GroupTypedAttacher {
     }
     TopicQos q{};
     q.queue_depth = info.queue_depth;
+    q.policy = info.policy;
     q.overflow = info.overflow;
     q.durability = info.durability;
     q.scope = info.scope;
     q.encoding = info.encoding;
+    q.retention = info.retention;
+    q.enable_meta = info.enable_meta;
 
     Topic<T> concrete(info.topic, q,
                       expected_hash != 0u ? expected_hash : info.type_hash);
@@ -668,7 +671,7 @@ class EventLoop {
   size_t DispatchWatchers(uint32_t round_epoch) noexcept;
   size_t DispatchTimers(uint32_t round_epoch) noexcept;
 
-  alignas(128) ChannelHotHeader wakeup_hot_{};
+  ChannelHotHeader wakeup_hot_{};
   std::atomic<uint32_t> wakeup_gen_{0u};
   uint32_t seen_wakeup_gen_{0u};
   std::atomic<bool> stop_requested_{false};

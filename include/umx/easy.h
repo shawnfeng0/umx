@@ -141,10 +141,13 @@ RawChannelConfig MakeEasyInlineCfg(const TopicQos &qos,
   cfg.payload_size = static_cast<uint32_t>(sizeof(T));
   cfg.payload_align = static_cast<uint32_t>(alignof(T));
   cfg.queue_depth = qos.queue_depth;
+  cfg.policy = qos.policy;
   cfg.overflow = qos.overflow;
   cfg.durability = qos.durability;
   cfg.scope = qos.scope;
   cfg.encoding = qos.encoding;
+  cfg.retention = qos.retention;
+  cfg.enable_meta = qos.enable_meta;
   return cfg;
 }
 

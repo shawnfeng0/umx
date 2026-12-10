@@ -251,6 +251,7 @@ TEST(UmxSerializationTest, Cxx17ZeroMacroNestedAggregateRoundTripAndCorruption) 
   auto qos = umx::EncodedTopic<MissionPlan>::DefaultQos();
   qos.scope = umx::Scope::kProcess;
   qos.arena_bytes = 16384u;
+  qos.enable_meta = true;
   const umx::EncodedTopic<MissionPlan> kMission("/nav/mission", qos);
 
   auto pub = umx::AdvertiseEncoded(node, kMission);
@@ -368,6 +369,8 @@ TEST(UmxSerializationTest, FlatBuffersZeroCopyTypedBytesViewAndVerifier) {
 
   auto qos = umx::FlatBufferTopic<MockFbsLidarTable>::DefaultQos();
   qos.scope = umx::Scope::kProcess;
+  qos.policy = umx::QueuePolicy::kReliable;
+  qos.enable_meta = true;
   const umx::FlatBufferTopic<MockFbsLidarTable> kLidar("/sensor/lidar_fbs", qos);
 
   auto pub = umx::AdvertiseFlatBuffer(node, kLidar);

@@ -421,6 +421,7 @@ TEST(UmxLinkTest, BestEffortOverRandomFaultyUartZeroCorruptedAndResyncs) {
   umx::TopicQos rx_qos{};
   rx_qos.queue_depth = 64u;
   rx_qos.scope = umx::Scope::kProcess;
+  rx_qos.enable_meta = true;
   umx::Topic<ImuMsg> remote_imu("/remote/sensor/imu", rx_qos);
   auto sub_b = node_b.Subscribe(remote_imu, umx::ConsumePolicy::kSequential);
   ASSERT_TRUE(sub_b);

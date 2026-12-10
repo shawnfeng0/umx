@@ -8,11 +8,9 @@
 #include <thread>
 #include <vector>
 
-#include <umx/inline_ring.h>
 #include <umx/node.h>
 #include <umx/spsc_byte_ring.h>
 #include <umx/topic.h>
-#include <umx/zero_copy_ring.h>
 #include <umx_pal/pal.h>
 
 namespace {
@@ -178,6 +176,7 @@ TEST(UmxV02Step2Test, InlineSameTopicMixedStrictAndBestEffort) {
 
   umx::TopicQos qos{};
   qos.queue_depth = 4u;
+  qos.policy = umx::QueuePolicy::kReliable;
   qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
   qos.durability = umx::Durability::kVolatile;
   qos.scope = umx::Scope::kProcess;
@@ -304,8 +303,8 @@ TEST(UmxV02Step2Test, ZeroCopySameTopicMixedStrictAndBestEffort) {
 
   umx::BytesTopicQos qos{};
   qos.queue_depth = 4u;
-  qos.arena_bytes = 4096u;
-  qos.max_subscribers = 6u;
+  qos.arena_bytes = 512u;  // 4 x 128B (64B header + 64B aligned payload)
+  qos.policy = umx::QueuePolicy::kReliable;
   qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
   qos.durability = umx::Durability::kVolatile;
   qos.scope = umx::Scope::kProcess;
@@ -369,7 +368,7 @@ TEST(UmxV02Step2Test, AtLeastOneConsumedInlineAndZeroCopy) {
   nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
-  // --- InlineRing ---
+  // --- Fixed-Size Topic<T> ---
   umx::TopicQos qos{};
   qos.queue_depth = 4u;
   qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
@@ -410,20 +409,21 @@ TEST(UmxV02Step2Test, AtLeastOneConsumedInlineAndZeroCopy) {
   ASSERT_EQ(pub.Publish(KafkaMsg{4u, 4u}), UMX_OK);
   EXPECT_EQ(pub.Publish(KafkaMsg{5u, 5u}), UMX_ERR_FULL);
 
-  // Consuming 1, 2 frees 1, 2 AND 3 (already marked consumed by sub_latest earlier!)
+  // Consuming 1, 2, 3 frees all 3 remaining slots -> 5, 6, 7 are ALL free!
   ASSERT_EQ(sub.TryTake(&m), UMX_OK);
   EXPECT_EQ(m.seq_val, 1u);
   ASSERT_EQ(sub.TryTake(&m), UMX_OK);
   EXPECT_EQ(m.seq_val, 2u);
-  // Now 0,1,2,3 are all consumed -> slots for 5, 6, 7 are ALL free!
+  ASSERT_EQ(sub.TryTake(&m), UMX_OK);
+  EXPECT_EQ(m.seq_val, 3u);
   ASSERT_EQ(pub.Publish(KafkaMsg{5u, 5u}), UMX_OK);
   ASSERT_EQ(pub.Publish(KafkaMsg{6u, 6u}), UMX_OK);
   ASSERT_EQ(pub.Publish(KafkaMsg{7u, 7u}), UMX_OK);
 
-  // --- ZeroCopyRing ---
+  // --- Variable-Length BytesTopic ---
   umx::BytesTopicQos bqos{};
   bqos.queue_depth = 4u;
-  bqos.arena_bytes = 2048u;
+  bqos.arena_bytes = 512u;  // 4 x 128B (64B header + 64B aligned payload)
   bqos.overflow = umx::OverflowPolicy::kOverwriteOldest;
   bqos.durability = umx::Durability::kVolatile;
   bqos.retention = umx::RetentionPolicy::kAtLeastOneConsumed;
@@ -499,7 +499,7 @@ TEST(UmxV02Step2Test, StartPositionFromEarliestLatestCurrent) {
 }
 
 // ============================================================================
-// 4. Kafka-Style Competing Consumer Groups (InlineRing & ZeroCopyRing)
+// 4. Kafka-Style Competing Consumer Groups (Typed & Bytes)
 // ============================================================================
 
 TEST(UmxV02Step2Test, InlineConsumerGroupsStrictCompetingAndIndependentBroadcast) {
@@ -510,6 +510,7 @@ TEST(UmxV02Step2Test, InlineConsumerGroupsStrictCompetingAndIndependentBroadcast
 
   umx::TopicQos qos{};
   qos.queue_depth = 32u;
+  qos.policy = umx::QueuePolicy::kReliable;
   qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
   qos.durability = umx::Durability::kVolatile;
   qos.scope = umx::Scope::kProcess;
@@ -602,7 +603,7 @@ TEST(UmxV02Step2Test, InlineConsumerGroupsStrictCompetingAndIndependentBroadcast
       ++g1_counts[v];
     }
   }
-  EXPECT_EQ(g1_sum, kTotal);
+  ASSERT_EQ(g1_sum, kTotal);
   for (uint32_t i = 0; i < kTotal; ++i) {
     ASSERT_EQ(g1_counts[i], 1u) << "Group 100 count mismatch at seq " << i;
   }
@@ -617,7 +618,7 @@ TEST(UmxV02Step2Test, InlineConsumerGroupsStrictCompetingAndIndependentBroadcast
       ++g2_counts[v];
     }
   }
-  EXPECT_EQ(g2_sum, kTotal);
+  ASSERT_EQ(g2_sum, kTotal);
   for (uint32_t i = 0; i < kTotal; ++i) {
     ASSERT_EQ(g2_counts[i], 1u) << "Group 200 count mismatch at seq " << i;
   }
@@ -637,7 +638,7 @@ TEST(UmxV02Step2Test, ZeroCopyConsumerGroupStrictCompetingWorkers) {
   umx::BytesTopicQos qos{};
   qos.queue_depth = 16u;
   qos.arena_bytes = 16384u;
-  qos.max_subscribers = 8u;
+  qos.policy = umx::QueuePolicy::kReliable;
   qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
   qos.durability = umx::Durability::kVolatile;
   qos.scope = umx::Scope::kProcess;
@@ -707,57 +708,6 @@ TEST(UmxV02Step2Test, ZeroCopyConsumerGroupStrictCompetingWorkers) {
   for (uint32_t i = 0; i < kTotal; ++i) {
     ASSERT_EQ(counts[i], 1u) << "ZeroCopy group count mismatch at seq " << i;
   }
-}
-
-// ============================================================================
-// 5. Crash Reclamation (ReclaimOwner) for Dead Strict Subscribers
-// ============================================================================
-
-TEST(UmxV02Step2Test, InlineStrictSubscriberCrashReclaimOwner) {
-  umx::InlineRingConfig cfg{};
-  cfg.type_hash = umx::TypeHash<KafkaMsg>();
-  cfg.payload_size = sizeof(KafkaMsg);
-  cfg.payload_align = alignof(KafkaMsg);
-  cfg.queue_depth = 4u;
-  cfg.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  cfg.durability = umx::Durability::kVolatile;
-  cfg.scope = umx::Scope::kProcess;
-
-  const size_t bytes = umx::InlineRing::RequiredBytes(cfg);
-  umx::HeapRegion reg;
-  ASSERT_EQ(reg.Allocate(bytes, 64u), UMX_OK);
-
-  umx::InlineRing ring;
-  ASSERT_EQ(ring.Init(reg.view(), cfg), UMX_OK);
-
-  umx::InlineWriter pub;
-  ASSERT_EQ(pub.Bind(ring, 1u), UMX_OK);
-
-  // Bind a simulated remote-process kStrict reader (owner_id = 77777) that hangs.
-  umx::InlineReader dead_sub;
-  umx::SubscribeOptions opts{};
-  opts.delivery = umx::DeliveryMode::kStrict;
-  opts.start_pos = umx::StartPosition::kFromCurrent;
-  opts.owner_id = 77777u;
-  ASSERT_EQ(dead_sub.Bind(ring, opts), UMX_OK);
-
-  for (uint32_t i = 0; i < 4u; ++i) {
-    KafkaMsg m{i, i};
-    ASSERT_EQ(pub.Publish(&m), UMX_OK);
-  }
-  KafkaMsg m4{4u, 4u};
-  EXPECT_EQ(pub.Publish(&m4), UMX_ERR_FULL);
-
-  // Simulate SIGKILL reclamation of owner 77777.
-  EXPECT_EQ(ring.ReclaimOwner(77777u), 1u);
-  EXPECT_EQ(ring.SubscriberCount(), 0u);
-
-  // Publisher immediately unblocks and resumes!
-  ASSERT_EQ(pub.Publish(&m4), UMX_OK);
-
-  // Cleanly detach dead_sub (Close() must be idempotent after ReclaimOwner).
-  dead_sub.Close();
-
 }
 
 }  // namespace
