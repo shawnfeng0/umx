@@ -3,11 +3,12 @@
 #include <new>
 #include <string.h>
 
+#include <umx/detail/dispatcher.h>
+#include <umx/waker.h>
+
 namespace umx {
 
 namespace {
-
-constexpr size_t kMaxEventLoopWaitItems = 16u;
 
 uint64_t AddSatU64(uint64_t a, uint64_t b) noexcept {
   return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
@@ -38,7 +39,10 @@ const char *ExtractGroupKey(const char *prefix, const char *topic) noexcept {
 
 struct EventLoop::WatcherEntry {
   uint32_t id{0u};
-  WaitChannelItem wait_item{};
+  detail::WaitChannelItem wait_item{};
+  detail::NotifyHub *notify_hub{nullptr};
+  detail::WatcherNode notify_node{};
+  bool registered{false};
   detail::Callback<int()> dispatch{};
   uint64_t deadline_ns{0u};
   uint64_t next_deadline_ns{0u};
@@ -87,15 +91,25 @@ struct EventLoop::GroupEntry {
   GroupEntry *next{nullptr};
 };
 
-EventLoop::EventLoop() noexcept {
-  ::new (&wakeup_hot_) ChannelHotHeader{};
-  wakeup_hot_.bell.store(0u, std::memory_order_relaxed);
-  wakeup_hot_.waiters.store(0u, std::memory_order_relaxed);
-}
+EventLoop::EventLoop() noexcept = default;
 
 EventLoop::~EventLoop() noexcept {
-  // Destroy groups first so member subscribers & shared user callbacks are freed
-  // cleanly before clearing watcher/timer lists.
+  stop_requested_.store(true, std::memory_order_release);
+  wake_ev_.Signal();
+
+  // First unregister all watchers while hot headers kept alive by group-owned
+  // subscribers are still guaranteed valid (prevents UAF on hot_ in DirectSlot).
+  for (WatcherEntry *w = watchers_head_; w != nullptr; w = w->next) {
+    if (w->registered) {
+      if (w->notify_hub) {
+        w->notify_hub->UnregisterWatcher(&w->notify_node);
+      }
+      w->registered = false;
+    }
+  }
+
+  // Destroy groups so member subscribers & shared user callbacks are freed
+  // before deleting watcher/timer lists.
   GroupEntry *g = groups_head_;
   groups_head_ = nullptr;
   while (g) {
@@ -125,24 +139,18 @@ void EventLoop::SetMaxDrainPerTick(uint32_t max_drain) noexcept {
   max_drain_per_tick_ = (max_drain == 0u) ? 1u : max_drain;
 }
 
-bool EventLoop::WakeupPred(void *ctx) noexcept {
-  auto *self = static_cast<EventLoop *>(ctx);
-  if (self->stop_requested_.load(std::memory_order_seq_cst)) {
-    return true;
-  }
-  return self->wakeup_gen_.load(std::memory_order_seq_cst) !=
-         self->seen_wakeup_gen_;
-}
-
 void EventLoop::SignalWakeup() noexcept {
-  wakeup_gen_.fetch_add(1u, std::memory_order_seq_cst);
-  NotifyChannel(&wakeup_hot_, /*shared=*/false);
+  wake_ev_.Signal();
 }
 
 EventHandle EventLoop::AddWatcher(
-    const WaitChannelItem &item, detail::Callback<int()> &&dispatch,
+    const detail::WaitChannelItem &item, detail::Callback<int()> &&dispatch,
     uint64_t deadline_ns, detail::Callback<void()> &&on_timeout) noexcept {
   if (!item.hot || !item.pred || !dispatch.valid()) {
+    return EventHandle{};
+  }
+  detail::NotifyHub *hub = detail::ResolveHubForHot(item.hot);
+  if (!hub) {
     return EventHandle{};
   }
 
@@ -151,6 +159,7 @@ EventHandle EventLoop::AddWatcher(
     return EventHandle{};
   }
   entry->wait_item = item;
+  entry->notify_hub = hub;
   entry->dispatch = static_cast<detail::Callback<int()> &&>(dispatch);
   entry->deadline_ns = deadline_ns;
   entry->on_timeout = static_cast<detail::Callback<void()> &&>(on_timeout);
@@ -158,13 +167,18 @@ EventHandle EventLoop::AddWatcher(
     entry->next_deadline_ns = AddSatU64(pal::MonotonicTimeNs(), deadline_ns);
   }
 
+  const umx_err reg_rc = hub->RegisterWatcher(
+      item.hot, &entry->notify_node, MakeDirectWakeEventWaker(&wake_ev_),
+      /*wake_on_add=*/true);
+  if (reg_rc != UMX_OK) {
+    pal::Delete(entry);
+    return EventHandle{};
+  }
+  entry->registered = true;
+
   uint32_t assigned_id = 0u;
   {
     pal::LockGuard<pal::Mutex> lk(mu_);
-    if (watcher_count_ >= (kMaxEventLoopWaitItems - 1u)) {
-      pal::Delete(entry);
-      return EventHandle{};
-    }
     assigned_id = next_handle_id_++;
     if (next_handle_id_ == 0u) next_handle_id_ = 1u;
     entry->id = assigned_id;
@@ -475,11 +489,8 @@ bool EventLoop::Remove(EventHandle handle) noexcept {
           // If in_dispatch on loop thread, DispatchWatchers deletes on return.
         } else {
           w->external_removing = true;
-          const bool need_wait_poll = in_wait_;
-          const uint32_t snap_wait_epoch = wait_epoch_;
           SignalWakeup();
-          while (w->in_dispatch ||
-                 (need_wait_poll && in_wait_ && wait_epoch_ == snap_wait_epoch)) {
+          while (w->in_dispatch) {
             SignalWakeup();
             cv_.Wait(mu_);
           }
@@ -534,6 +545,12 @@ bool EventLoop::Remove(EventHandle handle) noexcept {
   }
 
   if (w_to_delete) {
+    if (w_to_delete->registered) {
+      if (w_to_delete->notify_hub) {
+        w_to_delete->notify_hub->UnregisterWatcher(&w_to_delete->notify_node);
+      }
+      w_to_delete->registered = false;
+    }
     pal::Delete(w_to_delete);
     return true;
   }
@@ -654,6 +671,13 @@ size_t EventLoop::DispatchWatchers(uint32_t round_epoch) noexcept {
       }
     }
     if (deferred_delete) {
+      if (deferred_delete->registered) {
+        if (deferred_delete->notify_hub) {
+          deferred_delete->notify_hub->UnregisterWatcher(
+              &deferred_delete->notify_node);
+        }
+        deferred_delete->registered = false;
+      }
       pal::Delete(deferred_delete);
     }
   }
@@ -748,9 +772,8 @@ umx_err EventLoop::RunOnce(int64_t timeout_ns,
     }
   } tid_guard{this};
 
-  WaitChannelItem wait_items[kMaxEventLoopWaitItems];
-
   for (;;) {
+    (void)wake_ev_.TryWait();
     if (stop_requested_.load(std::memory_order_acquire)) {
       return UMX_ERR_CANCELED;
     }
@@ -810,22 +833,22 @@ umx_err EventLoop::RunOnce(int64_t timeout_ns,
       return UMX_ERR_TIMEOUT;
     }
 
-    // Build WaitAnyChannel list (Item 0 is always our internal wakeup bell) and
-    // compute the earliest next deadline across timers, watchdogs, and outer timeout.
-    size_t item_count = 0u;
+    // Compute the earliest next deadline across timers, watchdogs, and outer
+    // timeout, and check if any watcher's hub needs Plan A lazy startup retry.
     uint64_t next_wake_ns = outer_deadline_ns;
     bool has_deadline = has_outer_deadline;
+    detail::NotifyHub *retry_hub = nullptr;
 
     {
       pal::LockGuard<pal::Mutex> lk(mu_);
-      seen_wakeup_gen_ = wakeup_gen_.load(std::memory_order_seq_cst);
-      wait_items[item_count++] =
-          WaitChannelItem{&wakeup_hot_, &EventLoop::WakeupPred, this, false};
-
-      for (WatcherEntry *w = watchers_head_;
-           w != nullptr && item_count < kMaxEventLoopWaitItems; w = w->next) {
+      for (WatcherEntry *w = watchers_head_; w != nullptr; w = w->next) {
         if (!w->active || w->pending_delete) continue;
-        wait_items[item_count++] = w->wait_item;
+        if (!retry_hub) {
+          detail::NotifyHub *hub = detail::ResolveHubForHot(w->wait_item.hot);
+          if (hub && hub->NeedLazyRetry()) {
+            retry_hub = hub;
+          }
+        }
         if (w->deadline_ns > 0u && w->on_timeout.valid()) {
           if (!has_deadline || w->next_deadline_ns < next_wake_ns) {
             next_wake_ns = w->next_deadline_ns;
@@ -840,38 +863,38 @@ umx_err EventLoop::RunOnce(int64_t timeout_ns,
           has_deadline = true;
         }
       }
+    }
 
-      if (has_deadline && next_wake_ns <= now) {
-        // An internal timer or watchdog already hit while scanning -> dispatch immediately!
-        continue;
+    if (retry_hub) {
+      const umx_err retry_rc =
+          retry_hub->StartDispatcher(nullptr, /*wait_if_starting=*/false);
+      if (retry_rc != UMX_OK) {
+        return retry_rc;
       }
-      in_wait_ = true;
+      continue;
     }
 
-    int64_t wait_ns = -1;
+    if (has_deadline && next_wake_ns <= now) {
+      // An internal timer or watchdog already hit while scanning -> dispatch immediately!
+      continue;
+    }
+
     if (has_deadline) {
-      const uint64_t diff = next_wake_ns - now;
-      wait_ns = (diff > static_cast<uint64_t>(INT64_MAX))
-                    ? INT64_MAX
-                    : static_cast<int64_t>(diff);
+      uint64_t diff = next_wake_ns - now;
+      if (pal::HasClockHook() && diff > 1000000ULL) {
+        diff = 1000000ULL;
+      }
+      if (diff > static_cast<uint64_t>(INT64_MAX)) {
+        diff = static_cast<uint64_t>(INT64_MAX);
+      }
+      (void)wake_ev_.WaitForNs(diff);
+    } else if (pal::HasClockHook()) {
+      (void)wake_ev_.WaitForNs(1000000ULL);
+    } else {
+      wake_ev_.Wait();
     }
-
-    size_t ready_idx = 0u;
-    const umx_err wrc = WaitAnyChannel(wait_items, item_count, wait_ns,
-                                       &ready_idx, &stop_requested_);
-
-    {
-      pal::LockGuard<pal::Mutex> lk(mu_);
-      in_wait_ = false;
-      ++wait_epoch_;
-      cv_.NotifyAll();
-    }
-
-    if (wrc == UMX_ERR_CANCELED) {
-      return UMX_ERR_CANCELED;
-    }
-    // On UMX_OK (data arrived or WakeupPred fired) or UMX_ERR_TIMEOUT (timer or
-    // outer deadline expired), loop around to dispatch or exit cleanly.
+    // Loop around to check stop_requested_, dispatch newly arrived data, or
+    // handle expired timers/outer timeout cleanly.
   }
 }
 

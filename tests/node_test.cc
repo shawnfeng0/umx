@@ -115,10 +115,10 @@ TEST(UmxNodeTest, TypeHashAndMismatchProtection) {
   constexpr uint32_t h2 = umx::TypeHash<ImuV2>();
   constexpr uint32_t h_named = umx::TypeHash<ImuNamed>();
 
-  EXPECT_NE(h1, 0u);
-  EXPECT_NE(h2, 0u);
-  EXPECT_NE(h1, h2);
-  EXPECT_EQ(h_named, umx_type_hash("umx.test.ImuNamed", sizeof(ImuNamed),
+  ASSERT_NE(h1, 0u);
+  ASSERT_NE(h2, 0u);
+  ASSERT_NE(h1, h2);
+  ASSERT_EQ(h_named, umx_type_hash("umx.test.ImuNamed", sizeof(ImuNamed),
                                    alignof(ImuNamed), 3u));
 
   const std::string dom = MakeUniqueDomain("type");
@@ -127,35 +127,30 @@ TEST(UmxNodeTest, TypeHashAndMismatchProtection) {
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.queue_depth = 4u;
-
-  const umx::Topic<ImuV1> kImuV1("/sensor/type_check", qos);
-  const umx::Topic<ImuV2> kImuV2("/sensor/type_check", qos);
+  const auto cfg = umx::TopicConfig::Broadcast(4u);
+  const umx::Topic<ImuV1> kImuV1("/sensor/type_check", cfg);
+  const umx::Topic<ImuV2> kImuV2("/sensor/type_check", cfg);
 
   auto pub = node.Advertise(kImuV1);
   ASSERT_TRUE(pub.valid());
 
   // Different schema version on same path must fail with UMX_ERR_TYPE_MISMATCH.
   auto bad_sub = node.Subscribe(kImuV2);
-  EXPECT_FALSE(bad_sub.valid());
-  EXPECT_EQ(bad_sub.error(), UMX_ERR_TYPE_MISMATCH);
+  ASSERT_FALSE(bad_sub.valid());
+  ASSERT_EQ(bad_sub.error(), UMX_ERR_TYPE_MISMATCH);
 
-  // Opening as BytesTopic (ZeroCopyRing) on an InlineRing path -> QOS_MISMATCH.
-  umx::BytesTopicQos bqos{};
-  bqos.scope = umx::Scope::kProcess;
-  auto bad_bsub = node.SubscribeBytes("/sensor/type_check", bqos);
-  EXPECT_FALSE(bad_bsub.valid());
-  EXPECT_EQ(bad_bsub.error(), UMX_ERR_QOS_MISMATCH);
+  // Opening as BytesTopic on a fixed-size Topic<T> path -> UMX_ERR_MODE_MISMATCH.
+  auto bad_bsub = node.SubscribeBytes("/sensor/type_check");
+  ASSERT_FALSE(bad_bsub.valid());
+  ASSERT_EQ(bad_bsub.error(), UMX_ERR_MODE_MISMATCH);
 
   // Matching type attaches cleanly.
   auto good_sub = node.Subscribe(kImuV1);
-  EXPECT_TRUE(good_sub.valid());
+  ASSERT_TRUE(good_sub.valid());
 }
 
 // ============================================================================
-// 2. Intra-process Pub/Sub, Loan<T>, TransientLocal, Domain Isolation & TSan
+// 2. Intra-process Pub/Sub, Loan<T>, History::kLatest, Domain Isolation & TSan
 // ============================================================================
 
 TEST(UmxNodeTest, IntraProcessPubSubLoanAndDomainIsolation) {
@@ -174,12 +169,9 @@ TEST(UmxNodeTest, IntraProcessPubSubLoanAndDomainIsolation) {
 
   ASSERT_TRUE(node_a1 && node_a2 && node_b);
 
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.queue_depth = 4u;
-  qos.durability = umx::Durability::kTransientLocal;
-  qos.enable_meta = true;
-  const umx::Topic<ImuV1> kTopic("/imu/main", qos);
+  umx::TopicConfig cfg = umx::TopicConfig::Broadcast(4u, umx::History::kLatest);
+  cfg.enable_meta = true;
+  const umx::Topic<ImuV1> kTopic("/imu/main", cfg);
 
   // Publish + Loan(Discard + Send) on node_a1, then close publisher before sub joins.
   {
@@ -191,14 +183,14 @@ TEST(UmxNodeTest, IntraProcessPubSubLoanAndDomainIsolation) {
 
     // Discarded loan must NOT be visible to subscribers.
     {
-      auto discarded = pub.LoanSample();
+      auto discarded = pub.Loan();
       ASSERT_TRUE(discarded);
       discarded->seq_id = 999u;
       discarded.Discard();
     }
 
-    // Committed loan becomes the latest TransientLocal sample.
-    auto loan = pub.LoanSample();
+    // Committed loan becomes the latest History::kLatest sample.
+    auto loan = pub.Loan();
     ASSERT_TRUE(loan);
     loan->seq_id = 20u;
     loan->accel[0] = 4.5f;
@@ -207,25 +199,25 @@ TEST(UmxNodeTest, IntraProcessPubSubLoanAndDomainIsolation) {
     ASSERT_EQ(loan.Send(2000u, 0u), UMX_OK);
   }
 
-  // Late-joining subscriber on node_a2 sees the TransientLocal sample (seq_id=20)!
+  // Late-joining subscriber on node_a2 sees the latest sample (seq_id=20)!
   auto sub_a = node_a2.Subscribe(kTopic);
   ASSERT_TRUE(sub_a);
-  EXPECT_TRUE(sub_a.HasData());
+  ASSERT_TRUE(sub_a.HasData());
   ImuV1 out{};
   umx::SampleMeta meta{};
-  ASSERT_EQ(sub_a.TryTake(&out, &meta), UMX_OK);
-  EXPECT_EQ(out.seq_id, 20u);
-  EXPECT_FLOAT_EQ(out.accel[0], 4.5f);
-  EXPECT_EQ(meta.stamp_ns, 2000u);
-  EXPECT_EQ(meta.source_id, 42u);
+  ASSERT_EQ(sub_a.TryRecv(&out, &meta), UMX_OK);
+  ASSERT_EQ(out.seq_id, 20u);
+  ASSERT_FLOAT_EQ(out.accel[0], 4.5f);
+  ASSERT_EQ(meta.stamp_ns, 2000u);
+  ASSERT_EQ(meta.source_id, 42u);
 
   // Domain B is strictly isolated: sees nothing on the same topic name.
   auto sub_b = node_b.Subscribe(kTopic);
   ASSERT_TRUE(sub_b);
-  EXPECT_FALSE(sub_b.HasData());
-  EXPECT_EQ(sub_b.TryTake(&out), UMX_ERR_EMPTY);
+  ASSERT_FALSE(sub_b.HasData());
+  ASSERT_EQ(sub_b.TryRecv(&out), UMX_ERR_EMPTY);
 
-  // Cross-thread blocking Take() + concurrent Node::Advertise on same Node (TSan test).
+  // Cross-thread blocking Recv() + concurrent Node::Advertise on same Node (TSan test).
   std::thread producer([&]() {
     auto p = node_a1.Advertise(kTopic);
     ASSERT_TRUE(p);
@@ -234,15 +226,15 @@ TEST(UmxNodeTest, IntraProcessPubSubLoanAndDomainIsolation) {
     ASSERT_EQ(p.Publish(s, 3000u), UMX_OK);
   });
   std::thread concurrent_opener([&]() {
-    auto p2 = node_a1.Advertise<ImuV1>("/imu/concurrent_tsan", qos);
-    EXPECT_TRUE(p2);
+    auto p2 = node_a1.Advertise<ImuV1>("/imu/concurrent_tsan", cfg);
+    ASSERT_TRUE(p2);
   });
 
-  ASSERT_EQ(sub_a.Take(&out, 500LL * static_cast<int64_t>(umx::pal::kNsPerMs),
+  ASSERT_EQ(sub_a.Recv(&out, 500LL * static_cast<int64_t>(umx::pal::kNsPerMs),
                        &meta),
             UMX_OK);
-  EXPECT_EQ(out.seq_id, 30u);
-  EXPECT_EQ(meta.stamp_ns, 3000u);
+  ASSERT_EQ(out.seq_id, 30u);
+  ASSERT_EQ(meta.stamp_ns, 3000u);
 
   producer.join();
   concurrent_opener.join();
@@ -259,16 +251,13 @@ TEST(UmxNodeTest, TopicGroupAndListTopicsPrefixBoundary) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.queue_depth = 4u;
-
-  const umx::TopicGroup<ImuV1> kImu("/sensor/imu", qos);
+  const auto cfg = umx::TopicConfig::Broadcast(4u);
+  const umx::TopicGroup<ImuV1> kImu("/sensor/imu", cfg);
   auto p0 = node.Advertise(kImu[0]);
   auto p1 = node.Advertise(kImu[1]);
   auto p_aux = node.Advertise(kImu["aux"]);
   // Decoy sibling sharing string prefix without path-segment boundary!
-  auto p_decoy = node.Advertise<ImuV1>("/sensor/imu_raw", qos);
+  auto p_decoy = node.Advertise<ImuV1>("/sensor/imu_raw", cfg);
   ASSERT_TRUE(p0 && p1 && p_aux && p_decoy);
 
   ASSERT_EQ(p0.Publish(ImuV1{100u, {1, 0, 0}}), UMX_OK);
@@ -295,8 +284,8 @@ TEST(UmxNodeTest, TopicGroupAndListTopicsPrefixBoundary) {
       },
       &ctx);
   ASSERT_EQ(rc, UMX_OK);
-  EXPECT_EQ(ctx.found.size(), 3u);
-  EXPECT_EQ(ctx.raw_sub_ok, 3);
+  ASSERT_EQ(ctx.found.size(), 3u);
+  ASSERT_EQ(ctx.raw_sub_ok, 3);
 
   bool saw_0 = false, saw_1 = false, saw_aux = false, saw_decoy = false;
   for (const auto &t : ctx.found) {
@@ -305,10 +294,10 @@ TEST(UmxNodeTest, TopicGroupAndListTopicsPrefixBoundary) {
     if (t == "/sensor/imu/aux") saw_aux = true;
     if (t == "/sensor/imu_raw") saw_decoy = true;
   }
-  EXPECT_TRUE(saw_0);
-  EXPECT_TRUE(saw_1);
-  EXPECT_TRUE(saw_aux);
-  EXPECT_FALSE(saw_decoy);
+  ASSERT_TRUE(saw_0);
+  ASSERT_TRUE(saw_1);
+  ASSERT_TRUE(saw_aux);
+  ASSERT_FALSE(saw_decoy);
 
   // Verify early stop when callback returns false.
   int early_count = 0;
@@ -320,7 +309,7 @@ TEST(UmxNodeTest, TopicGroupAndListTopicsPrefixBoundary) {
                 },
                 &early_count),
             UMX_OK);
-  EXPECT_EQ(early_count, 1);
+  ASSERT_EQ(early_count, 1);
 }
 
 // ============================================================================
@@ -334,12 +323,9 @@ TEST(UmxNodeTest, StaticBufferRegistration) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  // 1) Static kBestEffort Fixed-Size Topic<T> (SlotPubSubRingCore, 0 heap!)
+  // 1) Static kBroadcast Fixed-Size Topic<T> (SlotPubSubRingCore, 0 heap!)
   alignas(64) static uint8_t s_inline_buf[512];
-  umx::TopicQos tqos{};
-  tqos.queue_depth = 4u;
-  tqos.scope = umx::Scope::kProcess;
-  const umx::Topic<ImuV1> kMcuImu("/mcu/imu", tqos);
+  const umx::Topic<ImuV1> kMcuImu("/mcu/imu", umx::TopicConfig::Broadcast(4u));
   const size_t req_be = umx::Node::RequiredStaticBytes(kMcuImu);
   ASSERT_GT(req_be, 0u);
   ASSERT_LE(req_be, sizeof(s_inline_buf));
@@ -354,31 +340,26 @@ TEST(UmxNodeTest, StaticBufferRegistration) {
   ASSERT_TRUE(pub && sub);
   ASSERT_EQ(pub.Publish(ImuV1{77u, {1.5f, 2.5f, 3.5f}}), UMX_OK);
   ImuV1 out{};
-  ASSERT_EQ(sub.TryTake(&out), UMX_OK);
+  ASSERT_EQ(sub.TryRecv(&out), UMX_OK);
   ASSERT_EQ(out.seq_id, 77u);
 
-  // 2) Static kReliable Variable-Length BytesTopic (MpmcRingCore + static reader pool)
+  // 2) Static kStream Variable-Length BytesTopic (MpmcRingCore + static reader pool)
   alignas(64) static uint8_t s_zc_buf[4096];
-  umx::BytesTopicQos bqos{};
-  bqos.queue_depth = 8u;
-  bqos.arena_bytes = 1024u;
-  bqos.payload_align = 16u;
-  bqos.policy = umx::QueuePolicy::kReliable;
-  bqos.scope = umx::Scope::kProcess;
-  const size_t req_zc = umx::Node::RequiredStaticBytes(bqos);
+  const auto bcfg = umx::BytesTopicConfig::Stream(1024u, 16u);
+  const size_t req_zc = umx::Node::RequiredStaticBytes(bcfg);
   ASSERT_GT(req_zc, 0u);
   ASSERT_LE(req_zc, sizeof(s_zc_buf));
 
   ASSERT_EQ(node.RegisterStaticBytes("/mcu/blob", s_zc_buf, sizeof(s_zc_buf),
-                                     bqos),
+                                     bcfg),
             UMX_OK);
-  auto bpub = node.AdvertiseBytes("/mcu/blob", bqos);
-  auto bsub = node.SubscribeBytes("/mcu/blob", bqos);
+  auto bpub = node.AdvertiseBytes("/mcu/blob", bcfg);
+  auto bsub = node.SubscribeBytes("/mcu/blob", bcfg);
   ASSERT_TRUE(bpub && bsub);
   const char msg[] = "static_zc_ok";
   ASSERT_EQ(bpub.Publish(msg, sizeof(msg)), UMX_OK);
   umx::BytesView view;
-  ASSERT_EQ(bsub.TryTakeView(&view), UMX_OK);
+  ASSERT_EQ(bsub.TryRecv(&view), UMX_OK);
   ASSERT_EQ(view.size(), sizeof(msg));
   ASSERT_EQ(::memcmp(view.data(), msg, sizeof(msg)), 0);
 }
@@ -398,18 +379,14 @@ TEST(UmxNodeTest, BytesCodecZeroExtraCopyAndViewOutlivesNode) {
     umx::Node node(opts);
     ASSERT_TRUE(node);
 
-    umx::BytesTopicQos qos{};
-    qos.scope = umx::Scope::kProcess;
-    qos.queue_depth = 8u;
-    qos.arena_bytes = 2048u;
-    qos.payload_align = 8u;
-    qos.policy = umx::QueuePolicy::kReliable;
-    qos.encoding = umx::Codec<VarTelemetry>::kEncoding;
-    qos.enable_meta = true;
-    const umx::BytesTopic kTel("/diag/telemetry", qos,
+    umx::BytesTopicConfig cfg = umx::BytesTopicConfig::Stream(2048u, 8u);
+    cfg.enable_meta = true;
+    const umx::BytesTopic kTel("/diag/telemetry", cfg,
                                umx::Codec<VarTelemetry>::kTypeHash);
 
-    auto pub = node.AdvertiseBytes(kTel);
+    auto pub = node.AdvertiseBytesWithEncoding(
+        kTel.path, kTel.config, umx::Codec<VarTelemetry>::kEncoding,
+        kTel.type_hash);
     auto sub = node.SubscribeBytes(kTel);
     ASSERT_TRUE(pub && sub);
 
@@ -428,7 +405,7 @@ TEST(UmxNodeTest, BytesCodecZeroExtraCopyAndViewOutlivesNode) {
     for (uint32_t i = 0; i < 7u; ++i) {
       VarTelemetry dec{};
       umx::SampleMeta meta{};
-      ASSERT_EQ(sub.TryTakeDecoded(&dec, &meta), UMX_OK);
+      ASSERT_EQ(sub.TryRecvDecoded(&dec, &meta), UMX_OK);
       ASSERT_EQ(dec.device_id, 1000u + i);
       ASSERT_EQ(dec.sample_count, 3u);
       ASSERT_EQ(dec.samples[2], static_cast<int32_t>(i * 3));
@@ -437,7 +414,7 @@ TEST(UmxNodeTest, BytesCodecZeroExtraCopyAndViewOutlivesNode) {
     }
 
     // Hold the 8th message as a raw BytesView while Node, pub, and sub are destroyed!
-    ASSERT_EQ(sub.TryTakeView(&surviving_view), UMX_OK);
+    ASSERT_EQ(sub.TryRecv(&surviving_view), UMX_OK);
     ASSERT_TRUE(surviving_view.valid());
   }
 
@@ -456,42 +433,37 @@ TEST(UmxNodeTest, BytesCodecZeroExtraCopyAndViewOutlivesNode) {
 // 6. Type-Erased RawPublisher / RawSubscriber Auto-Detection (Bridge Pattern)
 // ============================================================================
 
-TEST(UmxNodeTest, RawPubSubAutoDetectsInlineAndZeroCopy) {
+TEST(UmxNodeTest, RawPubSubAutoDetectsFixedAndBytes) {
   const std::string dom = MakeUniqueDomain("raw");
   umx::NodeOptions opts{};
   opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  // Inline topic with Scope::kProcess + custom flags
-  umx::TopicQos iqos{};
-  iqos.scope = umx::Scope::kProcess;
-  iqos.queue_depth = 4u;
-  iqos.enable_meta = true;
-  auto ipub = node.Advertise<ImuV1>("/bridge/imu", iqos);
+  // Fixed-size topic with custom flags
+  umx::TopicConfig icfg = umx::TopicConfig::Broadcast(4u);
+  icfg.enable_meta = true;
+  auto ipub = node.Advertise<ImuV1>("/bridge/imu", icfg);
   ASSERT_TRUE(ipub);
 
-  // ZeroCopy topic
-  umx::BytesTopicQos bqos{};
-  bqos.scope = umx::Scope::kProcess;
-  bqos.queue_depth = 4u;
-  bqos.arena_bytes = 2048u;
-  bqos.encoding = umx::Encoding::kProtobuf;
-  bqos.enable_meta = true;
-  auto bpub = node.AdvertiseBytes("/bridge/image", bqos, 0xABCD1234u);
+  // Variable-length Bytes topic
+  umx::BytesTopicConfig bcfg = umx::BytesTopicConfig::Stream(2048u);
+  bcfg.enable_meta = true;
+  auto bpub = node.AdvertiseBytesWithEncoding(
+      "/bridge/image", bcfg, umx::Encoding::kProtobuf, 0xABCD1234u);
   ASSERT_TRUE(bpub);
 
-  // RawSubscriber opens both WITHOUT knowing their types or channel modes.
+  // RawSubscriber opens both WITHOUT knowing their types or payload kinds.
   auto rsub_inline = node.SubscribeRaw("/bridge/imu");
   auto rsub_zc = node.SubscribeRaw("/bridge/image");
   ASSERT_TRUE(rsub_inline && rsub_zc);
 
-  ASSERT_EQ(rsub_inline.mode(), umx::ChannelMode::kInline);
-  ASSERT_EQ(rsub_zc.mode(), umx::ChannelMode::kZeroCopy);
+  ASSERT_EQ(rsub_inline.payload_kind(), umx::PayloadKind::kFixed);
+  ASSERT_EQ(rsub_zc.payload_kind(), umx::PayloadKind::kBytes);
 
   const umx::TopicInfo info_i = rsub_inline.Info();
   ASSERT_STREQ(info_i.topic, "/bridge/imu");
-  ASSERT_EQ(info_i.mode, umx::ChannelMode::kInline);
+  ASSERT_EQ(info_i.payload_kind, umx::PayloadKind::kFixed);
   ASSERT_EQ(info_i.type_hash, umx::TypeHash<ImuV1>());
   ASSERT_EQ(info_i.payload_size, sizeof(ImuV1));
   ASSERT_EQ(info_i.active_pubs, 1u);
@@ -499,7 +471,7 @@ TEST(UmxNodeTest, RawPubSubAutoDetectsInlineAndZeroCopy) {
 
   const umx::TopicInfo info_z = rsub_zc.Info();
   ASSERT_STREQ(info_z.topic, "/bridge/image");
-  ASSERT_EQ(info_z.mode, umx::ChannelMode::kZeroCopy);
+  ASSERT_EQ(info_z.payload_kind, umx::PayloadKind::kBytes);
   ASSERT_EQ(info_z.encoding, umx::Encoding::kProtobuf);
   ASSERT_EQ(info_z.type_hash, 0xABCD1234u);
 
@@ -510,35 +482,35 @@ TEST(UmxNodeTest, RawPubSubAutoDetectsInlineAndZeroCopy) {
   // Buffer too small -> UMX_ERR_NO_MEM + exact payload_len reported, sample preserved!
   uint8_t tiny[4]{};
   umx::SampleMeta meta{};
-  ASSERT_EQ(rsub_inline.TryTake(tiny, sizeof(tiny), &meta), UMX_ERR_NO_MEM);
+  ASSERT_EQ(rsub_inline.TryRecv(tiny, sizeof(tiny), &meta), UMX_ERR_NO_MEM);
   ASSERT_EQ(meta.payload_len, sizeof(ImuV1));
 
-  // TryTakeView on Inline mode returns UMX_ERR_UNSUPPORTED.
+  // TryRecvView on PayloadKind::kFixed returns UMX_ERR_UNSUPPORTED.
   umx::BytesView bv;
-  ASSERT_EQ(rsub_inline.TryTakeView(&bv), UMX_ERR_UNSUPPORTED);
+  ASSERT_EQ(rsub_inline.TryRecvView(&bv), UMX_ERR_UNSUPPORTED);
 
   // Retry with full buffer succeeds and preserves UMX_FLAG_REMOTE.
   ImuV1 raw_out{};
-  ASSERT_EQ(rsub_inline.TryTake(&raw_out, sizeof(raw_out), &meta), UMX_OK);
+  ASSERT_EQ(rsub_inline.TryRecv(&raw_out, sizeof(raw_out), &meta), UMX_OK);
   ASSERT_EQ(raw_out.seq_id, 555u);
   ASSERT_EQ(meta.flags, UMX_FLAG_REMOTE);
   ASSERT_EQ(meta.stamp_ns, 12345u);
 
-  // Publish variable-length frames on BytesTopic and read both via TryTakeView and TryTake.
+  // Publish variable-length frames on BytesTopic and read both via TryRecvView and TryRecv.
   const char frame1[] = "zero_copy_bridge_frame_1";
   const char frame2[] = "copy_bridge_frame_2";
   ASSERT_EQ(bpub.Publish(frame1, sizeof(frame1), 7001u, UMX_FLAG_KEYFRAME),
             UMX_OK);
   ASSERT_EQ(bpub.Publish(frame2, sizeof(frame2), 7002u, 0u), UMX_OK);
 
-  ASSERT_EQ(rsub_zc.TryTakeView(&bv), UMX_OK);
+  ASSERT_EQ(rsub_zc.TryRecvView(&bv), UMX_OK);
   ASSERT_EQ(bv.size(), sizeof(frame1));
   ASSERT_EQ(::memcmp(bv.data(), frame1, sizeof(frame1)), 0);
   ASSERT_EQ(bv.meta().flags, UMX_FLAG_KEYFRAME);
   bv.Release();
 
   char copy_buf[64]{};
-  ASSERT_EQ(rsub_zc.TryTake(copy_buf, sizeof(copy_buf), &meta), UMX_OK);
+  ASSERT_EQ(rsub_zc.TryRecv(copy_buf, sizeof(copy_buf), &meta), UMX_OK);
   ASSERT_EQ(meta.payload_len, sizeof(frame2));
   ASSERT_STREQ(copy_buf, frame2);
 
@@ -549,10 +521,10 @@ TEST(UmxNodeTest, RawPubSubAutoDetectsInlineAndZeroCopy) {
 }
 
 // ============================================================================
-// 7. Default 0-Byte Bare Payload & Multi-Slot Variable-Length kBestEffort
+// 7. Default 0-Byte Bare Payload & Multi-Slot Variable-Length kBroadcast
 // ============================================================================
 
-TEST(UmxNodeTest, DefaultZeroMetadataBarePayloadAndMultiSlotVarLenBestEffort) {
+TEST(UmxNodeTest, DefaultZeroMetadataBarePayloadAndMultiSlotVarLenBroadcast) {
   const std::string dom = MakeUniqueDomain("bare_var");
   umx::NodeOptions opts{};
   opts.domain = dom.c_str();
@@ -560,42 +532,36 @@ TEST(UmxNodeTest, DefaultZeroMetadataBarePayloadAndMultiSlotVarLenBestEffort) {
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
-  // 1) Default TopicQos has enable_meta == false -> strictly smaller static RAM
-  umx::TopicQos bare_qos{};
-  bare_qos.scope = umx::Scope::kProcess;
-  bare_qos.queue_depth = 8u;
-  umx::TopicQos meta_qos = bare_qos;
-  meta_qos.enable_meta = true;
+  // 1) Default TopicConfig has enable_meta == false -> strictly smaller static RAM
+  const umx::TopicConfig bare_cfg = umx::TopicConfig::Broadcast(8u);
+  umx::TopicConfig meta_cfg = bare_cfg;
+  meta_cfg.enable_meta = true;
 
-  const size_t bare_bytes = umx::Node::RequiredStaticBytes<ImuV1>(bare_qos);
-  const size_t meta_bytes = umx::Node::RequiredStaticBytes<ImuV1>(meta_qos);
+  const size_t bare_bytes = umx::Node::RequiredStaticBytes<ImuV1>(bare_cfg);
+  const size_t meta_bytes = umx::Node::RequiredStaticBytes<ImuV1>(meta_cfg);
   ASSERT_LT(bare_bytes, meta_bytes);
   // 8 slots * 16B payload + 8 * 4B version + 64B header = 224B!
   ASSERT_LE(bare_bytes, 256u);
 
-  auto pub = node.Advertise<ImuV1>("/bare/imu", bare_qos);
-  auto sub = node.Subscribe<ImuV1>("/bare/imu", bare_qos);
+  auto pub = node.Advertise<ImuV1>("/bare/imu", bare_cfg);
+  auto sub = node.Subscribe<ImuV1>("/bare/imu", bare_cfg);
   ASSERT_TRUE(pub.valid() && sub.valid());
   ASSERT_EQ(pub.Publish(ImuV1{123u, {1.0f, 2.0f, 3.0f}}, 9999ULL,
                         UMX_FLAG_KEYFRAME),
             UMX_OK);
   ImuV1 out{};
   umx::SampleMeta meta{};
-  ASSERT_EQ(sub.TryTake(&out, &meta), UMX_OK);
+  ASSERT_EQ(sub.TryRecv(&out, &meta), UMX_OK);
   ASSERT_EQ(out.seq_id, 123u);
   ASSERT_EQ(meta.payload_len, sizeof(ImuV1));
   ASSERT_EQ(meta.stamp_ns, 0u);
   ASSERT_EQ(meta.source_id, 0u);
   ASSERT_EQ(meta.flags, 0u);
 
-  // 2) kBestEffort BytesTopic (SlotPubSubRingCore VarLen): packs many small frames
+  // 2) kBroadcast BytesTopic (SlotPubSubRingCore VarLen): packs many small frames
   //    densely AND supports occasional multi-slot large bursts in the same arena!
-  umx::BytesTopicQos vqos{};
-  vqos.scope = umx::Scope::kProcess;
-  vqos.queue_depth = 4u;
-  vqos.arena_bytes = 1024u;  // 32 slots * 32B granule
-  vqos.payload_align = 8u;
-  const umx::BytesTopic kVar("/bare/varlen", vqos);
+  const umx::BytesTopic kVar("/bare/varlen",
+                             umx::BytesTopicConfig::Broadcast(1024u, 8u));
 
   auto vpub = node.AdvertiseBytes(kVar);
   auto vsub = node.SubscribeBytes(kVar);
@@ -614,8 +580,8 @@ TEST(UmxNodeTest, DefaultZeroMetadataBarePayloadAndMultiSlotVarLenBestEffort) {
   }
   {
     // Max VarLen frame in 32*32B=1024B SlotPubSubRingCore is (32/2)*32 - 4 = 508B.
-    ASSERT_FALSE(vpub.LoanBytes(512u).valid());
-    auto loan = vpub.LoanBytes(480u);  // Exercise LoanBytes + Shrink-on-Send!
+    ASSERT_FALSE(vpub.Loan(512u).valid());
+    auto loan = vpub.Loan(480u);  // Exercise Loan + Shrink-on-Send!
     ASSERT_TRUE(loan.valid());
     std::memcpy(loan.bytes(), large_msg, sizeof(large_msg));
     ASSERT_EQ(loan.Send(sizeof(large_msg)), UMX_OK);
@@ -623,7 +589,7 @@ TEST(UmxNodeTest, DefaultZeroMetadataBarePayloadAndMultiSlotVarLenBestEffort) {
 
   for (uint32_t i = 0; i < 12u; ++i) {
     umx::BytesView v;
-    ASSERT_EQ(vsub.TryTakeView(&v), UMX_OK);
+    ASSERT_EQ(vsub.TryRecv(&v), UMX_OK);
     ASSERT_EQ(v.size(), 10u);
     char expected[10]{};
     std::snprintf(expected, sizeof(expected), "sm_%02u", i);
@@ -631,7 +597,7 @@ TEST(UmxNodeTest, DefaultZeroMetadataBarePayloadAndMultiSlotVarLenBestEffort) {
   }
   {
     umx::BytesView v;
-    ASSERT_EQ(vsub.TryTakeView(&v), UMX_OK);
+    ASSERT_EQ(vsub.TryRecv(&v), UMX_OK);
     ASSERT_EQ(v.size(), sizeof(large_msg));
     ASSERT_EQ(std::memcmp(v.data(), large_msg, sizeof(large_msg)), 0);
   }
@@ -639,48 +605,154 @@ TEST(UmxNodeTest, DefaultZeroMetadataBarePayloadAndMultiSlotVarLenBestEffort) {
 }
 
 // ============================================================================
-// 8. Topic-Level Fixed QoS Contract Enforcement
+// 8. TopicMode Contract & iceoryx2-Style Relaxed Minimum-Capability Matching
 // ============================================================================
 
-TEST(UmxNodeTest, TopicLevelFixedQosEnforcement) {
-  const std::string dom = MakeUniqueDomain("fixed_qos");
+TEST(UmxNodeTest, TopicModeContractAndRelaxedSubscriberMatching) {
+  const std::string dom = MakeUniqueDomain("mode_match");
   umx::NodeOptions opts{};
   opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
-  umx::TopicQos be_qos{};
-  be_qos.scope = umx::Scope::kProcess;
-  be_qos.queue_depth = 4u;
-  auto pub = node.Advertise<ImuV1>("/qos/be_topic", be_qos);
+  const auto bc_cfg = umx::TopicConfig::Broadcast(4u);
+  auto pub = node.Advertise<ImuV1>("/mode/bc_topic", bc_cfg);
   ASSERT_TRUE(pub.valid());
 
-  // Mismatched QueuePolicy -> UMX_ERR_QOS_MISMATCH
-  umx::TopicQos rel_qos = be_qos;
-  rel_qos.policy = umx::QueuePolicy::kReliable;
-  auto bad_pub1 = node.Advertise<ImuV1>("/qos/be_topic", rel_qos);
+  // 2nd Publisher with mismatched TopicMode -> UMX_ERR_MODE_MISMATCH
+  auto bad_pub1 =
+      node.Advertise<ImuV1>("/mode/bc_topic", umx::TopicConfig::Stream(4u));
   ASSERT_FALSE(bad_pub1.valid());
-  ASSERT_EQ(bad_pub1.error(), UMX_ERR_QOS_MISMATCH);
+  ASSERT_EQ(bad_pub1.error(), UMX_ERR_MODE_MISMATCH);
 
-  // Mismatched enable_meta -> UMX_ERR_QOS_MISMATCH
-  umx::TopicQos meta_qos = be_qos;
-  meta_qos.enable_meta = true;
-  auto bad_sub1 = node.Subscribe<ImuV1>("/qos/be_topic", meta_qos);
+  // 2nd Publisher demanding enable_meta on a bare channel -> UMX_ERR_MODE_MISMATCH
+  umx::TopicConfig meta_cfg = bc_cfg;
+  meta_cfg.enable_meta = true;
+  auto bad_pub2 = node.Advertise<ImuV1>("/mode/bc_topic", meta_cfg);
+  ASSERT_FALSE(bad_pub2.valid());
+  ASSERT_EQ(bad_pub2.error(), UMX_ERR_MODE_MISMATCH);
+
+  // Subscriber demanding TopicMode::kQueue on an existing kBroadcast channel -> MODE_MISMATCH
+  auto bad_sub1 =
+      node.Subscribe<ImuV1>("/mode/bc_topic", umx::TopicConfig::Queue(4u));
   ASSERT_FALSE(bad_sub1.valid());
-  ASSERT_EQ(bad_sub1.error(), UMX_ERR_QOS_MISMATCH);
+  ASSERT_EQ(bad_sub1.error(), UMX_ERR_MODE_MISMATCH);
 
-  // Requesting DeliveryMode::kStrict or group_id != 0 on a kBestEffort topic -> QOS_MISMATCH
-  umx::SubscribeOptions strict_opts{};
-  strict_opts.delivery = umx::DeliveryMode::kStrict;
-  auto bad_sub2 = node.Subscribe<ImuV1>("/qos/be_topic", be_qos, strict_opts);
+  // Requesting OverflowMode::kBackpressure or group_id != 0 on kBroadcast -> MODE_MISMATCH
+  umx::SubscribeOptions bp_opts{};
+  bp_opts.overflow = umx::OverflowMode::kBackpressure;
+  auto bad_sub2 = node.Subscribe<ImuV1>("/mode/bc_topic", bc_cfg, bp_opts);
   ASSERT_FALSE(bad_sub2.valid());
-  ASSERT_EQ(bad_sub2.error(), UMX_ERR_QOS_MISMATCH);
+  ASSERT_EQ(bad_sub2.error(), UMX_ERR_MODE_MISMATCH);
 
   umx::SubscribeOptions grp_opts{};
   grp_opts.group_id = 10u;
-  auto bad_sub3 = node.Subscribe<ImuV1>("/qos/be_topic", be_qos, grp_opts);
+  auto bad_sub3 = node.Subscribe<ImuV1>("/mode/bc_topic", bc_cfg, grp_opts);
   ASSERT_FALSE(bad_sub3.valid());
-  ASSERT_EQ(bad_sub3.error(), UMX_ERR_QOS_MISMATCH);
+  ASSERT_EQ(bad_sub3.error(), UMX_ERR_MODE_MISMATCH);
+
+  // iceoryx2-style relaxed subscriber attach: bare node.Subscribe<ImuV1>("/path")
+  // (default kBroadcast, depth=8, enable_meta=false) attaches cleanly to an
+  // existing kStream / kQueue topic with depth=32, enable_meta=true, Exportable!
+  umx::TopicConfig rich_stream = umx::TopicConfig::Stream(32u);
+  rich_stream.enable_meta = true;
+  rich_stream.scope = umx::Scope::kExportable;
+  auto spub = node.Advertise<ImuV1>("/mode/rich_stream", rich_stream);
+  ASSERT_TRUE(spub.valid());
+
+  auto bare_sub = node.Subscribe<ImuV1>("/mode/rich_stream");
+  ASSERT_TRUE(bare_sub.valid());
+  ASSERT_EQ(spub.Publish(ImuV1{88u, {1, 2, 3}}, 4321u), UMX_OK);
+  ImuV1 got{};
+  umx::SampleMeta got_meta{};
+  ASSERT_EQ(bare_sub.TryRecv(&got, &got_meta), UMX_OK);
+  ASSERT_EQ(got.seq_id, 88u);
+  ASSERT_EQ(got_meta.stamp_ns, 4321u);
+}
+
+// ============================================================================
+// 9. TopicConfig::Watch() Preset & Runtime Mixing of TryRecv + TryRecvLatest
+// ============================================================================
+
+TEST(UmxNodeTest, WatchPresetAndRuntimeTryRecvTryRecvLatestMixing) {
+  const std::string dom = MakeUniqueDomain("watch_mix");
+  umx::NodeOptions opts{};
+  opts.domain = dom.c_str();
+  umx::Node node(opts);
+  ASSERT_TRUE(node.valid());
+
+  // 1) TopicConfig::Watch() 2-slot double-buffered state preset
+  const umx::Topic<ImuV1> kWatch("/state/pose", umx::TopicConfig::Watch());
+  auto wpub = node.Advertise(kWatch);
+  auto wsub = node.Subscribe(kWatch);
+  ASSERT_TRUE(wpub && wsub);
+  for (uint32_t i = 1u; i <= 50u; ++i) {
+    ASSERT_EQ(wpub.Publish(ImuV1{i, {0.5f * i, 0.0f, 0.0f}}), UMX_OK);
+  }
+  ImuV1 wout{};
+  ASSERT_EQ(wsub.TryRecvLatest(&wout), UMX_OK);
+  ASSERT_EQ(wout.seq_id, 50u);
+  ASSERT_EQ(wsub.TryRecv(&wout), UMX_ERR_EMPTY);
+
+  // 2) Runtime mixing of TryRecv and TryRecvLatest on the SAME subscriber
+  //    across both TopicMode::kBroadcast and TopicMode::kStream!
+  for (int m = 0; m < 2; ++m) {
+    const umx::TopicMode mode =
+        (m == 0) ? umx::TopicMode::kBroadcast : umx::TopicMode::kStream;
+    const std::string tpath =
+        (m == 0) ? "/mix/fixed_bc" : "/mix/fixed_stream";
+    umx::TopicConfig fcfg{8u, mode, umx::History::kNone, umx::Scope::kProcess,
+                          false};
+    auto fpub = node.Advertise<ImuV1>(tpath.c_str(), fcfg);
+    auto fsub = node.Subscribe<ImuV1>(tpath.c_str(), fcfg);
+    auto rsub = node.SubscribeRaw(tpath.c_str());
+    ASSERT_TRUE(fpub && fsub && rsub);
+
+    for (uint32_t i = 1u; i <= 5u; ++i) {
+      ASSERT_EQ(fpub.Publish(ImuV1{i, {0, 0, 0}}), UMX_OK);
+    }
+    // FIFO TryRecv gets 1, then TryRecvLatest jumps to 5 (skipping 2,3,4 -> 3 drops),
+    // then next publish 6 is read sequentially via TryRecv!
+    ImuV1 v{};
+    ASSERT_EQ(fsub.TryRecv(&v), UMX_OK);
+    ASSERT_EQ(v.seq_id, 1u);
+    ASSERT_EQ(fsub.TryRecvLatest(&v), UMX_OK);
+    ASSERT_EQ(v.seq_id, 5u);
+    ASSERT_EQ(fsub.dropped_count(), 3u);
+    ASSERT_EQ(fsub.TryRecv(&v), UMX_ERR_EMPTY);
+
+    ASSERT_EQ(rsub.TryRecvLatest(&v, sizeof(v)), UMX_OK);
+    ASSERT_EQ(v.seq_id, 5u);
+
+    ASSERT_EQ(fpub.Publish(ImuV1{6u, {0, 0, 0}}), UMX_OK);
+    ASSERT_EQ(fsub.TryRecv(&v), UMX_OK);
+    ASSERT_EQ(v.seq_id, 6u);
+
+    // BytesSubscriber runtime mixing of TryRecv & TryRecvLatest
+    const std::string bpath =
+        (m == 0) ? "/mix/bytes_bc" : "/mix/bytes_stream";
+    umx::BytesTopicConfig bcfg{4096u, 32u, 0u, mode, umx::History::kNone,
+                               umx::Scope::kProcess, false};
+    auto bpub = node.AdvertiseBytes(bpath.c_str(), bcfg);
+    auto bsub = node.SubscribeBytes(bpath.c_str(), bcfg);
+    ASSERT_TRUE(bpub && bsub);
+
+    for (uint32_t i = 10u; i <= 13u; ++i) {
+      ASSERT_EQ(bpub.Publish(&i, sizeof(i)), UMX_OK);
+    }
+    umx::BytesView bv;
+    ASSERT_EQ(bsub.TryRecv(&bv), UMX_OK);
+    uint32_t got_u = 0u;
+    std::memcpy(&got_u, bv.data(), sizeof(got_u));
+    ASSERT_EQ(got_u, 10u);
+    bv.Release();
+
+    ASSERT_EQ(bsub.TryRecvLatest(&bv), UMX_OK);
+    std::memcpy(&got_u, bv.data(), sizeof(got_u));
+    ASSERT_EQ(got_u, 13u);
+    bv.Release();
+    ASSERT_EQ(bsub.dropped_count(), 2u);
+  }
 }
 
 }  // namespace

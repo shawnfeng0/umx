@@ -235,28 +235,261 @@
 ### 8.2 面向未来多进程 SHM 扩展的接口保留约束
 在优化进程内实现期间，所有对外 API 与核心概念必须守住以下边界，确保后续重新接入 SHM 后端时**业务代码零破坏、零返工**：
 
-1. **保留 `Scope` 与 QoS 枚举语义**：保留 `Scope`（`kProcess` / `kMachine` / `kExportable`）、`OverflowPolicy`、`Durability`、`RetentionPolicy`、`DeliveryMode`、`StartPosition`、`ConsumePolicy`、`Encoding` 等契约类型；当前阶段不破坏枚举值与调用签名。
+1. **保留 `Scope` 作用域边界**：当前暴露 `Scope::{ kProcess, kExportable }`（未来恢复跨进程后端时无损扩展 `Scope::kShared` / `kMachine`），不把进程内指针假设泄漏到契约接口中。
 2. **坚持 Wire-Safe POD 与编译期 `TypeHash<T>` 约束**：`Topic<T>` / `Publisher<T>` / `Subscriber<T>` 继续要求 `IsWireSafePod<T>`（无指针、无虚表、标准布局），不可序列化的非平凡 C++ 对象严格隔离在 `LocalTopic<T>` / `ObjectRing<T>`（锁死 `Scope::kProcess`）。
-3. **句柄语义与所有权隔离（零裸指针越界）**：读端接口继续以值拷贝（`TryTake(T*)`）或 RAII 租约视图（`SampleView` / `FrameView`）暴露数据，不向用户泄露内部环形缓冲区裸指针或直接暴露全局链表指针，确保未来无缝切换为 SHM 偏移量寻址。
+3. **句柄语义与所有权隔离（零裸指针越界）**：读端接口继续以值拷贝（`TryRecv(T*)` / `TryRecvLatest(T*)`）或 RAII 租约视图（`BytesView`）暴露数据，不向用户泄露内部环形缓冲区裸指针或直接暴露全局链表指针，确保未来无缝切换为 SHM 偏移量寻址。
 4. **保持 `RegionView` / 静态外部内存抽象与 32-bit 原子基线**：通道初始化继续接受连续内存视图（`RegionView` / `StaticRegion` / `HeapRegion`）抽象，热路径原子变量继续坚持 32-bit lock-free，方便未来接入 `ShmRegion` 与异构多核共享 SRAM。
 5. **保持 L2/L3 零 OS 头文件与 Raw 字节接口**：所有线程/同步/时钟继续严格经由 `umx_pal`，保留 `RawPublisher` / `RawSubscriber` 与 `UMX_FLAG_REMOTE` 支撑 `umx_link` 跨链路桥接与未来跨进程观测。
 
-### 8.3 进程内/RTOS 底层队列收敛定稿（全面复用 `zeroring` 双核心，零重复造轮子）
+### 8.3 进程内/RTOS 底层队列收敛与去 DDS 化极简 API 定稿（融合 Rust `tokio`/`crossbeam` + `iceoryx2`）
 
-在 `zeroring` 完成非模板擦除内核化、无内置通知（统一 `NotifyHooks`）及极限 RAM 裁剪后，`umx` 数据面不再自行维护手写无锁环，而是统一收敛至以下 **双核心策略**：
+在 `zeroring` 完成非模板擦除内核化、无内置通知（统一 `NotifyHooks`）及极限 RAM 裁剪后，`umx` 彻底抛弃臃肿重叠的 DDS 术语（`QoS`、`Reliability`、`Durability`、`RetentionPolicy`、`ConsumePolicy`、`Take`），统一收敛至以下正交模型：
 
-1. **双核心底层队列映射（不向用户暴露发布者/订阅者数量参数）**：
-   - **`kBestEffort`（默认丢旧保新策略）** → 统一映射至 **`zeroring::detail::SlotPubSubRingCore`**：
-     - 覆盖定长 `Topic<T>` 与跨多槽变长 `BytesTopic`（`ver[N] + data[N*G]` 分离）；
-     - 100% 无锁、零自旋，天然支持无限发布者并发与零注册无限订阅者（Cortex-M4 控制块仅 **20 B**，订阅端仅 **12 B / 16 B**）。
-   - **`kReliable`（严格可靠 / 混合订阅 / 多消费组 / 非平凡对象策略）** → 统一映射至 **`zeroring::detail::MpmcRingCore`**：
-     - 覆盖 `OverflowPolicy::kRejectNew`、同话题混挂 `kStrict + kBestEffort` 订阅者、`RetentionPolicy::kAtLeastOneConsumed`、Kafka 多 `group_id` 竞争消费组，以及 `Scope::kProcess` 进程内非平凡 C++ 对象 `LocalTopic<T>`（原地构造、移动与确定性析构）；
-     - 无锁多发布者 + 侵入式无限广播订阅者 + 按需消费组（Cortex-M4 Core **164 B**）。
-   - **`kZeroCopy`（大载荷引用计数租约广播）**：当前阶段**暂不支持**（已归入 `docs/requirements.md` `REQ-FUTURE-08` 远期需求，后续统一对接 `zeroring::ZeroCopyBroadcastCore` + `ChunkPoolCore`）；点对点内部缓冲（如 `umx_link`）继续复用 `zeroring::detail::SpscCore` / `SpscRingCore`。
-2. **Topic 级固定 QoS 契约**：
-   - 话题的底层队列策略（`kBestEffort` vs `kReliable`）及配置由 **`Topic<T>` 契约或话题创建时的 Topic 级 QoS 一次性定死**；
-   - 无论 `Publisher` 或 `Subscriber` 谁先初始化，首次创建时按 Topic 契约实例化对应队列，后续端点挂载时严格做契约一致性校验，不一致直接返回 `UMX_ERR_QOS_MISMATCH`（彻底消除因发布者初始化顺序不同导致的队列类型漂移）。
-3. **默认 0 B 裸载荷直传 + 按需紧凑元数据头**：
-   - **默认 `0 B` 信封开销**：普通进程内/RTOS 话题每槽直接存放纯业务载荷 `T`（不强制附加原 32 B `SampleHeader`），使小消息队列内存真正收敛至 `4B * N + sizeof(T) * N`；
-   - **按需附带紧凑元数据头**：仅当话题显式开启元数据，或配置了依赖元数据的高级特性（如 `Scope::kExportable` 跨链路桥接防回环、`Lifespan` 保鲜期过期过滤）时，才按需在槽载荷前封装紧凑元数据头（时间戳 / `source_id` / `flags`）。
+1. **话题配置 `TopicConfig` / `BytesTopicConfig` 与 3 档 `TopicMode`**：
+   - **`TopicMode::kBroadcast`（默认，无锁覆盖广播环）** → 映射至 **`zeroring::detail::SlotPubSubRingCore`**：
+     - 对标 `tokio::sync::broadcast` 与 `iceoryx2` 默认 `safe_overflow = true`；
+     - 覆盖定长 `Topic<T>` 与跨多槽变长 `BytesTopic`（`ver[N] + data[N*G]` 分离），100% 无锁、零自旋、无限发布者并发与零注册无限订阅者（Cortex-M 控制块仅 **20 B**）；
+     - 提供 `TopicConfig::Watch()` 2 槽最新状态预设（独立键值共享黑板 `Blackboard` 作为一等公民模式单独设计实现）。
+   - **`TopicMode::kStream`（多游标数据流）** → 映射至 **`zeroring::detail::MpmcRingCore`（`kDropOldest`）**：
+     - 支持同一话题下**覆盖游标（`kOverwrite`）与反压游标（`kBackpressure`）混合共存**、Kafka 多 `group_id` 竞争消费组，以及 `BytesView` 零拷贝 Pin 驻留。
+   - **`TopicMode::kQueue`（有界无损队列）** → 映射至 **`zeroring::detail::MpmcRingCore`（`kWaitAllReaders` + `g0` 零读者地板）**：
+     - 对标 `crossbeam::channel::bounded`：哪怕 **0 个订阅者在线时先发消息也完整留存不丢首包**，环满时立即向发布端返回 `UMX_ERR_FULL` 反压，所有订阅者/消费组天然无损消费并释放队列空间。
+   - **远期大载荷引用计数零拷贝广播**：暂不支持（见 `docs/requirements.md` `REQ-FUTURE-08`，后续对接 `zeroring::ZeroCopyBroadcastCore` + `ChunkPoolCore`）。
+2. **订阅端 2 值慢读者策略 `OverflowMode`（`iceoryx2` 物理机制风格，零 `kAuto`）**：
+   - **`OverflowMode::kOverwrite`（默认）**：不向通道施加额外反压；在 `kBroadcast`/`kStream` 上慢了可覆盖旧数据（累计 `dropped_count()`），在 `kQueue` 上跟随队列天然无损消费。
+   - **`OverflowMode::kBackpressure`**：保护未读游标不被覆盖，环满时反压发布者返回 `UMX_ERR_FULL`（在 `kStream`/`kQueue` 上生效；若绑到不支持反压的 `kBroadcast` 话题则返回 `UMX_ERR_MODE_MISMATCH`）。
+3. **订阅初始历史 `History`（`iceoryx2` `history_size` 风格，零歧义）**：
+   - **`History::kDefault`**：继承话题默认（`kBroadcast` / `kStream` 默认 `kLatest`，`kQueue` 默认 `kAll`）；
+   - **`History::kNone`**：0 条历史（仅接收订阅后新发布的数据）；
+   - **`History::kLatest`**：最新 1 条历史（订阅立即可读当前最新值）；
+   - **`History::kAll`**：环内当前留存的全部历史。
+4. **Rust / `iceoryx2` 风格借用与接收动词（读最新下沉至读取函数）**：
+   - 发布端：`Publish(...)` + 零拷贝借用 **`Loan()` / `Loan(size)`** → `loan.Send(...)` / `loan.Discard()`；
+   - 订阅端：**`TryRecv`**（按游标顺序非阻塞接收）、**`TryRecvLatest`**（跳过旧积压直接非阻塞接收最新一条，同一订阅者可随时混用）、**`Recv(timeout_ns)`**（阻塞等待接收）。
+5. **最小能力下限匹配规则与公共头文件收口**：
+   - 借鉴 `iceoryx2::open_or_create`：创建者按 `TopicConfig` 定死底层通道；后续 `Subscribe` 挂载已存在话题时，仅校验**类型安全（`PayloadKind` / `type_hash` / `payload_size` / `payload_align`）与能力下限（`existing.mode >= req.mode` 且满足 `kBackpressure` / `group_id`）**，不再因 `queue_depth`、`arena_bytes`、`enable_meta`、`scope` 等物理参数差异误拒订阅者；
+   - 内部实现头文件全部收口隐藏（`region.h` 下沉至 `src/core/`，`channel_header.h` 与 `wake.h` 下沉至 `include/umx/detail/`），并彻底清除残余 SHM 配置字段。
+6. **默认 0 B 裸载荷直传 + 按需 24 B 紧凑元数据头**：
+   - 普通话题默认 `enable_meta = false`，每槽仅存纯业务载荷（`0 B` 信封税）；仅当 `enable_meta = true` 或 `Scope::kExportable` 时按需前置 24 B `CompactMetaHeader`。
 
+
+### 8.4 【API 设计已定稿 · 待确认实现后动工】用户侧 API 重设计：Topic / State（全局黑板统一）
+
+> 状态：**API 草案全部定稿，尚未改代码**。下一步可开始讨论具体实现细节或按定稿拆分代码改动。
+
+#### 8.4.1 两种话题类型（`State` 与 `Blackboard` 在接口与实现层完全统一）
+
+| 类型 | 语义 | 写端（统一） | 读端（按消费/非消费区分） | 备注 |
+|---|---|---|---|---|
+| `Topic<T>` | 事件流（消费型游标） | `Publish` / `Loan` → `Send` / `Discard` | `TryRecv` / `TryRecvLatest` / `Recv` | 默认仅覆盖广播（0 订阅者写满覆盖最旧）；`.allow_backpressure = true` 允许混挂 `kBackpressure` / `kOverwrite` 订阅者（原 `kStream`）；`.lossless = true` 即使 0 订阅者写满也返回 `UMX_ERR_FULL`（原 `kQueue`）；**v1 不设独立 `Queue` 类型** |
+| `State<T>` | 全局黑板最新状态（非消费快照） | `Publish` / `Loan` → `Send` / `Discard`（每条目单 Writer） | `Get` / `GetIfChanged`；开启 `.notify = true` 后可用 `WaitChange` | 仅定长 POD `T`；默认 `.notify = false`（零通知钩子开销），取代 `TopicConfig::Watch()` 与独立 `Blackboard` |
+
+- **80% 骨架统一**：写端动词（`Publish` / `Loan` → `Send` / `Discard`）、事件循环（`loop.OnData`）以及返回状态码 `umx_status_t` 在 `Topic` 与 `State` 间完全统一；仅读端按“消费 vs 非消费”区分 `Recv` 与 `Get`。
+- 载荷形态与 `Topic` 正交：定长 POD `T` / `BytesTopic`（变长零拷贝）/ `EncodedTopic<T>`（Codec）。`State` 值仅支持定长 POD。
+- **v1 不含消费组（group_id）**。
+
+#### 8.4.2 契约先行的话题定义
+> ⚠️ 已被 8.4.10（uORB 风格宏三件套）取代，仅保留作对比。
+```cpp
+inline constexpr umx::Topic<Pose> kPose{"/nav/pose", {.depth = 8}};
+auto pub = node.Advertise(kPose);
+auto sub = node.Subscribe(kPose, {.history = History::kLatest});
+```
+- QoS（深度、模式）属于**话题**，不属于端点；订阅端只表达偏好（`history`、`overflow`），按最小能力匹配。
+- 创建入口统一为 `Advertise` / `Subscribe`，返回类型随话题类型变化，非法操作编译期不可用。
+- `EventLoop::OnData` 统一用于所有读者；`State` 另有 `OnChange`。
+- C ABI 按类型分前缀：`umx_topic_*` / `umx_state_*` / `umx_bb_*`（纯 C11）。
+
+#### 8.4.3 元数据 + 静态存储模型（取代指针哈希表方案）
+- **只读元数据（ROM）**：`inline constexpr` 对象，内容可自定义：名字、`type_hash`、size/align、QoS 默认值、初值指针、`user_data`。**元数据指针即身份**（对标 uORB `orb_metadata`、Zephyr zbus `zbus_channel`、DDS `topic_descriptor`）；C ABI 对应 `umx_meta_t`。
+- **可变存储（.bss）**：值 + 8B 控制字 + 共享 `Pool<k>`，与元数据分离，便于 ROM/RAM 分区，也便于将来换成 SHM/Region 存储（内部用偏移量）。
+- `Topic<T>` / `State<T>` / `Entry<V>` 是元数据外的类型壳；成员即 Key，热路径零查找、类型编译期校验。
+- 按名查找（Bridge/CLI）：`Blackboard` 内 `constexpr` 元数据指针数组，Attach 到 Node 时登记；schema 以 `type_hash` 校验。
+- **L3 动态 `Declare`（v2 规划，v1 仅做静态 + 静态表 `Find`）**：v1 只支持 `UMX_DEFINE_*` 静态声明与按名 `Find`；v2 运行时动态路径采用“按需预留固定 `dyn_arena`（默认 0 B）+ 只增不删 bump 分配 + 固定容量开放寻址名字哈希表 + `Declare` 幂等返回与 `type_hash` 校验”，满时返回 `UMX_ERR_FULL`，返回句柄与静态路径完全同构。
+
+#### 8.4.4 铁律：读者不等待（无钉槽极简版 + 仅由写者进展触发的重试）
+- 读者**绝不会因写者停滞（写到一半被抢占/挂起）而等待或读不到数据**；不使用原地覆盖的 seqlock，写者总是先写备用槽、写完再原子切换 `slot_idx`，中途被调度走时旧槽依然完好，读者一次拷贝即成功。
+- **极简读路径（已定稿，去掉 `pinned[K]` 与 `handoff[K]`）**：
+  - 读者纯只读：读 `idx = entry.slot_idx` → 读 `v1 = slots[idx].slot_ver`（若为奇数说明已被后续写者回收，重读）→ 复查 `entry.slot_idx == idx` → `memcpy` → 复查 `slots[idx].slot_ver == v1`。
+  - **重试策略（已定稿）**：采用**无限重试**（无 `UMX_ERR_BUSY` 失败出口，也绝不把旧数据返回给调用方）。仅当写者异常高频连续完成多轮写入、在读者单次拷贝内绕回同一槽位时才触发重试（此场景视为业务侧写频 bug）；累加全局 32-bit `retry_count` 诊断计数（超阈值可触发调试断言/告警）。
+  - 严格 wait-free 需 `N+2` 份/entry（随读者数与 entry 数成倍增长），已否决。
+
+#### 8.4.5 内存分层（目标，实现细节待 API 定稿后细化）
+1. 值 ≤4B 且 4B 对齐：单个 32-bit 原子字，零额外内存，零重试（需要 `GetIfChanged()` 时 +4B 版本号）。
+2. `>4B` 值（所有 `State` 共享同一全局黑板 Spare 池）：每 entry `{u32 serial, u32 slot_idx}`（8B）+ **按尺寸分级（Size Class）的全局共享 Spare 池**。每个实际用到的尺寸档位配 `spare_slots = W + 1` 个备用槽（`W` 为并发写线程数；单线程写仅需 **2 个**备用槽）；写者写入备用槽（含 `Loan()` 原地写）→ 原子切换 `slot_idx` → 旧槽回收到 FIFO 尾。
+- **内存原则（硬约束）**：额外内存严格**常量增长**，不得成倍数增长。总额外开销 = 每活跃档位 `(W + 1) × 档位尺寸`；**与 `State` 条目数量和注册读者数均无关**。
+- 区域内部一律用**偏移量**而非指针（借鉴 Android properties，便于将来 SHM）；`serial` 同时作为版本号、变更检测与等待字。
+
+#### 8.4.6 通知与读取契约
+- `State` 默认 `.notify = false`（零通知钩子开销，适合配置参数）；按需开启 `.notify = true` 后支持 `WaitChange` 与统一 `EventLoop::OnData`。
+- 变更读取统一为 `GetIfChanged(&ver, &out)`（原子绑定版本与最新值，仅读到新快照后推进 `ver`），`OnData` 回调只在读到新快照后触发，确保收到通知后绝对拿不到旧数据。
+- `Get` / `GetIfChanged` 仍返回 `umx_status_t`，仅用于契约与参数校验（`UMX_ERR_INVALID` / `UMX_ERR_TYPE_MISMATCH` / `UMX_ERR_NOT_FOUND`），不存在读端并发竞争导致的 `UMX_ERR_BUSY`。
+
+#### 8.4.7 Topic 能力开关映射（所有未决项已清零）
+- `.allow_backpressure = false`（默认）：底层走轻量广播环（`SlotPubSubRingCore`），仅接受 `kOverwrite` 订阅者；若订阅者要求 `kBackpressure` 返回 `UMX_ERR_MODE_MISMATCH`。
+- `.allow_backpressure = true`：底层走多游标流（`MpmcRingCore`），支持同一话题下混合挂载 `kBackpressure` 与 `kOverwrite` 订阅者（原 `kStream`）。
+- `.lossless = true`（隐含 `allow_backpressure = true`）：即使 0 订阅者在线，写满 `depth` 条也返回 `UMX_ERR_FULL`，绝不丢首包（原 `kQueue`）。
+
+#### 8.4.8 使用示例（草案，非最终签名）
+> ⚠️ 已被 8.4.10（uORB 风格宏三件套）取代，仅保留作对比。
+```cpp
+// ---- params.h：契约（全局，一处声明类型 + 内存 + 初值）----
+struct Params {
+  umx::Entry<float>    battery_min{"battery_min", 3.3f};
+  umx::Entry<uint32_t> mode{"mode", 0};
+  umx::Entry<Gains>    gains{"gains", Gains{1.f, 0.1f, 0.f}};  // 大值走共享池
+  umx::Pool<2>         spare;                                   // 常量开销
+};
+inline umx::Blackboard<Params> g_params{"/sys/params"};
+
+inline umx::Topic<Pose>  kPose{"/nav/pose", {.depth = 8}};
+inline umx::State<Pose>  g_pose_state{"/nav/pose_latest"};
+
+// ---- 写端（单 Writer）----
+auto w = node.Open(g_params).Writer();      // 重复获取 Writer 返回 UMX_ERR_BUSY
+w.battery_min.Set(3.1f);
+w.gains.Set(Gains{2.f, 0.2f, 0.f});
+
+auto pub = node.Advertise(kPose);
+pub.Publish(pose);
+node.Open(g_pose_state).Writer().Set(pose);
+
+// ---- 读端（任意多个，永不等待）----
+auto r = node.Open(g_params).Reader();
+float th = r.battery_min.Get();
+Gains g; r.gains.Get(&g);                   // 有界重试，超限见 TBD
+
+auto sub = node.Subscribe(kPose, {.history = History::kLatest,
+                                  .overflow = OverflowMode::kBackpressure});
+Pose p; if (sub.TryRecv(&p) == UMX_OK) { /* ... */ }
+
+auto st = node.Open(g_pose_state).Reader();
+uint32_t ver = 0;
+if (st.Changed(&ver)) { st.Get(&p); }
+
+// ---- 事件循环 ----
+loop.OnData(sub, [](const Pose& p){ ... });
+loop.OnChange(st, [](const Pose& p){ ... });
+
+// ---- 按名（Bridge/CLI）----
+auto e = node.Find<float>("/sys/params", "battery_min");   // 校验 type_hash
+```
+```c
+/* 纯 C11：元数据指针即身份 */
+extern const umx_meta_t g_params_meta;
+umx_bb_t *bb; umx_bb_open(node, &g_params_meta, &bb);
+float th; umx_bb_get(bb, "battery_min", &th);
+```
+
+#### 8.4.9 纯 C11 ABI 草案（C 侧允许宏；C++ 侧仍零宏）
+> ⚠️ 已被 8.4.10（uORB 风格宏三件套）取代，仅保留作对比。
+C 无 `constexpr`/模板，用**宏一次性声明元数据 + 存储**（宏仅在 C 头文件 `umx_c.h`；C++ 不使用）：
+```c
+typedef struct { float kp, ki, kd; } gains_t;
+
+/* 声明: 名字 / 类型 / 初值 都在一处 */
+#define PARAMS_ENTRIES(X)                              \
+  X(battery_min, float,   3.3f)                        \
+  X(gains,       gains_t, ((gains_t){1.f, 0.1f, 0.f}))
+UMX_BB_DEFINE(g_params, "/sys/params", /*spare_slots*/2, PARAMS_ENTRIES)
+/* 展开: 只读元数据 g_params_meta(ROM) + 存储 g_params_store(.bss)
+ *       + 下标枚举 g_params_battery_min / g_params_gains（编译期常量） */
+
+umx_bb_t *bb;  umx_bb_open(node, &g_params_meta, &g_params_store, &bb);
+
+umx_bb_writer_t *w;  umx_bb_writer(bb, &w);          /* 重复获取 UMX_ERR_BUSY */
+float v = 3.1f;
+umx_bb_set(w, g_params_battery_min, &v, sizeof v);   /* 下标 O(1)，size 校验 */
+
+float th; uint32_t ver = 0;
+umx_bb_get(bb, g_params_battery_min, &th, sizeof th);   /* UMX_OK / UMX_ERR_BUSY(有界重试超限) */
+if (umx_bb_changed(bb, g_params_battery_min, &ver)) { ... }
+
+umx_entry_t e; umx_bb_find(bb, "battery_min", &e);   /* 按名(Bridge/CLI) */
+```
+- 元数据只读（ROM），存储与之分离；`umx_entry_t` 为 8B 值类型（下标 + 偏移），不含裸指针。
+- 类型校验：`size` + `type_hash`（宏内由 `sizeof`/类型名生成）；不匹配 `UMX_ERR_TYPE_MISMATCH`。
+- `umx_state_*`（单 entry 版）与 `umx_topic_*`（沿用 publish/try_recv，元数据为 `umx_topic_meta_t`）同理。
+
+#### 8.4.10 【定稿方向】uORB 风格宏三件套（Topic / State 两套统一，C11 与 C++ 共用）
+**原则**：宏仅是薄声明层，逻辑全在普通函数；用户只使用 `DECLARE` / `ID` 两个入口，元数据布局、存储、`type_hash`、注册方式全部隐藏，后续可无感替换（全局变量 → 链接 section 收集）。宏可被手写 `constexpr`/结构体替代。
+```c
+/* nav.h：模块独立声明 */
+UMX_DECLARE_TOPIC(pose);
+UMX_DECLARE_STATE(nav, battery_min, float);
+UMX_DECLARE_STATE(nav, gains,       gains_t);
+UMX_DECLARE_STATE(nav, pose_latest, Pose);
+
+/* nav.c：单处定义（State 初值放变参末位，C11/C++17 通用；默认 .notify = false） */
+UMX_DEFINE_TOPIC(pose, Pose, .depth = 8);
+UMX_DEFINE_STATE(nav, battery_min, float,   3.3f);
+UMX_DEFINE_STATE(nav, gains,       gains_t, {1.f, .1f, 0.f});
+UMX_DEFINE_STATE(nav, pose_latest, Pose,    .notify = true, {0});
+
+/* 写端动词统一（Publish / Loan -> Send / Discard） */
+umx_topic_publish(node, UMX_ID(pose), &p);
+umx_state_publish(writer, UMX_ID(nav, battery_min), &th, sizeof th);
+umx_state_loan(writer, UMX_ID(nav, gains), sizeof(gains_t), &loan);
+umx_state_send(&loan);
+
+/* 读端按“消费 vs 非消费”区分（仅 2 套 C 前缀：umx_topic_* / umx_state_*） */
+umx_topic_try_recv(sub, &p);
+umx_state_get(node, UMX_ID(nav, battery_min), &th, sizeof th);
+umx_state_get_if_changed(node, UMX_ID(nav, pose_latest), &ver, &p, sizeof p, &changed);
+```
+- C++：`UMX_ID(pose)` / `UMX_ID(nav, battery_min)` 展开为带类型引用（`Topic<Pose>` / `StateKey<float>`），保留编译期类型检查；写端统一 `Publish` / `Loan` → `Send` / `Discard`，事件循环统一 `loop.OnData(...)`。
+- `UMX_DEFINE_*` 同时分配只读元数据（ROM）与可变存储（.bss）；内存仍遵循“常量增长”原则。
+- **v1**：宏 + 普通全局变量；**后续扩展**：元数据放入专用 section（`umx_meta`），链接器 `__start_/__stop_` 生成全局话题/黑板表，免运行时 Register、免初始化顺序问题，CLI/Bridge 可直接遍历。注意点：防 `--gc-sections` 丢段（`KEEP`/`used`）、Mach-O/MSVC 段遍历写法差异（经 PAL 适配）。
+- 铁律修订：“零宏”改为“宏仅限声明层，逻辑在函数，可手写替代”。
+
+#### 8.4.11 【定稿】v1 单一全局黑板（即全局 `State` 集合）
+- 进程内**只有一个全局黑板**；各模块独立用 `UMX_DECLARE_STATE` / `UMX_DEFINE_STATE` 声明定义条目，统一接入全局黑板，不再需要 `Open` / create-open 拆分。
+- 用**模块前缀**避免重名：`UMX_DEFINE_STATE(nav, battery_min, float, 3.3f)`、`UMX_ID(nav, battery_min)`。
+- **单 Writer 按条目粒度**：每个 `State` 条目同一时刻仅一个 Writer，以首次 `Publish`/`Loan`/`AcquireWriter` 的调用者登记；重复获取写权限返回 `UMX_ERR_BUSY`。不同模块可各写各的条目。
+- 共享 spare 池全局一个（按尺寸分级，每活跃档位仅配置 `spare_slots = W + 1` 个备用槽，`W` 为并发写线程数）；极异常高频写入导致绕回时由读者重试直至拿到一致新快照，同时累加 `retry_count` 诊断计数。
+
+### 8.5 【已实现 · v1】订阅通知 / 唤醒机制（Waker + NotifyHub / Dispatcher + DirectSlot）
+
+> 状态：**v1 已完整实现并经全平台验证**（彻底替换原有「全局 `AnyWakeRegistry` mutex + 每话题 `bell/waiters`」实现；`src/core/wake.cc` 已实现 0 锁/0 `CondVar`/0 自旋）。
+
+#### 8.5.1 核心约束与实现架构
+1. **零 UAF 与安全退订**：控制环（`ADD`/`REMOVE`）与阻塞式 `ack`（`UnregisterWatcher` 等待派发者摘链且通过 `cur_iter_next_` 确认当前遍历不在回调中）；回调内支持自我取消及同作用域兄弟节点取消（即刻标记并安全推进 `cur_iter_next_`，不死锁）；`DirectSlot` 使用 `kDirectClosing | refcount` 无自旋原子排空（`direct_drain_ev_.Wait()`）。
+2. **不丢唤醒 + 边沿重触发**：先登记（`wake_on_add = true`）再检查谓词才进入等待；派发者在遍历回调链表**之前**先原子清除 `kFlagDirty`，回调期间若有新写入到达会重新置位并入队，从而保证下轮重新触发。
+3. **无数量硬上限 + 每话题 8 B 控制头**：`ChannelHotHeader`（16 B，全 32-bit 原子字段）复用两个 4 B 通知字段：`notify_flags`（`kFlagHasWatchers` / `kFlagDirty` / `kFlagHasDirect`）与 `notify_topic_id`（高 12-bit `hub_id` + 低 20-bit 1-based `topic_id`）。无监听者时发布者仅执行一次 `seq_cst` 读取（zero-RMW fast path）。订阅链表采用侵入式 `WatcherNode`，归 `NotifyHub` 独占且无数量上限。
+4. **发布 / ISR 绝不阻塞**：发布侧 `NotifyHotHeader()` 仅执行 32-bit 原子操作 + 无锁有界 `MpscEventRing::TryPush()` + `WakeEvent::Signal()`（满环或 CAS 重试耗尽自动置 `rescan_all_` 并递增 `event_overflow_count`，绝不自旋）；`EventLoop` 移除原有 `16` 路等待上限，内嵌 `WatcherNode` 直连 `pal::WakeEvent`。
+
+#### 8.5.2 总体结构与双路径分发
+```
+Publisher / ISR ──(DirectSlot? 原子 refcount 直呼 vetted adapter)──▶ WakeEvent / eventfd / posix sem / RTX5 / Zephyr
+        │
+        └──(kFlagHasWatchers: 先清 kFlagDirty 检查 ──▶ MpscEventRing::TryPush ──▶ WakeEvent::Signal)
+                                                                                       │
+Subscriber ──(ADD/REMOVE CtrlRing + ack)────────────────────────────────────────▶ NotifyHub / Dispatcher
+                                                                                       │ 仅在派发上下文执行
+                                                                                       ▼
+                                                              用户回调 MakeCallbackWaker / EventLoop / 溢出直连 waker
+```
+- **受审直连适配器与 `DirectSlot`**：`<umx/waker_posix.h>`（`umx_waker_eventfd`、`umx_waker_posix_sem`）与 `<umx/waker_rtos.h>`（`umx_waker_rtx5_sem`、`umx_waker_rtx5_evflags`、`umx_waker_zephyr_sem`、`umx_waker_zephyr_poll_signal`）以及内部 `pal::WakeEvent` 允许抢占话题单槽 `DirectSlot` 在发布者/ISR 上下文直接发送信号（单一 Linux `eventfd` 或 POSIX `sem_t` 监听时可全程 **0 后台线程**）。同话题挂接第 2 个及以上直连适配器时自动溢出至 Dispatcher 路径。
+- **用户通用回调（`MakeCallbackWaker` / `umx_waker_callback`）**：一律只在派发上下文（后台 Dispatcher 线程或 `kExternal` 模式下的 `DrainDispatcher()` 调用线程）中执行，必须非阻塞并尽量读空队列。
+- **`Node` 与全局 `DefaultNode()`**：每个域（domain）对应独立的 `DomainContext` 与 `NotifyHub`（`ChannelHotHeader::notify_topic_id` 高 12 位编码 `hub_id`）；全局默认实例可通过 `umx::DefaultNode()` / `umx_node_default()` 直接获取（绑定 `"default"` 域，MCU 零 `__cxa_atexit`）。
+
+#### 8.5.3 `DispatcherMode`、Plan A 容错与显式优先级表
+- **三种调度模式**（`DispatcherMode`）：
+  - `kLazy`（默认）：仅创建域内预分配资源（`MpscEventRing`、`WakeEvent`、`CtrlRing`、状态字 `kNone/kStarting/kRunning/kStopped`），推迟 OS 线程+栈创建至首次阻塞等待、注册回调 waker 或第 2 个直接适配器溢出时由 CAS `kNone -> kStarting` 胜者创建。
+  - `kExplicitOnly`：未显式调用 `Node::StartDispatcher(opts)` 前，需要走派发者的等待/回调注册统一返回 `UMX_ERR_STATE`；支持传入静态栈 `DispatcherOptions::stack_buf` 实现零堆运行。
+  - `kExternal`：不创建后台线程（`StartDispatcher()` 返回 `UMX_ERR_UNSUPPORTED`），由外部循环调用 `Node::DrainDispatcher()` / `umx_node_drain_dispatcher()` 在当前线程排空。
+- **Plan A 启动失败恢复**：若派发线程创建失败，胜者将状态 reset 回 `kNone`、优先结算积压 `kRemove` 的 ack，并通过 `wake_on_add` 唤醒并发等待线程；等待者在 `WaitChannelBell` / `WaitAnyChannel` / `EventLoop::RunOnce` 中检测到 `NeedLazyRetry()` 后自动重试 `StartDispatcher`，若持久失败则返回 `UMX_ERR_NO_MEM`。
+- **确定性默认优先级与栈大小（`explicit_sched = true`，绝不继承创建者策略/优先级）**：
+
+| PAL 平台 | `UMX_DISPATCHER_PRIORITY_DEFAULT` | `UMX_DISPATCHER_STACK_BYTES_DEFAULT` | 调度说明 |
+| :--- | :--- | :--- | :--- |
+| POSIX（Linux / macOS） | `0` | `0u`（系统默认） | 显式 `SCHED_OTHER` + `PTHREAD_EXPLICIT_SCHED`；显式配置 `priority > 0` 尝试 clamped `SCHED_RR`，`EPERM` 自动降级回显式 `SCHED_OTHER` |
+| Zephyr POSIX（Cortex-M3） | `5` | `1536u` | clamped `[0, 14]`，不依赖 `sched_get_priority_min/max` |
+| Apache NuttX POSIX（Cortex-M3） | `100` | `1536u` | RTOS 标准固定中间优先级 |
+| Keil RTX5 CMSIS-RTOS2 | `24`（`osPriorityNormal`） | `2048u` | 显式 `static_assert(osPriorityNormal == 24)`；非 explicit 模式映射正相对偏移至实时档 |
+| FreeRTOS（预留 PAL 默认值） | `configMAX_PRIORITIES / 2` | `1536u` | 编译期宏可覆盖 |
+
+#### 8.5.4 延后至 v2 项
+- 单话题阻塞等待跳过 Dispatcher 的直达快路径；
+- Dispatcher 空闲超时自动销毁回收线程；
+- 多线程竞争抢占同一事件环的完整协作式调度器（v1 已先通过 `DispatcherMode::kExternal` + `DrainDispatcher()` 提供外部驱动接口）。

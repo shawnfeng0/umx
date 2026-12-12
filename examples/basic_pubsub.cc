@@ -1,10 +1,10 @@
 /**
  * @file basic_pubsub.cc
- * Demonstrates UMX v0.1 core ergonomics:
+ * Demonstrates UMX core ergonomics:
  *   1. Compile-time Topic<T> & TopicGroup<T> contracts (zero codegen)
  *   2. Zero-copy Loan<T> publishing
  *   3. Three-in-one zero-thread EventLoop (OnData + OnDataWithDeadline + AddPeriodic)
- *   4. One-line L3+ umx::Publish / umx::Read convenience facade
+ *   4. One-line L3+ umx::Publish / umx::TryRecvLatest convenience facade
  */
 
 #include <umx/easy.h>
@@ -23,19 +23,16 @@ struct ImuSample {
 };
 UMX_ASSERT_WIRE_POD(ImuSample, 28);
 
-static constexpr umx::TopicQos kProcessQos = {
+static constexpr umx::TopicConfig kImuCfg = {
     8u,
-    umx::QueuePolicy::kAuto,
-    umx::OverflowPolicy::kOverwriteOldest,
-    umx::Durability::kTransientLocal,
+    umx::TopicMode::kBroadcast,
+    umx::History::kLatest,
     umx::Scope::kProcess,
-    umx::Encoding::kRawPod,
-    umx::RetentionPolicy::kDefault,
     true,
 };
 
-static constexpr umx::TopicGroup<ImuSample> kImuGroup("/sensor/imu", kProcessQos);
-static constexpr umx::Topic<ImuSample> kQuickTopic("/demo/quick_imu", kProcessQos);
+static constexpr umx::TopicGroup<ImuSample> kImuGroup("/sensor/imu", kImuCfg);
+static constexpr umx::Topic<ImuSample> kQuickTopic("/demo/quick_imu", kImuCfg);
 
 int main() {
   // ---- Part 1: Explicit Node + TopicGroup + EventLoop (Zero Background Threads) ----
@@ -70,7 +67,7 @@ int main() {
 
   loop.AddPeriodic(10ULL * umx::pal::kNsPerMs, [&]() {
     ++ticks;
-    auto loan = pub0.LoanSample();
+    auto loan = pub0.Loan();
     if (loan) {
       loan->seq = static_cast<uint32_t>(ticks);
       loan->gyro_rad_s[0] = 0.01f * static_cast<float>(ticks);
@@ -86,12 +83,12 @@ int main() {
   std::printf("EventLoop finished cleanly: ticks=%d received=%d\n", ticks,
               received);
 
-  // ---- Part 2: L3+ Lazy One-Line Publish / Read ----
+  // ---- Part 2: L3+ Lazy One-Line Publish / TryRecvLatest ----
   umx::easy::Configure(opts);
   (void)umx::Publish(kQuickTopic, ImuSample{42u, {0, 0, 0}, {0, 0, 9.81f}});
   ImuSample snap{};
-  if (umx::Read(kQuickTopic, &snap) == UMX_OK) {
-    std::printf("[EasyRead] seq=%u az=%.2f\n", snap.seq,
+  if (umx::TryRecvLatest(kQuickTopic, &snap) == UMX_OK) {
+    std::printf("[EasyRecv] seq=%u az=%.2f\n", snap.seq,
                 static_cast<double>(snap.accel_m_s2[2]));
   }
   umx::easy::Shutdown();

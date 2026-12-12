@@ -1,8 +1,9 @@
 /**
  * @file types.h
- * Core error codes, enums, wire-POD helpers, and logging hook for UMX.
+ * Core error codes, de-DDS-ified channel/subscriber enums, metadata structs,
+ * wire-POD helpers, and diagnostic log hook for UMX.
  *
- * Compatible with both C11 and C++14 (-fno-exceptions -fno-rtti).
+ * Compatible with both C11 and C++17 (-fno-exceptions -fno-rtti).
  */
 
 #pragma once
@@ -16,6 +17,11 @@
 extern "C" {
 #endif
 
+enum {
+  UMX_MAX_TOPIC_LENGTH = 120,
+  UMX_MAX_DOMAIN_LENGTH = 48,
+};
+
 // ============================================================================
 // Error Model (Negative codes; 0 is success)
 // ============================================================================
@@ -25,71 +31,60 @@ typedef enum {
 
   // Recoverable runtime states (-1 .. -9)
   UMX_ERR_EMPTY = -1,    /**< No new sample available */
-  UMX_ERR_FULL = -2,     /**< Ring/pool full under RejectNew policy */
+  UMX_ERR_FULL = -2,     /**< Ring/queue full under backpressure */
   UMX_ERR_TIMEOUT = -3,  /**< Operation timed out */
   UMX_ERR_BUSY = -4,     /**< Resource temporarily busy / overloaded */
   UMX_ERR_CANCELED = -5, /**< Wait interrupted or canceled */
 
   // Hard contract / argument / system errors (-10 .. -29)
   UMX_ERR_INVALID = -10,          /**< Invalid argument or path */
-  UMX_ERR_NO_MEM = -11,           /**< Out of memory or SHM space (ENOSPC) */
+  UMX_ERR_NO_MEM = -11,           /**< Out of memory or buffer space */
   UMX_ERR_NOT_FOUND = -12,        /**< Topic/resource does not exist */
   UMX_ERR_EXIST = -13,            /**< Incompatible resource already exists */
-  UMX_ERR_PERMISSION = -14,       /**< Permission denied (EACCES/EPERM) */
+  UMX_ERR_PERMISSION = -14,       /**< Permission denied */
   UMX_ERR_TYPE_MISMATCH = -15,    /**< Payload size/alignment/type_hash mismatch */
-  UMX_ERR_QOS_MISMATCH = -16,     /**< Incompatible channel QoS/mode */
-  UMX_ERR_VERSION_MISMATCH = -17, /**< Incompatible SHM protocol version */
-  UMX_ERR_CORRUPTED = -18,        /**< SHM header/offset bounds check failed */
-  UMX_ERR_UNSUPPORTED = -19,      /**< Feature disabled at build time (e.g. SHM=OFF) */
-  UMX_ERR_IO = -20,               /**< Underlying OS I/O or mmap failure */
+  UMX_ERR_MODE_MISMATCH = -16,    /**< Incompatible topic mode or backpressure requirement */
+  UMX_ERR_VERSION_MISMATCH = -17, /**< Incompatible protocol version */
+  UMX_ERR_CORRUPTED = -18,        /**< Payload/header bounds check failed */
+  UMX_ERR_UNSUPPORTED = -19,      /**< Operation unsupported for this payload/mode */
+  UMX_ERR_IO = -20,               /**< Underlying transport or I/O failure */
+  UMX_ERR_STATE = -21,            /**< Invalid lifecycle state */
 } umx_err;
 
 /// Convert a umx_err code to a static human-readable string (never NULL).
 const char *umx_strerror(umx_err err);
 
 // ============================================================================
-// Channel Policy & Metadata Enumerations (1-byte fixed width for SHM ABI)
+// Topic Mode, Subscriber Overflow & History Enumerations (1-byte ABI width)
 // ============================================================================
 
 typedef enum {
-  UMX_SCOPE_PROCESS = 0,    /**< Intra-process only (Heap/Static) */
-  UMX_SCOPE_MACHINE = 1,    /**< Local host SHM only; never exported by bridges */
-  UMX_SCOPE_EXPORTABLE = 2, /**< Eligible for export across physical links */
+  UMX_SCOPE_PROCESS = 0,    /**< Local intra-process / RTOS only (default) */
+  UMX_SCOPE_EXPORTABLE = 1, /**< Eligible for export across physical links (umx_link) */
 } umx_scope_t;
 
 typedef enum {
-  UMX_QUEUE_POLICY_AUTO = 0,        /**< Infer from overflow/retention (default kBestEffort) */
-  UMX_QUEUE_POLICY_BEST_EFFORT = 1, /**< Lock-free 0-spin SlotPubSubRingCore (drop-oldest broadcast) */
-  UMX_QUEUE_POLICY_RELIABLE = 2,    /**< Lock-free MpmcRingCore (strict/mixed/groups/pin zero-copy) */
-} umx_queue_policy_t;
+  UMX_TOPIC_BROADCAST = 0, /**< Lock-free 0-spin overwrite broadcast ring (SlotPubSubRingCore) */
+  UMX_TOPIC_STREAM = 1,    /**< Multi-cursor stream (mixed overwrite/backpressure, groups, zero-copy pin) */
+  UMX_TOPIC_QUEUE = 2,     /**< Strict lossless bounded queue (0-subscriber retention + backpressure) */
+} umx_topic_mode_t;
 
 typedef enum {
-  UMX_OVERFLOW_OVERWRITE_OLDEST = 0, /**< Never block publisher; overwrite oldest */
-  UMX_OVERFLOW_REJECT_NEW = 1,       /**< Return UMX_ERR_FULL when ring/pool is full */
-} umx_overflow_policy_t;
+  UMX_OVERFLOW_OVERWRITE = 0,    /**< Allow overwriting unread samples when slow; never backpressures */
+  UMX_OVERFLOW_BACKPRESSURE = 1, /**< Protect unread cursor; publisher gets UMX_ERR_FULL when full */
+} umx_overflow_mode_t;
 
 typedef enum {
-  UMX_DURABILITY_VOLATILE = 0,        /**< Deliver only samples published after subscribe */
-  UMX_DURABILITY_TRANSIENT_LOCAL = 1, /**< Late subscribers immediately see latest sample */
-} umx_durability_t;
+  UMX_HISTORY_DEFAULT = 0, /**< Inherit topic default (kLatest for Broadcast/Stream, kAll for Queue) */
+  UMX_HISTORY_NONE = 1,    /**< 0 historical samples; receive only newly published samples */
+  UMX_HISTORY_LATEST = 2,  /**< Latest 1 committed sample (if any) */
+  UMX_HISTORY_ALL = 3,     /**< All historical samples currently retained in ring */
+} umx_history_t;
 
 typedef enum {
-  UMX_RETENTION_DEFAULT = 0,      /**< Protect active kStrict subscribers/groups only */
-  UMX_RETENTION_AT_LEAST_ONE = 1, /**< Retain every sample until consumed by >= 1 reader */
-} umx_retention_policy_t;
-
-typedef enum {
-  UMX_DELIVERY_AUTO = 0,        /**< Inherit channel default (kStrict for RejectNew, else kBestEffort) */
-  UMX_DELIVERY_BEST_EFFORT = 1, /**< Never backpressures publisher; skips silently if slow */
-  UMX_DELIVERY_STRICT = 2,      /**< Must receive every sample; backpressures publisher (UMX_ERR_FULL) */
-} umx_delivery_mode_t;
-
-typedef enum {
-  UMX_START_AUTO = 0,          /**< Inherit channel durability/retention default */
-  UMX_START_FROM_CURRENT = 1,  /**< Start at next newly published sample */
-  UMX_START_FROM_LATEST = 2,   /**< Start at latest committed sample (if any) */
-  UMX_START_FROM_EARLIEST = 3, /**< Start at oldest sample still retained in ring */
-} umx_start_position_t;
+  UMX_PAYLOAD_FIXED = 0, /**< Fixed-size typed POD topic (Topic<T>) */
+  UMX_PAYLOAD_BYTES = 1, /**< Variable-length / zero-copy bytes topic (BytesTopic) */
+} umx_payload_kind_t;
 
 typedef enum {
   UMX_ENCODING_RAW_POD = 0,     /**< Native trivially-copyable struct */
@@ -101,7 +96,7 @@ typedef enum {
 
 enum {
   UMX_FLAG_NONE = 0u,
-  UMX_FLAG_KEYFRAME = (1u << 0),   /**< Keyframe / IDR frame for video streams */
+  UMX_FLAG_KEYFRAME = (1u << 0),   /**< Keyframe / IDR frame for media streams */
   UMX_FLAG_EOS = (1u << 1),        /**< End-of-stream marker */
   UMX_FLAG_REMOTE = (1u << 2),     /**< Injected by cross-link bridge (anti-echo) */
   UMX_FLAG_BIG_ENDIAN = (1u << 3), /**< Payload uses big-endian byte order */
@@ -128,55 +123,45 @@ void umx_set_log_hook(umx_log_fn fn, void *user_ctx);
 
 namespace umx {
 
+constexpr size_t kMaxTopicLength = UMX_MAX_TOPIC_LENGTH;
+constexpr size_t kMaxDomainLength = UMX_MAX_DOMAIN_LENGTH;
+
+/// Validate a canonical UMX topic name:
+///   - Must start with '/' and not end with '/'
+///   - Length in [2, kMaxTopicLength]
+///   - Allowed chars: [A-Za-z0-9_./@-] (no '~', spaces, or control chars)
+///   - No empty segments ("//") or dot segments ("/." or "/..")
+bool ValidateTopicName(const char *topic) noexcept;
+
+/// Validate a domain identifier ([A-Za-z0-9_-], length in [1, kMaxDomainLength]).
+bool ValidateDomainName(const char *domain) noexcept;
+
 enum class Scope : uint8_t {
   kProcess = UMX_SCOPE_PROCESS,
-  kMachine = UMX_SCOPE_MACHINE,
   kExportable = UMX_SCOPE_EXPORTABLE,
 };
 
-enum class QueuePolicy : uint8_t {
-  kAuto = UMX_QUEUE_POLICY_AUTO,
-  kBestEffort = UMX_QUEUE_POLICY_BEST_EFFORT,
-  kReliable = UMX_QUEUE_POLICY_RELIABLE,
+enum class TopicMode : uint8_t {
+  kBroadcast = UMX_TOPIC_BROADCAST,
+  kStream = UMX_TOPIC_STREAM,
+  kQueue = UMX_TOPIC_QUEUE,
 };
 
-enum class OverflowPolicy : uint8_t {
-  kOverwriteOldest = UMX_OVERFLOW_OVERWRITE_OLDEST,
-  kRejectNew = UMX_OVERFLOW_REJECT_NEW,
+enum class OverflowMode : uint8_t {
+  kOverwrite = UMX_OVERFLOW_OVERWRITE,
+  kBackpressure = UMX_OVERFLOW_BACKPRESSURE,
 };
 
-enum class Durability : uint8_t {
-  kVolatile = UMX_DURABILITY_VOLATILE,
-  kTransientLocal = UMX_DURABILITY_TRANSIENT_LOCAL,
+enum class History : uint8_t {
+  kDefault = UMX_HISTORY_DEFAULT,
+  kNone = UMX_HISTORY_NONE,
+  kLatest = UMX_HISTORY_LATEST,
+  kAll = UMX_HISTORY_ALL,
 };
 
-enum class RetentionPolicy : uint8_t {
-  kDefault = UMX_RETENTION_DEFAULT,
-  kAtLeastOneConsumed = UMX_RETENTION_AT_LEAST_ONE,
-};
-
-inline constexpr QueuePolicy ResolveQueuePolicy(
-    QueuePolicy policy, OverflowPolicy overflow,
-    RetentionPolicy retention) noexcept {
-  return (policy != QueuePolicy::kAuto)
-             ? policy
-             : ((overflow == OverflowPolicy::kRejectNew ||
-                 retention == RetentionPolicy::kAtLeastOneConsumed)
-                    ? QueuePolicy::kReliable
-                    : QueuePolicy::kBestEffort);
-}
-
-enum class DeliveryMode : uint8_t {
-  kAuto = UMX_DELIVERY_AUTO,
-  kBestEffort = UMX_DELIVERY_BEST_EFFORT,
-  kStrict = UMX_DELIVERY_STRICT,
-};
-
-enum class StartPosition : uint8_t {
-  kAuto = UMX_START_AUTO,
-  kFromCurrent = UMX_START_FROM_CURRENT,
-  kFromLatest = UMX_START_FROM_LATEST,
-  kFromEarliest = UMX_START_FROM_EARLIEST,
+enum class PayloadKind : uint8_t {
+  kFixed = UMX_PAYLOAD_FIXED,
+  kBytes = UMX_PAYLOAD_BYTES,
 };
 
 enum class Encoding : uint8_t {
@@ -185,6 +170,31 @@ enum class Encoding : uint8_t {
   kFlatBuffers = UMX_ENCODING_FLATBUFFERS,
   kProtobuf = UMX_ENCODING_PROTOBUF,
   kUmxPod = UMX_ENCODING_UMX_POD,
+};
+
+inline constexpr History ResolveTopicHistory(TopicMode mode,
+                                             History hist) noexcept {
+  return (hist != History::kDefault)
+             ? hist
+             : ((mode == TopicMode::kQueue) ? History::kAll : History::kLatest);
+}
+
+/// Subscriber-side slow-reader overflow policy, initial history, and competing group config.
+struct SubscribeOptions {
+  OverflowMode overflow{OverflowMode::kOverwrite};
+  History history{History::kDefault};
+  uint32_t group_id{0u}; /**< 0 = independent subscriber; != 0 = competing group */
+};
+
+/// Metadata envelope delivered alongside samples.
+/// When a topic uses the default 0B bare payload (`enable_meta == false`),
+/// `payload_len` is populated and timestamp/source/flag fields read as 0.
+struct SampleMeta {
+  uint64_t published_ns{0};
+  uint64_t stamp_ns{0};
+  uint32_t source_id{0};
+  uint32_t payload_len{0};
+  uint16_t flags{0};
 };
 
 /// Compile-time guard verifying a cross-system POD struct has standard layout,
@@ -202,4 +212,4 @@ void Log(umx_log_level_t level, const char *msg) noexcept;
 }  // namespace detail
 
 }  // namespace umx
-#endif
+#endif  // __cplusplus

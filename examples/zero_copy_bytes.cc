@@ -1,6 +1,6 @@
 /**
  * @file zero_copy_bytes.cc
- * Demonstrates UMX ZeroCopyRing contiguous zero-hole ByteArena:
+ * Demonstrates UMX TopicMode::kStream contiguous zero-hole ByteArena:
  *   - Custom Codec<T> in-place encoding with Shrink-on-Send
  *   - 1-writer 2-reader true zero-copy BytesView sharing the exact same address
  */
@@ -25,7 +25,6 @@ struct Codec<PointBatch> {
   static constexpr uint32_t kTypeHash = 0x10203040u;
 
   static size_t MaxEncodedSize(const PointBatch & /*b*/) noexcept {
-    // Upper-bound reservation; Shrink-on-Send immediately returns unused tail!
     return 1024u;
   }
 
@@ -67,16 +66,10 @@ int main() {
   opts.domain = "example_zc";
   umx::Node node(opts);
 
-  umx::BytesTopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.queue_depth = 8u;
-  qos.arena_bytes = 8192u;
-  qos.payload_align = 64u;
-  qos.policy = umx::QueuePolicy::kReliable;
-  qos.encoding = umx::Codec<PointBatch>::kEncoding;
-  qos.enable_meta = true;
+  umx::BytesTopicConfig cfg = umx::BytesTopicConfig::Stream(8192u, 64u);
+  cfg.enable_meta = true;
 
-  const umx::BytesTopic kLidar("/lidar/points", qos,
+  const umx::BytesTopic kLidar("/lidar/points", cfg,
                                umx::Codec<PointBatch>::kTypeHash);
   auto pub = node.AdvertiseBytes(kLidar);
   auto sub1 = node.SubscribeBytes(kLidar);
@@ -94,7 +87,7 @@ int main() {
   }
 
   umx::BytesView v1, v2;
-  if (sub1.TryTakeView(&v1) != UMX_OK || sub2.TryTakeView(&v2) != UMX_OK) {
+  if (sub1.TryRecv(&v1) != UMX_OK || sub2.TryRecv(&v2) != UMX_OK) {
     return 1;
   }
 

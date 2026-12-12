@@ -248,7 +248,7 @@ umx_err Bridge::AddExportRule(const ExportRule &rule) noexcept {
   dst.min_interval_ns = rule.min_interval_ns;
   dst.reliable = rule.reliable;
   dst.require_exportable = rule.require_exportable;
-  dst.consume = rule.consume;
+  dst.latest_only = rule.latest_only;
   force_discovery_ = true;
   return UMX_OK;
 }
@@ -262,11 +262,11 @@ umx_err Bridge::AddImportRule(const ImportRule &rule) noexcept {
                   ? rule.remote_prefix
                   : "/");
   CopyBounded(dst.local_prefix, sizeof(dst.local_prefix), rule.local_prefix);
-  dst.auto_create_mode = rule.auto_create_mode;
+  dst.auto_create_kind = rule.auto_create_kind;
   dst.queue_depth = rule.queue_depth;
   dst.arena_bytes = rule.arena_bytes;
-  dst.overflow = rule.overflow;
-  dst.durability = rule.durability;
+  dst.mode = rule.mode;
+  dst.history = rule.history;
   dst.local_scope = rule.local_scope;
   return UMX_OK;
 }
@@ -405,14 +405,14 @@ Bridge::ImportEndpoint *Bridge::FindOrCreateImportEndpoint(
   RawPublisher pub = node_->AdvertiseRaw(local_topic);
   if (!pub.valid() && pub.error() == UMX_ERR_NOT_FOUND) {
     RawChannelConfig cfg{};
-    cfg.mode = rule.auto_create_mode;
+    cfg.payload_kind = rule.auto_create_kind;
     cfg.type_hash = hdr.type_hash;
     cfg.payload_size = (hdr.payload_len > 0u) ? hdr.payload_len : 1u;
     cfg.payload_align = 8u;
     cfg.queue_depth = rule.queue_depth;
     cfg.arena_bytes = rule.arena_bytes;
-    cfg.overflow = rule.overflow;
-    cfg.durability = rule.durability;
+    cfg.mode = rule.mode;
+    cfg.history = rule.history;
     cfg.scope = rule.local_scope;
     cfg.encoding = hdr.encoding;
     cfg.enable_meta = true;
@@ -632,9 +632,8 @@ bool Bridge::DiscoveryCb(const TopicInfo *info_ptr, void *ctx) noexcept {
 
   const StoredExportRule &rule = self->export_rules_[matched_idx];
   SubscribeOptions sopts{};
-  sopts.consume = rule.consume;
-  sopts.delivery = DeliveryMode::kBestEffort;
-  sopts.start_pos = StartPosition::kFromEarliest;
+  sopts.overflow = OverflowMode::kOverwrite;
+  sopts.history = History::kAll;
 
   RawSubscriber sub = self->node_->SubscribeRaw(info.topic, sopts);
   if (!sub.valid()) return true;
@@ -677,20 +676,21 @@ uint32_t Bridge::PollExports(uint64_t now_ns) noexcept {
     for (uint32_t burst = 0u; burst < 16u; ++burst) {
       if (!ep.sub.HasData()) break;
 
-      // For reliable routes, ensure an ARQ slot & TX ring headroom exist
-      // BEFORE popping the sample so we don't drop locally!
       ArqSlot *arq = nullptr;
       if (rule.reliable) {
         arq = FindFreeArqSlot();
         if (!arq) break;
       }
 
-      // Rate-limiting check BEFORE taking when non-throttled? Wait: if we
-      // throttle a high-rate stream, we SHOULD drain stale samples so the
-      // local ring doesn't build lag, while only transmitting when interval elapsed!
       SampleMeta meta{};
-      const umx_err trc = ep.sub.TryTake(
-          sample_scratch_, static_cast<uint32_t>(sample_scratch_cap_), &meta);
+      const umx_err trc =
+          rule.latest_only
+              ? ep.sub.TryRecvLatest(sample_scratch_,
+                                     static_cast<uint32_t>(sample_scratch_cap_),
+                                     &meta)
+              : ep.sub.TryRecv(sample_scratch_,
+                               static_cast<uint32_t>(sample_scratch_cap_),
+                               &meta);
       if (trc == UMX_ERR_EMPTY) break;
       if (trc != UMX_OK) {
         ++stats_.tx_drops;

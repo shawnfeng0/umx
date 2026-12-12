@@ -1,7 +1,8 @@
 /**
  * @file node.h
  * L3 Communication Facade: Node, Publisher<T>, Subscriber<T>, Loan<T>,
- * BytesPublisher, BytesSubscriber, RawPublisher, RawSubscriber, and Topic discovery.
+ * BytesPublisher, BytesSubscriber, BytesLoan, BytesView, RawPublisher,
+ * RawSubscriber, and Topic discovery.
  *
  * Thin typed shells over non-template type-erased core endpoints backed by
  * zeroring's dual-engine cores (SlotPubSubRingCore & MpmcRingCore), keeping
@@ -16,15 +17,17 @@
 #include <atomic>
 #include <type_traits>
 
-#include <umx/channel_header.h>
-#include <umx/region.h>
+#include <umx/detail/channel_header.h>
+#include <umx/detail/dispatcher.h>
+#include <umx/detail/wake.h>
 #include <umx/topic.h>
 #include <umx/types.h>
-#include <umx/wake.h>
+#include <umx/waker.h>
 
 namespace umx {
 
 class Node;
+class WakerRegistration;
 class BytesLoan;
 class BytesView;
 class BytesPublisher;
@@ -40,45 +43,41 @@ template <typename T>
 class Subscriber;
 
 struct NodeOptions {
-  const char *domain{nullptr};   // nullptr => "default"
-  const char *shm_dir{nullptr};  // Reserved for future multi-process SHM extension
-  uint32_t source_id{0u};        // Default source_id stamped when enable_meta is active
-  uint32_t shm_file_mode{0600u};
+  const char *domain{nullptr};  // nullptr => "default"
+  uint32_t source_id{0u};       // Default source_id stamped when enable_meta is active
+  DispatcherMode dispatcher_mode{DispatcherMode::kLazy};
+  DispatcherOptions dispatcher{};
+  uint32_t event_ring_capacity{0u};  // 0 => default (32 MCU / 256 desktop)
 };
 
 struct TopicInfo {
   char topic[kMaxTopicLength + 1u]{};
-  ChannelMode mode{ChannelMode::kInline};
-  QueuePolicy policy{QueuePolicy::kBestEffort};
-  Scope scope{Scope::kMachine};
+  PayloadKind payload_kind{PayloadKind::kFixed};
+  TopicMode mode{TopicMode::kBroadcast};
+  History history{History::kLatest};
+  Scope scope{Scope::kProcess};
   Encoding encoding{Encoding::kRawPod};
-  OverflowPolicy overflow{OverflowPolicy::kOverwriteOldest};
-  Durability durability{Durability::kTransientLocal};
-  RetentionPolicy retention{RetentionPolicy::kDefault};
   uint32_t type_hash{0u};
   uint32_t payload_size{0u};
   uint32_t queue_depth{0u};
   uint32_t active_pubs{0u};
   uint32_t active_subs{0u};
   bool enable_meta{false};
-  bool is_shm{false};
 };
 
 using TopicListCallback = bool (*)(const TopicInfo *info, void *ctx);
 
 struct RawChannelConfig {
-  ChannelMode mode{ChannelMode::kInline};
+  PayloadKind payload_kind{PayloadKind::kFixed};
   uint32_t type_hash{0u};
-  uint32_t payload_size{0u};   // Fixed size for kInline; optional max for kZeroCopy
+  uint32_t payload_size{0u};   // Fixed size for kFixed; optional max for kBytes
   uint32_t payload_align{8u};
-  uint32_t queue_depth{8u};
-  size_t arena_bytes{65536u};  // Used when mode == ChannelMode::kZeroCopy
-  QueuePolicy policy{QueuePolicy::kAuto};
-  OverflowPolicy overflow{OverflowPolicy::kOverwriteOldest};
-  Durability durability{Durability::kTransientLocal};
-  Scope scope{Scope::kMachine};
+  uint32_t queue_depth{8u};    // Used when payload_kind == PayloadKind::kFixed
+  size_t arena_bytes{65536u};  // Used when payload_kind == PayloadKind::kBytes
+  TopicMode mode{TopicMode::kBroadcast};
+  History history{History::kDefault};
+  Scope scope{Scope::kProcess};
   Encoding encoding{Encoding::kRawBytes};
-  RetentionPolicy retention{RetentionPolicy::kDefault};
   bool enable_meta{false};
 };
 
@@ -89,11 +88,12 @@ struct RawChannelConfig {
 namespace detail {
 
 struct ChannelBacking;
+struct DomainContext;
 struct MpmcReaderState;
 
 void RetainBacking(ChannelBacking *b) noexcept;
 void ReleaseBacking(ChannelBacking *b) noexcept;
-ChannelMode BackingMode(const ChannelBacking *b) noexcept;
+PayloadKind BackingPayloadKind(const ChannelBacking *b) noexcept;
 const ChannelContractHeader *BackingContract(const ChannelBacking *b) noexcept;
 
 class LoanBase {
@@ -159,7 +159,7 @@ class PublisherBase {
   umx_err Bind(ChannelBacking *b, uint32_t source_id) noexcept;
   void Close() noexcept;
 
-  ChannelMode mode() const noexcept;
+  PayloadKind payload_kind() const noexcept;
   const ChannelContractHeader *contract() const noexcept;
   uint32_t SubscriberCount() const noexcept;
 
@@ -200,7 +200,7 @@ class SubscriberBase {
   uint64_t max_age_ns() const noexcept { return max_age_ns_; }
   uint64_t expired_count() const noexcept { return expired_count_; }
 
-  ChannelMode mode() const noexcept;
+  PayloadKind payload_kind() const noexcept;
   const ChannelContractHeader *contract() const noexcept;
   TopicInfo Info() const noexcept;
 
@@ -208,23 +208,25 @@ class SubscriberBase {
   umx_err WaitForData(int64_t timeout_ns,
                       const std::atomic<bool> *cancel = nullptr) const noexcept;
 
-  umx_err TryTakeFixed(void *dst, SampleMeta *meta_out) noexcept;
-  umx_err TakeFixed(void *dst, int64_t timeout_ns, SampleMeta *meta_out,
+  umx_err TryRecvFixed(void *dst, SampleMeta *meta_out, bool latest) noexcept;
+  umx_err RecvFixed(void *dst, int64_t timeout_ns, SampleMeta *meta_out,
                     const std::atomic<bool> *cancel) noexcept;
 
-  umx_err TryTakeView(BytesView *out_view) noexcept;
-  umx_err TakeView(BytesView *out_view, int64_t timeout_ns,
+  umx_err TryRecvView(BytesView *out_view, bool latest) noexcept;
+  umx_err RecvView(BytesView *out_view, int64_t timeout_ns,
                    const std::atomic<bool> *cancel) noexcept;
 
-  umx_err TryTakeRaw(void *dst, uint32_t max_len, SampleMeta *meta_out) noexcept;
-  umx_err TakeRaw(void *dst, uint32_t max_len, int64_t timeout_ns,
+  umx_err TryRecvRaw(void *dst, uint32_t max_len, SampleMeta *meta_out,
+                     bool latest) noexcept;
+  umx_err RecvRaw(void *dst, uint32_t max_len, int64_t timeout_ns,
                   SampleMeta *meta_out,
                   const std::atomic<bool> *cancel) noexcept;
 
   uint64_t dropped_count() const noexcept;
   uint32_t group_id() const noexcept;
-  bool is_strict() const noexcept;
+  bool has_backpressure() const noexcept;
   WaitChannelItem MakeWaitItem() const noexcept;
+  ChannelBacking *backing() const noexcept { return backing_; }
 
  private:
   static bool HasDataPred(void *ctx) noexcept;
@@ -236,7 +238,6 @@ class SubscriberBase {
   uint64_t expired_count_{0u};
   uint32_t slot_next_seq_{0u};
   uint32_t slot_dropped_{0u};
-  ConsumePolicy consume_{ConsumePolicy::kSequential};
   umx_err err_{UMX_ERR_INVALID};
 };
 
@@ -315,11 +316,11 @@ class Publisher {
     return base_.PublishFixed(&msg, stamp_ns, flags);
   }
 
-  Loan<T> LoanSample() noexcept {
+  umx::Loan<T> Loan() noexcept {
     detail::LoanBase raw;
     const umx_err rc = base_.LoanFixed(&raw);
-    if (rc != UMX_OK) return Loan<T>(rc);
-    return Loan<T>(static_cast<detail::LoanBase &&>(raw));
+    if (rc != UMX_OK) return umx::Loan<T>(rc);
+    return umx::Loan<T>(static_cast<detail::LoanBase &&>(raw));
   }
 
   uint32_t SubscriberCount() const noexcept { return base_.SubscriberCount(); }
@@ -370,22 +371,32 @@ class Subscriber {
     return base_.WaitForData(timeout_ns, cancel);
   }
 
-  umx_err TryTake(T *out, SampleMeta *meta_out = nullptr) noexcept {
-    return base_.TryTakeFixed(out, meta_out);
+  /// Receive next unread sample in FIFO cursor order (non-blocking).
+  umx_err TryRecv(T *out, SampleMeta *meta_out = nullptr) noexcept {
+    return base_.TryRecvFixed(out, meta_out, /*latest=*/false);
   }
 
-  umx_err Take(T *out, int64_t timeout_ns = -1, SampleMeta *meta_out = nullptr,
+  /// Skip older unread backlog and receive the most recently committed sample.
+  umx_err TryRecvLatest(T *out, SampleMeta *meta_out = nullptr) noexcept {
+    return base_.TryRecvFixed(out, meta_out, /*latest=*/true);
+  }
+
+  /// Receive next sample, blocking up to `timeout_ns` (< 0 waits indefinitely).
+  umx_err Recv(T *out, int64_t timeout_ns = -1, SampleMeta *meta_out = nullptr,
                const std::atomic<bool> *cancel = nullptr) noexcept {
-    return base_.TakeFixed(out, timeout_ns, meta_out, cancel);
+    return base_.RecvFixed(out, timeout_ns, meta_out, cancel);
   }
 
   uint64_t dropped_count() const noexcept { return base_.dropped_count(); }
   uint32_t group_id() const noexcept { return base_.group_id(); }
-  bool is_strict() const noexcept { return base_.is_strict(); }
-  WaitChannelItem MakeWaitItem() const noexcept { return base_.MakeWaitItem(); }
+  bool has_backpressure() const noexcept { return base_.has_backpressure(); }
+  detail::WaitChannelItem MakeWaitItem() const noexcept {
+    return base_.MakeWaitItem();
+  }
 
  private:
   friend class Node;
+  friend class WakerRegistration;
 
   explicit Subscriber(detail::SubscriberBase &&b) noexcept
       : base_(static_cast<detail::SubscriberBase &&>(b)) {}
@@ -488,7 +499,7 @@ class BytesPublisher {
 
   void Close() noexcept { base_.Close(); }
 
-  BytesLoan LoanBytes(uint32_t size) noexcept {
+  BytesLoan Loan(uint32_t size) noexcept {
     detail::LoanBase raw;
     const umx_err rc = base_.LoanVar(size, &raw);
     if (rc != UMX_OK) return BytesLoan(rc);
@@ -507,7 +518,7 @@ class BytesPublisher {
     if (!valid()) return error() != UMX_OK ? error() : UMX_ERR_INVALID;
     const size_t max_sz = Codec<T>::MaxEncodedSize(msg);
     if (max_sz > UINT32_MAX) return UMX_ERR_INVALID;
-    BytesLoan loan = LoanBytes(static_cast<uint32_t>(max_sz));
+    BytesLoan loan = Loan(static_cast<uint32_t>(max_sz));
     if (!loan) return loan.error();
     uint32_t actual_len = 0u;
     if (!Codec<T>::Encode(msg, loan.data(), loan.capacity(), &actual_len) ||
@@ -558,19 +569,44 @@ class BytesSubscriber {
                       const std::atomic<bool> *cancel = nullptr) const noexcept {
     return base_.WaitForData(timeout_ns, cancel);
   }
-  umx_err TryTakeView(BytesView *out_view) noexcept {
-    return base_.TryTakeView(out_view);
+
+  /// Receive next unread byte frame view in FIFO cursor order (non-blocking).
+  umx_err TryRecv(BytesView *out_view) noexcept {
+    return base_.TryRecvView(out_view, /*latest=*/false);
   }
-  umx_err TakeView(BytesView *out_view, int64_t timeout_ns = -1,
-                   const std::atomic<bool> *cancel = nullptr) noexcept {
-    return base_.TakeView(out_view, timeout_ns, cancel);
+
+  /// Skip older unread backlog and receive the latest committed byte frame view.
+  umx_err TryRecvLatest(BytesView *out_view) noexcept {
+    return base_.TryRecvView(out_view, /*latest=*/true);
+  }
+
+  /// Receive next byte frame view, blocking up to `timeout_ns` (< 0 infinite).
+  umx_err Recv(BytesView *out_view, int64_t timeout_ns = -1,
+               const std::atomic<bool> *cancel = nullptr) noexcept {
+    return base_.RecvView(out_view, timeout_ns, cancel);
   }
 
   template <typename T>
-  umx_err TryTakeDecoded(T *out_msg, SampleMeta *meta_out = nullptr) noexcept {
+  umx_err TryRecvDecoded(T *out_msg, SampleMeta *meta_out = nullptr) noexcept {
     if (!out_msg) return UMX_ERR_INVALID;
     BytesView view;
-    const umx_err rc = TryTakeView(&view);
+    const umx_err rc = TryRecv(&view);
+    if (rc != UMX_OK) return rc;
+    if (!Codec<T>::Decode(view.data(), view.size(), out_msg)) {
+      return UMX_ERR_CORRUPTED;
+    }
+    if (meta_out) {
+      *meta_out = view.meta();
+    }
+    return UMX_OK;
+  }
+
+  template <typename T>
+  umx_err TryRecvLatestDecoded(T *out_msg,
+                               SampleMeta *meta_out = nullptr) noexcept {
+    if (!out_msg) return UMX_ERR_INVALID;
+    BytesView view;
+    const umx_err rc = TryRecvLatest(&view);
     if (rc != UMX_OK) return rc;
     if (!Codec<T>::Decode(view.data(), view.size(), out_msg)) {
       return UMX_ERR_CORRUPTED;
@@ -583,11 +619,14 @@ class BytesSubscriber {
 
   uint64_t dropped_count() const noexcept { return base_.dropped_count(); }
   uint32_t group_id() const noexcept { return base_.group_id(); }
-  bool is_strict() const noexcept { return base_.is_strict(); }
-  WaitChannelItem MakeWaitItem() const noexcept { return base_.MakeWaitItem(); }
+  bool has_backpressure() const noexcept { return base_.has_backpressure(); }
+  detail::WaitChannelItem MakeWaitItem() const noexcept {
+    return base_.MakeWaitItem();
+  }
 
  private:
   friend class Node;
+  friend class WakerRegistration;
 
   explicit BytesSubscriber(detail::SubscriberBase &&b) noexcept
       : base_(static_cast<detail::SubscriberBase &&>(b)) {}
@@ -617,8 +656,8 @@ class RawPublisher {
 
   void Close() noexcept { base_.Close(); }
 
-  ChannelMode mode() const noexcept { return base_.mode(); }
-  const ChannelContractHeader *contract() const noexcept {
+  PayloadKind payload_kind() const noexcept { return base_.payload_kind(); }
+  const detail::ChannelContractHeader *contract() const noexcept {
     return base_.contract();
   }
   umx_err Publish(const void *data, uint32_t len, uint64_t stamp_ns = 0u,
@@ -660,8 +699,8 @@ class RawSubscriber {
   uint64_t max_age_ns() const noexcept { return base_.max_age_ns(); }
   uint64_t expired_count() const noexcept { return base_.expired_count(); }
 
-  ChannelMode mode() const noexcept { return base_.mode(); }
-  const ChannelContractHeader *contract() const noexcept {
+  PayloadKind payload_kind() const noexcept { return base_.payload_kind(); }
+  const detail::ChannelContractHeader *contract() const noexcept {
     return base_.contract();
   }
   TopicInfo Info() const noexcept { return base_.Info(); }
@@ -672,25 +711,39 @@ class RawSubscriber {
     return base_.WaitForData(timeout_ns, cancel);
   }
 
-  umx_err TryTake(void *dst, uint32_t max_len,
+  umx_err TryRecv(void *dst, uint32_t max_len,
                   SampleMeta *meta_out = nullptr) noexcept {
-    return base_.TryTakeRaw(dst, max_len, meta_out);
-  }
-  umx_err Take(void *dst, uint32_t max_len, int64_t timeout_ns = -1,
-               SampleMeta *meta_out = nullptr,
-               const std::atomic<bool> *cancel = nullptr) noexcept {
-    return base_.TakeRaw(dst, max_len, timeout_ns, meta_out, cancel);
+    return base_.TryRecvRaw(dst, max_len, meta_out, /*latest=*/false);
   }
 
-  umx_err TryTakeView(BytesView *out_view) noexcept {
-    return base_.TryTakeView(out_view);
+  umx_err TryRecvLatest(void *dst, uint32_t max_len,
+                        SampleMeta *meta_out = nullptr) noexcept {
+    return base_.TryRecvRaw(dst, max_len, meta_out, /*latest=*/true);
+  }
+
+  umx_err Recv(void *dst, uint32_t max_len, int64_t timeout_ns = -1,
+               SampleMeta *meta_out = nullptr,
+               const std::atomic<bool> *cancel = nullptr) noexcept {
+    return base_.RecvRaw(dst, max_len, timeout_ns, meta_out, cancel);
+  }
+
+  umx_err TryRecvView(BytesView *out_view) noexcept {
+    return base_.TryRecvView(out_view, /*latest=*/false);
+  }
+
+  umx_err TryRecvLatestView(BytesView *out_view) noexcept {
+    return base_.TryRecvView(out_view, /*latest=*/true);
   }
 
   uint64_t dropped_count() const noexcept { return base_.dropped_count(); }
-  WaitChannelItem MakeWaitItem() const noexcept { return base_.MakeWaitItem(); }
+  bool has_backpressure() const noexcept { return base_.has_backpressure(); }
+  detail::WaitChannelItem MakeWaitItem() const noexcept {
+    return base_.MakeWaitItem();
+  }
 
  private:
   friend class Node;
+  friend class WakerRegistration;
 
   explicit RawSubscriber(detail::SubscriberBase &&b) noexcept
       : base_(static_cast<detail::SubscriberBase &&>(b)) {}
@@ -720,136 +773,66 @@ class Node {
   const char *domain() const noexcept { return domain_; }
   uint32_t source_id() const noexcept { return source_id_; }
 
-  // ---- Typed Fixed-Size Pub/Sub ----
+  // ---- Typed Fixed-Size Pub/Sub (`BoundTopic<T>` converts via `Topic<T>`) ----
 
   template <typename T>
   Publisher<T> Advertise(const Topic<T> &topic) noexcept {
     return Publisher<T>(AdvertiseTypedRaw(topic.path, sizeof(T), alignof(T),
-                                          topic.qos, topic.type_hash));
-  }
-
-  template <typename T>
-  Publisher<T> Advertise(const BoundTopic<T> &topic) noexcept {
-    if (!topic.path.valid()) return Publisher<T>(UMX_ERR_INVALID);
-    return Publisher<T>(AdvertiseTypedRaw(topic.c_str(), sizeof(T), alignof(T),
-                                          topic.qos, topic.type_hash));
+                                          topic.config, topic.type_hash));
   }
 
   template <typename T>
   Publisher<T> Advertise(const char *path,
-                         TopicQos qos = TopicQos{}) noexcept {
-    return Publisher<T>(AdvertiseTypedRaw(path, sizeof(T), alignof(T), qos,
+                         TopicConfig cfg = TopicConfig{}) noexcept {
+    return Publisher<T>(AdvertiseTypedRaw(path, sizeof(T), alignof(T), cfg,
                                           TypeHash<T>()));
   }
 
   template <typename T>
   Subscriber<T> Subscribe(
       const Topic<T> &topic,
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    SubscribeOptions opts{};
-    opts.consume = policy;
+      const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
     return Subscriber<T>(SubscribeTypedRaw(topic.path, sizeof(T), alignof(T),
-                                           topic.qos, topic.type_hash, opts));
-  }
-
-  template <typename T>
-  Subscriber<T> Subscribe(const Topic<T> &topic,
-                          const SubscribeOptions &opts) noexcept {
-    return Subscriber<T>(SubscribeTypedRaw(topic.path, sizeof(T), alignof(T),
-                                           topic.qos, topic.type_hash, opts));
+                                           topic.config, topic.type_hash, opts));
   }
 
   template <typename T>
   Subscriber<T> Subscribe(
-      const BoundTopic<T> &topic,
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    if (!topic.path.valid()) return Subscriber<T>(UMX_ERR_INVALID);
-    SubscribeOptions opts{};
-    opts.consume = policy;
-    return Subscriber<T>(SubscribeTypedRaw(topic.c_str(), sizeof(T), alignof(T),
-                                           topic.qos, topic.type_hash, opts));
-  }
-
-  template <typename T>
-  Subscriber<T> Subscribe(const BoundTopic<T> &topic,
-                          const SubscribeOptions &opts) noexcept {
-    if (!topic.path.valid()) return Subscriber<T>(UMX_ERR_INVALID);
-    return Subscriber<T>(SubscribeTypedRaw(topic.c_str(), sizeof(T), alignof(T),
-                                           topic.qos, topic.type_hash, opts));
-  }
-
-  template <typename T>
-  Subscriber<T> Subscribe(
-      const char *path, TopicQos qos = TopicQos{},
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    SubscribeOptions opts{};
-    opts.consume = policy;
-    return Subscriber<T>(SubscribeTypedRaw(path, sizeof(T), alignof(T), qos,
-                                           TypeHash<T>(), opts));
-  }
-
-  template <typename T>
-  Subscriber<T> Subscribe(const char *path, TopicQos qos,
-                          const SubscribeOptions &opts) noexcept {
-    return Subscriber<T>(SubscribeTypedRaw(path, sizeof(T), alignof(T), qos,
+      const char *path, TopicConfig cfg = TopicConfig{},
+      const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
+    return Subscriber<T>(SubscribeTypedRaw(path, sizeof(T), alignof(T), cfg,
                                            TypeHash<T>(), opts));
   }
 
   // ---- Variable-Length / Zero-Copy Bytes Pub/Sub ----
 
   BytesPublisher AdvertiseBytes(const BytesTopic &topic) noexcept {
-    return AdvertiseBytes(topic.path, topic.qos, topic.type_hash);
-  }
-
-  BytesPublisher AdvertiseBytes(const BoundBytesTopic &topic) noexcept {
-    if (!topic.path.valid()) return BytesPublisher(UMX_ERR_INVALID);
-    return AdvertiseBytes(topic.c_str(), topic.qos, topic.type_hash);
+    return AdvertiseBytes(topic.path, topic.config, topic.type_hash);
   }
 
   BytesPublisher AdvertiseBytes(const char *path,
-                                BytesTopicQos qos = BytesTopicQos{},
-                                uint32_t type_hash = 0u) noexcept;
+                                BytesTopicConfig cfg = BytesTopicConfig{},
+                                uint32_t type_hash = 0u) noexcept {
+    return AdvertiseBytesImpl(path, cfg, Encoding::kRawBytes, type_hash);
+  }
+
+  BytesPublisher AdvertiseBytesWithEncoding(const char *path,
+                                            const BytesTopicConfig &cfg,
+                                            Encoding encoding,
+                                            uint32_t type_hash) noexcept {
+    return AdvertiseBytesImpl(path, cfg, encoding, type_hash);
+  }
 
   BytesSubscriber SubscribeBytes(
       const BytesTopic &topic,
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    SubscribeOptions opts{};
-    opts.consume = policy;
-    return SubscribeBytes(topic.path, topic.qos, topic.type_hash, opts);
-  }
-
-  BytesSubscriber SubscribeBytes(const BytesTopic &topic,
-                                 const SubscribeOptions &opts) noexcept {
-    return SubscribeBytes(topic.path, topic.qos, topic.type_hash, opts);
+      const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
+    return SubscribeBytes(topic.path, topic.config, topic.type_hash, opts);
   }
 
   BytesSubscriber SubscribeBytes(
-      const BoundBytesTopic &topic,
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    if (!topic.path.valid()) return BytesSubscriber(UMX_ERR_INVALID);
-    SubscribeOptions opts{};
-    opts.consume = policy;
-    return SubscribeBytes(topic.c_str(), topic.qos, topic.type_hash, opts);
-  }
-
-  BytesSubscriber SubscribeBytes(const BoundBytesTopic &topic,
-                                 const SubscribeOptions &opts) noexcept {
-    if (!topic.path.valid()) return BytesSubscriber(UMX_ERR_INVALID);
-    return SubscribeBytes(topic.c_str(), topic.qos, topic.type_hash, opts);
-  }
-
-  BytesSubscriber SubscribeBytes(
-      const char *path, BytesTopicQos qos = BytesTopicQos{},
+      const char *path, BytesTopicConfig cfg = BytesTopicConfig{},
       uint32_t type_hash = 0u,
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    SubscribeOptions opts{};
-    opts.consume = policy;
-    return SubscribeBytes(path, qos, type_hash, opts);
-  }
-
-  BytesSubscriber SubscribeBytes(const char *path, BytesTopicQos qos,
-                                 uint32_t type_hash,
-                                 const SubscribeOptions &opts) noexcept;
+      const SubscribeOptions &opts = SubscribeOptions{}) noexcept;
 
   // ---- Type-Erased Raw Pub/Sub (For Bridges & Tools) ----
 
@@ -859,46 +842,33 @@ class Node {
 
   RawSubscriber SubscribeRaw(
       const char *path,
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    SubscribeOptions opts{};
-    opts.consume = policy;
-    return SubscribeRaw(path, opts);
-  }
-
-  RawSubscriber SubscribeRaw(const char *path,
-                             const SubscribeOptions &opts) noexcept;
+      const SubscribeOptions &opts = SubscribeOptions{}) noexcept;
 
   RawSubscriber SubscribeRaw(
       const char *path, const RawChannelConfig &cfg,
-      ConsumePolicy policy = ConsumePolicy::kSequential) noexcept {
-    SubscribeOptions opts{};
-    opts.consume = policy;
-    return SubscribeRaw(path, cfg, opts);
-  }
-
-  RawSubscriber SubscribeRaw(const char *path, const RawChannelConfig &cfg,
-                             const SubscribeOptions &opts) noexcept;
+      const SubscribeOptions &opts = SubscribeOptions{}) noexcept;
 
   // ---- Static Zero-Heap Buffer Sizing & Registration (MCU / RTOS Mode) ----
 
   static size_t RequiredStaticBytes(const RawChannelConfig &cfg) noexcept;
-  static size_t RequiredStaticBytes(uint32_t payload_size,
-                                    uint32_t payload_align,
-                                    const TopicQos &qos = TopicQos{}) noexcept;
-  static size_t RequiredStaticBytes(const BytesTopicQos &qos) noexcept;
+  static size_t RequiredStaticBytes(
+      uint32_t payload_size, uint32_t payload_align,
+      const TopicConfig &cfg = TopicConfig{}) noexcept;
+  static size_t RequiredStaticBytes(const BytesTopicConfig &cfg) noexcept;
   static size_t RequiredStaticBytes(const BytesTopic &topic) noexcept {
-    return RequiredStaticBytes(topic.qos);
+    return RequiredStaticBytes(topic.config);
   }
 
   template <typename T>
-  static size_t RequiredStaticBytes(const TopicQos &qos = TopicQos{}) noexcept {
+  static size_t RequiredStaticBytes(
+      const TopicConfig &cfg = TopicConfig{}) noexcept {
     return RequiredStaticBytes(static_cast<uint32_t>(sizeof(T)),
-                               static_cast<uint32_t>(alignof(T)), qos);
+                               static_cast<uint32_t>(alignof(T)), cfg);
   }
 
   template <typename T>
   static size_t RequiredStaticBytes(const Topic<T> &topic) noexcept {
-    return RequiredStaticBytes<T>(topic.qos);
+    return RequiredStaticBytes<T>(topic.config);
   }
 
   umx_err RegisterStaticRaw(const char *path, void *buffer, size_t size,
@@ -908,64 +878,60 @@ class Node {
   umx_err RegisterStatic(const Topic<T> &topic, void *buffer,
                          size_t size) noexcept {
     return RegisterStaticTypedRaw(topic.path, buffer, size, sizeof(T),
-                                  alignof(T), topic.qos, topic.type_hash);
-  }
-
-  template <typename T>
-  umx_err RegisterStatic(const BoundTopic<T> &topic, void *buffer,
-                         size_t size) noexcept {
-    if (!topic.path.valid()) return UMX_ERR_INVALID;
-    return RegisterStaticTypedRaw(topic.c_str(), buffer, size, sizeof(T),
-                                  alignof(T), topic.qos, topic.type_hash);
+                                  alignof(T), topic.config, topic.type_hash);
   }
 
   template <typename T>
   umx_err RegisterStatic(const char *path, void *buffer, size_t size,
-                         const TopicQos &qos = TopicQos{}) noexcept {
+                         const TopicConfig &cfg = TopicConfig{}) noexcept {
     return RegisterStaticTypedRaw(path, buffer, size, sizeof(T), alignof(T),
-                                  qos, TypeHash<T>());
+                                  cfg, TypeHash<T>());
   }
 
   umx_err RegisterStaticBytes(const BytesTopic &topic, void *buffer,
                               size_t size) noexcept {
-    return RegisterStaticBytes(topic.path, buffer, size, topic.qos,
+    return RegisterStaticBytes(topic.path, buffer, size, topic.config,
                                topic.type_hash);
   }
 
-  umx_err RegisterStaticBytes(const BoundBytesTopic &topic, void *buffer,
-                              size_t size) noexcept {
-    if (!topic.path.valid()) return UMX_ERR_INVALID;
-    return RegisterStaticBytes(topic.c_str(), buffer, size, topic.qos,
-                               topic.type_hash);
-  }
+  umx_err RegisterStaticBytes(
+      const char *path, void *buffer, size_t size,
+      const BytesTopicConfig &cfg = BytesTopicConfig{},
+      uint32_t type_hash = 0u) noexcept;
 
-  umx_err RegisterStaticBytes(const char *path, void *buffer, size_t size,
-                              const BytesTopicQos &qos = BytesTopicQos{},
-                              uint32_t type_hash = 0u) noexcept;
-
-  // ---- Topic Discovery & Cleanup ----
+  // ---- Topic Discovery ----
 
   umx_err ListTopics(const char *prefix, TopicListCallback cb,
                      void *ctx) const noexcept;
 
-  umx_err UnlinkTopic(const char *path) const noexcept;
+  // ---- Dispatcher Control ----
+
+  umx_err StartDispatcher() noexcept;
+  umx_err StartDispatcher(const DispatcherOptions &opts) noexcept;
+  void StopDispatcher() noexcept;
+  umx_err DrainDispatcher() noexcept;
+  bool dispatcher_running() const noexcept;
+  NotifyStats dispatcher_stats() const noexcept;
 
  private:
+  BytesPublisher AdvertiseBytesImpl(const char *path,
+                                    const BytesTopicConfig &cfg,
+                                    Encoding encoding,
+                                    uint32_t type_hash) noexcept;
   detail::PublisherBase AdvertiseTypedRaw(const char *path, size_t payload_size,
                                           size_t payload_align,
-                                          const TopicQos &qos,
+                                          const TopicConfig &cfg,
                                           uint32_t type_hash) noexcept;
-  detail::SubscriberBase SubscribeTypedRaw(const char *path,
-                                           size_t payload_size,
-                                           size_t payload_align,
-                                           const TopicQos &qos,
-                                           uint32_t type_hash,
-                                           const SubscribeOptions &opts) noexcept;
+  detail::SubscriberBase SubscribeTypedRaw(
+      const char *path, size_t payload_size, size_t payload_align,
+      const TopicConfig &cfg, uint32_t type_hash,
+      const SubscribeOptions &opts) noexcept;
   umx_err RegisterStaticTypedRaw(const char *path, void *buffer, size_t size,
                                  size_t payload_size, size_t payload_align,
-                                 const TopicQos &qos,
+                                 const TopicConfig &cfg,
                                  uint32_t type_hash) noexcept;
   umx_err OpenOrCreateBacking(const char *path, const RawChannelConfig &cfg,
+                              bool is_subscribe,
                               detail::ChannelBacking **out) noexcept;
   umx_err OpenExistingBacking(const char *path,
                               detail::ChannelBacking **out) noexcept;
@@ -975,9 +941,79 @@ class Node {
 
   char domain_[kMaxDomainLength + 1u]{};
   uint32_t source_id_{0u};
-  uint32_t shm_file_mode_{0600u};
   PinnedListNode *pinned_head_{nullptr};
+  detail::DomainContext *domain_ctx_{nullptr};
   umx_err err_{UMX_OK};
+};
+
+/// Process-wide default Node bound to the `"default"` domain (lazy-initialized
+/// with zero __cxa_atexit on MCU; cleaned up on exit on POSIX).
+Node &DefaultNode() noexcept;
+
+/// Zero-heap RAII registration tying a subscription to a custom `umx_waker_t`.
+class WakerRegistration {
+ public:
+  WakerRegistration() noexcept = default;
+  ~WakerRegistration() noexcept { Unregister(); }
+
+  WakerRegistration(const WakerRegistration &) = delete;
+  WakerRegistration &operator=(const WakerRegistration &) = delete;
+  WakerRegistration(WakerRegistration &&) = delete;
+  WakerRegistration &operator=(WakerRegistration &&) = delete;
+
+  template <typename T>
+  umx_err Register(const Subscriber<T> &sub, const umx_waker_t &waker,
+                   bool wake_on_add = false) noexcept {
+    if (!sub.valid()) {
+      return UMX_ERR_INVALID;
+    }
+    return RegisterBacking(sub.MakeWaitItem().hot, sub.base_.backing(), waker,
+                           wake_on_add);
+  }
+
+  umx_err Register(const BytesSubscriber &sub, const umx_waker_t &waker,
+                   bool wake_on_add = false) noexcept {
+    if (!sub.valid()) {
+      return UMX_ERR_INVALID;
+    }
+    return RegisterBacking(sub.MakeWaitItem().hot, sub.base_.backing(), waker,
+                           wake_on_add);
+  }
+
+  umx_err Register(const RawSubscriber &sub, const umx_waker_t &waker,
+                   bool wake_on_add = false) noexcept {
+    if (!sub.valid()) {
+      return UMX_ERR_INVALID;
+    }
+    return RegisterBacking(sub.MakeWaitItem().hot, sub.base_.backing(), waker,
+                           wake_on_add);
+  }
+
+  template <typename SubType>
+  umx_err Register(const SubType &sub, const umx_waker_t &waker,
+                   bool wake_on_add = false) noexcept {
+    if (!sub.valid()) {
+      return UMX_ERR_INVALID;
+    }
+    return RegisterBacking(sub.MakeWaitItem().hot, nullptr, waker, wake_on_add);
+  }
+
+  umx_err RegisterHot(detail::ChannelHotHeader *hot, const umx_waker_t &waker,
+                      bool wake_on_add = false) noexcept {
+    return RegisterBacking(hot, nullptr, waker, wake_on_add);
+  }
+
+  void Unregister() noexcept;
+  bool active() const noexcept { return watcher_.registered; }
+
+ private:
+  umx_err RegisterBacking(detail::ChannelHotHeader *hot,
+                          detail::ChannelBacking *backing,
+                          const umx_waker_t &waker,
+                          bool wake_on_add) noexcept;
+
+  detail::WatcherNode watcher_{};
+  detail::ChannelBacking *backing_{nullptr};
 };
 
 }  // namespace umx

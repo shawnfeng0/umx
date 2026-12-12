@@ -53,18 +53,18 @@ struct ExportRule {
   uint64_t min_interval_ns{0u};    // Per-topic rate limit (0 = unlimited)
   bool reliable{false};            // true = ARQ (DATA+ACK+retransmit+dedup)
   bool require_exportable{true};   // true = only Scope::kExportable topics
-  ConsumePolicy consume{ConsumePolicy::kSequential};
+  bool latest_only{false};         // true = TryRecvLatest instead of FIFO TryRecv
 };
 
 /// Rule governing how incoming remote wire topics are imported into local Node.
 struct ImportRule {
   const char *remote_prefix{"/"};  // Matches wire topic prefix ("/" = all)
   const char *local_prefix{""};    // Remap target ("" = symmetric passthrough)
-  ChannelMode auto_create_mode{ChannelMode::kInline};
+  PayloadKind auto_create_kind{PayloadKind::kFixed};
   uint32_t queue_depth{16u};
   uint32_t arena_bytes{16384u};
-  OverflowPolicy overflow{OverflowPolicy::kOverwriteOldest};
-  Durability durability{Durability::kVolatile};
+  TopicMode mode{TopicMode::kBroadcast};
+  History history{History::kNone};
   Scope local_scope{Scope::kProcess};
 };
 
@@ -128,17 +128,17 @@ class Bridge {
     uint64_t min_interval_ns;
     bool reliable;
     bool require_exportable;
-    ConsumePolicy consume;
+    bool latest_only;
   };
 
   struct StoredImportRule {
     char remote_prefix[kLinkMaxTopicLen + 1u];
     char local_prefix[kLinkMaxTopicLen + 1u];
-    ChannelMode auto_create_mode;
+    PayloadKind auto_create_kind;
     uint32_t queue_depth;
     uint32_t arena_bytes;
-    OverflowPolicy overflow;
-    Durability durability;
+    TopicMode mode;
+    History history;
     Scope local_scope;
   };
 

@@ -20,7 +20,7 @@ extern "C" const char *umx_strerror(umx_err err) {
     case UMX_ERR_EMPTY:
       return "No sample available";
     case UMX_ERR_FULL:
-      return "Channel or buffer pool full";
+      return "Channel or queue full under backpressure";
     case UMX_ERR_TIMEOUT:
       return "Operation timed out";
     case UMX_ERR_BUSY:
@@ -30,7 +30,7 @@ extern "C" const char *umx_strerror(umx_err err) {
     case UMX_ERR_INVALID:
       return "Invalid argument";
     case UMX_ERR_NO_MEM:
-      return "Out of memory or shared memory space";
+      return "Out of memory or buffer space";
     case UMX_ERR_NOT_FOUND:
       return "Resource not found";
     case UMX_ERR_EXIST:
@@ -39,16 +39,18 @@ extern "C" const char *umx_strerror(umx_err err) {
       return "Permission denied";
     case UMX_ERR_TYPE_MISMATCH:
       return "Topic payload type or size mismatch";
-    case UMX_ERR_QOS_MISMATCH:
-      return "Topic QoS or channel mode mismatch";
+    case UMX_ERR_MODE_MISMATCH:
+      return "Incompatible topic mode or backpressure requirement";
     case UMX_ERR_VERSION_MISMATCH:
       return "Incompatible UMX protocol version";
     case UMX_ERR_CORRUPTED:
-      return "Corrupted shared memory state detected";
+      return "Corrupted payload or header state detected";
     case UMX_ERR_UNSUPPORTED:
-      return "Operation unsupported in current build configuration";
+      return "Operation unsupported for this topic";
     case UMX_ERR_IO:
-      return "OS I/O or memory mapping error";
+      return "Underlying transport or I/O error";
+    case UMX_ERR_STATE:
+      return "Invalid lifecycle state";
     default:
       return "Unknown UMX error";
   }

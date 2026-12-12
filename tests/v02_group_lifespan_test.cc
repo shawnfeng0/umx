@@ -61,25 +61,19 @@ TEST(UmxV02Test, LifespanFiltersStaleInlineBytesAndRawSamples) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  umx::TopicQos iqos{};
-  iqos.scope = umx::Scope::kProcess;
-  iqos.queue_depth = 8u;
-  iqos.durability = umx::Durability::kVolatile;
-  iqos.enable_meta = true;
+  umx::TopicConfig icfg = umx::TopicConfig::Broadcast(8u, umx::History::kNone);
+  icfg.enable_meta = true;
 
-  umx::BytesTopicQos bqos{};
-  bqos.scope = umx::Scope::kProcess;
-  bqos.queue_depth = 8u;
-  bqos.arena_bytes = 2048u;
-  bqos.durability = umx::Durability::kVolatile;
-  bqos.enable_meta = true;
+  umx::BytesTopicConfig bcfg =
+      umx::BytesTopicConfig::Stream(2048u, 64u, umx::History::kNone);
+  bcfg.enable_meta = true;
 
-  auto ipub = node.Advertise<SensorMsg>("/life/sensor", iqos);
-  auto isub = node.Subscribe<SensorMsg>("/life/sensor", iqos);
+  auto ipub = node.Advertise<SensorMsg>("/life/sensor", icfg);
+  auto isub = node.Subscribe<SensorMsg>("/life/sensor", icfg);
   auto rsub_inline = node.SubscribeRaw("/life/sensor");
 
-  auto bpub = node.AdvertiseBytes("/life/blob", bqos);
-  auto bsub = node.SubscribeBytes("/life/blob", bqos);
+  auto bpub = node.AdvertiseBytes("/life/blob", bcfg);
+  auto bsub = node.SubscribeBytes("/life/blob", bcfg);
   auto rsub_zc = node.SubscribeRaw("/life/blob");
   ASSERT_TRUE(ipub && isub && rsub_inline && bpub && bsub && rsub_zc);
 
@@ -88,7 +82,7 @@ TEST(UmxV02Test, LifespanFiltersStaleInlineBytesAndRawSamples) {
   rsub_inline.SetMaxAgeNs(kMaxAgeNs);
   bsub.SetMaxAgeNs(kMaxAgeNs);
   rsub_zc.SetMaxAgeNs(kMaxAgeNs);
-  EXPECT_EQ(isub.max_age_ns(), kMaxAgeNs);
+  ASSERT_EQ(isub.max_age_ns(), kMaxAgeNs);
 
   // Publish 2 samples at t = 1000 ms.
   ASSERT_EQ(ipub.Publish(SensorMsg{1u, 10}), UMX_OK);
@@ -103,33 +97,33 @@ TEST(UmxV02Test, LifespanFiltersStaleInlineBytesAndRawSamples) {
 
   // Typed Subscriber skips 2 stale samples and returns fresh #3.
   SensorMsg out{};
-  ASSERT_EQ(isub.TryTake(&out), UMX_OK);
-  EXPECT_EQ(out.seq, 3u);
-  EXPECT_EQ(out.value, 30);
-  EXPECT_EQ(isub.expired_count(), 2u);
-  EXPECT_EQ(isub.TryTake(&out), UMX_ERR_EMPTY);
+  ASSERT_EQ(isub.TryRecv(&out), UMX_OK);
+  ASSERT_EQ(out.seq, 3u);
+  ASSERT_EQ(out.value, 30);
+  ASSERT_EQ(isub.expired_count(), 2u);
+  ASSERT_EQ(isub.TryRecv(&out), UMX_ERR_EMPTY);
 
-  // RawSubscriber (Inline) skips 2 stale samples and returns fresh #3.
+  // RawSubscriber (Fixed) skips 2 stale samples and returns fresh #3.
   SensorMsg rout{};
-  ASSERT_EQ(rsub_inline.TryTake(&rout, sizeof(rout)), UMX_OK);
-  EXPECT_EQ(rout.seq, 3u);
-  EXPECT_EQ(rsub_inline.expired_count(), 2u);
+  ASSERT_EQ(rsub_inline.TryRecv(&rout, sizeof(rout)), UMX_OK);
+  ASSERT_EQ(rout.seq, 3u);
+  ASSERT_EQ(rsub_inline.expired_count(), 2u);
 
   // BytesSubscriber skips 2 stale views (releasing their arena leases!) and returns "fresh".
   umx::BytesView bv;
-  ASSERT_EQ(bsub.TryTakeView(&bv), UMX_OK);
-  EXPECT_EQ(bv.size(), 5u);
-  EXPECT_EQ(::memcmp(bv.data(), "fresh", 5u), 0);
-  EXPECT_EQ(bsub.expired_count(), 2u);
+  ASSERT_EQ(bsub.TryRecv(&bv), UMX_OK);
+  ASSERT_EQ(bv.size(), 5u);
+  ASSERT_EQ(::memcmp(bv.data(), "fresh", 5u), 0);
+  ASSERT_EQ(bsub.expired_count(), 2u);
   bv.Release();
 
-  // RawSubscriber (ZeroCopy) skips 2 stale frames and returns "fresh".
+  // RawSubscriber (Bytes) skips 2 stale frames and returns "fresh".
   char rbuf[16]{};
   umx::SampleMeta rmeta{};
-  ASSERT_EQ(rsub_zc.TryTake(rbuf, sizeof(rbuf), &rmeta), UMX_OK);
-  EXPECT_EQ(rmeta.payload_len, 5u);
-  EXPECT_EQ(::memcmp(rbuf, "fresh", 5u), 0);
-  EXPECT_EQ(rsub_zc.expired_count(), 2u);
+  ASSERT_EQ(rsub_zc.TryRecv(rbuf, sizeof(rbuf), &rmeta), UMX_OK);
+  ASSERT_EQ(rmeta.payload_len, 5u);
+  ASSERT_EQ(::memcmp(rbuf, "fresh", 5u), 0);
+  ASSERT_EQ(rsub_zc.expired_count(), 2u);
 
   // Verify EventLoop::OnDataWithDeadline does NOT treat expired samples as fresh data!
   umx::EventLoop loop;
@@ -143,10 +137,10 @@ TEST(UmxV02Test, LifespanFiltersStaleInlineBytesAndRawSamples) {
   // Publish at t = 1080 ms, then jump directly to t = 1150 ms (both expired > 50ms & watchdog > 40ms).
   ASSERT_EQ(ipub.Publish(SensorMsg{4u, 40}), UMX_OK);
   g_sim_ns.store(1150ULL * umx::pal::kNsPerMs, std::memory_order_release);
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-  EXPECT_EQ(data_hits, 0);
-  EXPECT_EQ(timeout_hits, 1);
-  EXPECT_EQ(isub.expired_count(), 3u);
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(data_hits, 0);
+  ASSERT_EQ(timeout_hits, 1);
+  ASSERT_EQ(isub.expired_count(), 3u);
 }
 
 // ============================================================================
@@ -164,19 +158,16 @@ TEST(UmxV02Test, EventLoopOnGroupDataHotDiscoveryAndFiltering) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.queue_depth = 4u;
-  qos.durability = umx::Durability::kTransientLocal;
-  qos.enable_meta = true;
+  umx::TopicConfig cfg = umx::TopicConfig::Broadcast(4u, umx::History::kLatest);
+  cfg.enable_meta = true;
 
-  const umx::TopicGroup<SensorMsg> kSensors("/grp/imu", qos);
+  const umx::TopicGroup<SensorMsg> kSensors("/grp/imu", cfg);
 
   // Member 0 exists BEFORE OnGroupData is registered.
   auto p0 = node.Advertise(kSensors[0]);
   // Decoy sibling sharing string prefix without path boundary + wrong type under same prefix.
-  auto p_decoy = node.Advertise<SensorMsg>("/grp/imu_extra", qos);
-  auto p_wrong = node.Advertise<WrongTypeMsg>("/grp/imu/wrong", qos);
+  auto p_decoy = node.Advertise<SensorMsg>("/grp/imu_extra", cfg);
+  auto p_wrong = node.Advertise<WrongTypeMsg>("/grp/imu/wrong", cfg);
   ASSERT_TRUE(p0 && p_decoy && p_wrong);
 
   ASSERT_EQ(p0.Publish(SensorMsg{1u, 100}), UMX_OK);
@@ -188,7 +179,7 @@ TEST(UmxV02Test, EventLoopOnGroupDataHotDiscoveryAndFiltering) {
   int total_hits = 0;
 
   umx::GroupWatchOptions gopts{};
-  gopts.policy = umx::ConsumePolicy::kSequential;
+  gopts.latest_only = false;
   gopts.poll_interval_ns = 25ULL * umx::pal::kNsPerMs;
   gopts.max_age_ns = 100ULL * umx::pal::kNsPerMs;
 
@@ -196,18 +187,18 @@ TEST(UmxV02Test, EventLoopOnGroupDataHotDiscoveryAndFiltering) {
       node, kSensors,
       [&](const char *key, const SensorMsg &m, const umx::SampleMeta &meta) {
         latest_by_key[key] = m.value;
-        EXPECT_EQ(meta.payload_len, sizeof(SensorMsg));
+        ASSERT_EQ(meta.payload_len, sizeof(SensorMsg));
         ++total_hits;
       },
       gopts);
   ASSERT_TRUE(gh.valid());
 
   // Initial member "0" was discovered immediately -> RunOnce(0) dispatches it now!
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-  EXPECT_EQ(total_hits, 1);
-  EXPECT_EQ(latest_by_key["0"], 100);
-  EXPECT_EQ(latest_by_key.count("wrong"), 0u);
-  EXPECT_EQ(latest_by_key.count("imu_extra"), 0u);
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(total_hits, 1);
+  ASSERT_EQ(latest_by_key["0"], 100);
+  ASSERT_EQ(latest_by_key.count("wrong"), 0u);
+  ASSERT_EQ(latest_by_key.count("imu_extra"), 0u);
 
   // Hot-plug members "1" and "aux" AFTER OnGroupData is already registered!
   auto p1 = node.Advertise(kSensors[1]);
@@ -218,22 +209,22 @@ TEST(UmxV02Test, EventLoopOnGroupDataHotDiscoveryAndFiltering) {
 
   // Advance sim clock by 25 ms so the silent rescan timer triggers & dispatches immediately!
   g_sim_ns.store(2025ULL * umx::pal::kNsPerMs, std::memory_order_release);
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-  EXPECT_EQ(latest_by_key["1"], 200);
-  EXPECT_EQ(latest_by_key["aux"], 300);
-  EXPECT_EQ(total_hits, 3);
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(latest_by_key["1"], 200);
+  ASSERT_EQ(latest_by_key["aux"], 300);
+  ASSERT_EQ(total_hits, 3);
 
   // Verify subsequent normal publishes on newly discovered members fire without waiting for rescan.
   ASSERT_EQ(p_aux.Publish(SensorMsg{4u, 350}), UMX_OK);
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-  EXPECT_EQ(latest_by_key["aux"], 350);
-  EXPECT_EQ(total_hits, 4);
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(latest_by_key["aux"], 350);
+  ASSERT_EQ(total_hits, 4);
 
-  EXPECT_TRUE(loop.Remove(gh));
+  ASSERT_TRUE(loop.Remove(gh));
   // Further publishes must not invoke removed group callback.
   ASSERT_EQ(p0.Publish(SensorMsg{5u, 555}), UMX_OK);
-  EXPECT_EQ(loop.RunOnce(0), UMX_ERR_TIMEOUT);
-  EXPECT_EQ(total_hits, 4);
+  ASSERT_EQ(loop.RunOnce(0), UMX_ERR_TIMEOUT);
+  ASSERT_EQ(total_hits, 4);
 }
 
 // ============================================================================
@@ -248,11 +239,8 @@ TEST(UmxV02Test, OnGroupBytesAndRawExportableFilter) {
   ASSERT_TRUE(node);
 
   // BytesTopicGroup
-  umx::BytesTopicQos bqos{};
-  bqos.scope = umx::Scope::kProcess;
-  bqos.queue_depth = 4u;
-  bqos.arena_bytes = 2048u;
-  const umx::BytesTopicGroup kCams("/cam/rgb", bqos);
+  const umx::BytesTopicGroup kCams("/cam/rgb",
+                                   umx::BytesTopicConfig::Broadcast(2048u));
 
   auto cam0 = node.AdvertiseBytes(kCams[0]);
   ASSERT_TRUE(cam0);
@@ -271,11 +259,9 @@ TEST(UmxV02Test, OnGroupBytesAndRawExportableFilter) {
       },
       gopts);
   ASSERT_TRUE(h_bytes);
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-  EXPECT_EQ(got_key, "0");
-  EXPECT_EQ(got_bytes, "jpeg0");
-
-  // Raw group with exportable_only=true (requires SHM-backed or explicit Scope::kExportable).
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(got_key, "0");
+  ASSERT_EQ(got_bytes, "jpeg0");
 }
 
 // ============================================================================
@@ -289,10 +275,8 @@ TEST(UmxV02Test, OnGroupDataReentrantAndExternalAsyncRemove) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.queue_depth = 4u;
-  const umx::TopicGroup<SensorMsg> kGrp("/rm/s", qos);
+  const umx::TopicGroup<SensorMsg> kGrp("/rm/s",
+                                        umx::TopicConfig::Broadcast(4u));
 
   auto p0 = node.Advertise(kGrp[0]);
   ASSERT_TRUE(p0);
@@ -310,12 +294,12 @@ TEST(UmxV02Test, OnGroupDataReentrantAndExternalAsyncRemove) {
         node, kGrp,
         [&](const char * /*key*/, const SensorMsg & /*m*/) {
           ++hits;
-          EXPECT_TRUE(loop.Remove(gh));
+          ASSERT_TRUE(loop.Remove(gh));
         },
         gopts);
     ASSERT_TRUE(gh);
-    EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-    EXPECT_EQ(hits, 1);
+    ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+    ASSERT_EQ(hits, 1);
   }
 
   // 2) Concurrent hot-discovery + external Remove() on running AsyncDispatcher
@@ -344,16 +328,12 @@ TEST(UmxV02Test, OnGroupDataReentrantAndExternalAsyncRemove) {
                std::chrono::milliseconds(500)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    EXPECT_GE(hits.load(), 2);
+    ASSERT_GE(hits.load(), 2);
 
-    EXPECT_TRUE(disp.Remove(gh));
+    ASSERT_TRUE(disp.Remove(gh));
     disp.Stop();
   }
 }
-
-// ============================================================================
-// 5. Cross-Process SHM Dynamic Group Discovery
-// ============================================================================
 
 
 }  // namespace

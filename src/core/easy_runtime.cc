@@ -29,7 +29,6 @@ struct EasyRuntime {
   bool has_custom_opts{false};
   char custom_domain[kMaxDomainLength + 1u]{};
   uint32_t custom_source_id{0u};
-  uint32_t custom_shm_mode{0600u};
 
   bool atexit_registered{false};
   Node *node{nullptr};
@@ -61,7 +60,6 @@ struct EasyRuntime {
     if (has_custom_opts) {
       if (custom_domain[0] != '\0') opts.domain = custom_domain;
       opts.source_id = custom_source_id;
-      opts.shm_file_mode = custom_shm_mode;
     }
     Node *n = pal::New<Node>(opts);
     if (!n) return UMX_ERR_NO_MEM;
@@ -94,6 +92,8 @@ struct EasyRuntime {
 
 EasyRuntime g_easy;
 
+void AtExitEasyShutdown() { easy::Shutdown(); }
+
 }  // namespace
 
 void SubscriptionGuard::Unsubscribe() noexcept {
@@ -123,8 +123,6 @@ umx_err Configure(const NodeOptions &opts) noexcept {
     ::memcpy(g_easy.custom_domain, opts.domain, len + 1u);
   }
   g_easy.custom_source_id = opts.source_id;
-  g_easy.custom_shm_mode =
-      (opts.shm_file_mode != 0u) ? opts.shm_file_mode : 0600u;
   g_easy.has_custom_opts = true;
   return UMX_OK;
 }
@@ -140,8 +138,6 @@ void Shutdown() noexcept {
     disp_to_stop = g_easy.disp;
     g_easy.disp = nullptr;
   }
-  // Stop dispatcher outside g_easy.Mu() so in-flight callbacks calling Publish()
-  // never deadlock with Shutdown().
   if (disp_to_stop) {
     disp_to_stop->Stop();
     pal::Delete(disp_to_stop);
@@ -162,9 +158,9 @@ void Shutdown() noexcept {
 
 namespace detail {
 
-umx_err EasyPublishInline(const char *path, const RawChannelConfig &cfg,
-                          const void *data, uint32_t len, uint64_t stamp_ns,
-                          uint16_t flags) noexcept {
+umx_err EasyPublishFixed(const char *path, const RawChannelConfig &cfg,
+                         const void *data, uint32_t len, uint64_t stamp_ns,
+                         uint16_t flags) noexcept {
   if (!path || !data) return UMX_ERR_INVALID;
   pal::LockGuard<pal::Mutex> lk(g_easy.Mu());
   const umx_err nrc = g_easy.EnsureNodeLocked();
@@ -194,9 +190,9 @@ umx_err EasyPublishInline(const char *path, const RawChannelConfig &cfg,
   return entry->pub.Publish(data, len, stamp_ns, flags);
 }
 
-umx_err EasyReadInline(const char *path, const RawChannelConfig &cfg,
-                       void *out_data, uint32_t len,
-                       SampleMeta *meta_out) noexcept {
+umx_err EasyTryRecvFixed(const char *path, const RawChannelConfig &cfg,
+                         void *out_data, uint32_t len, SampleMeta *meta_out,
+                         bool latest) noexcept {
   if (!path || !out_data) return UMX_ERR_INVALID;
   pal::LockGuard<pal::Mutex> lk(g_easy.Mu());
   const umx_err nrc = g_easy.EnsureNodeLocked();
@@ -207,12 +203,12 @@ umx_err EasyReadInline(const char *path, const RawChannelConfig &cfg,
       if (cfg.type_hash != 0u && s->type_hash != cfg.type_hash) {
         return UMX_ERR_TYPE_MISMATCH;
       }
-      return s->sub.TryTake(out_data, len, meta_out);
+      return latest ? s->sub.TryRecvLatest(out_data, len, meta_out)
+                    : s->sub.TryRecv(out_data, len, meta_out);
     }
   }
 
-  RawSubscriber sub =
-      g_easy.node->SubscribeRaw(path, cfg, ConsumePolicy::kLatest);
+  RawSubscriber sub = g_easy.node->SubscribeRaw(path, cfg);
   if (!sub) return sub.error();
 
   auto *entry = pal::New<CachedSub>();
@@ -224,22 +220,23 @@ umx_err EasyReadInline(const char *path, const RawChannelConfig &cfg,
   entry->next = g_easy.subs_head;
   g_easy.subs_head = entry;
 
-  return entry->sub.TryTake(out_data, len, meta_out);
+  return latest ? entry->sub.TryRecvLatest(out_data, len, meta_out)
+                : entry->sub.TryRecv(out_data, len, meta_out);
 }
 
-umx_err EasyWaitReadInline(const char *path, const RawChannelConfig &cfg,
-                           void *out_data, uint32_t len, int64_t timeout_ns,
-                           SampleMeta *meta_out) noexcept {
+umx_err EasyRecvFixed(const char *path, const RawChannelConfig &cfg,
+                      void *out_data, uint32_t len, int64_t timeout_ns,
+                      SampleMeta *meta_out) noexcept {
   if (!path || !out_data) return UMX_ERR_INVALID;
   RawSubscriber local_sub;
   {
     pal::LockGuard<pal::Mutex> lk(g_easy.Mu());
     const umx_err nrc = g_easy.EnsureNodeLocked();
     if (nrc != UMX_OK) return nrc;
-    local_sub = g_easy.node->SubscribeRaw(path, cfg, ConsumePolicy::kLatest);
+    local_sub = g_easy.node->SubscribeRaw(path, cfg);
     if (!local_sub) return local_sub.error();
   }
-  return local_sub.Take(out_data, len, timeout_ns, meta_out);
+  return local_sub.Recv(out_data, len, timeout_ns, meta_out);
 }
 
 umx_err EasyEnsureNodeAndDispatcher(Node **out_node,
@@ -250,7 +247,7 @@ umx_err EasyEnsureNodeAndDispatcher(Node **out_node,
   if (nrc != UMX_OK) return nrc;
 
   if (!g_easy.disp) {
-    auto *d = pal::New<AsyncDispatcher>();
+    AsyncDispatcher *d = pal::New<AsyncDispatcher>();
     if (!d) return UMX_ERR_NO_MEM;
     const umx_err src = d->Start();
     if (src != UMX_OK) {
@@ -258,29 +255,26 @@ umx_err EasyEnsureNodeAndDispatcher(Node **out_node,
       return src;
     }
     g_easy.disp = d;
+    if (!g_easy.atexit_registered) {
+      ::atexit(&AtExitEasyShutdown);
+      g_easy.atexit_registered = true;
+    }
   }
-
   *out_node = g_easy.node;
   *out_disp = g_easy.disp;
   return UMX_OK;
 }
 
 void EasyRemoveEventHandle(EventHandle handle) noexcept {
-  if (g_easy.mu_init.load(std::memory_order_acquire) != 2u) {
-    return;
-  }
-  AsyncDispatcher *d = nullptr;
+  AsyncDispatcher *disp_ptr = nullptr;
   {
     pal::LockGuard<pal::Mutex> lk(g_easy.Mu());
-    d = g_easy.disp;
+    disp_ptr = g_easy.disp;
   }
-  // Unlock g_easy.Mu() BEFORE Remove() so an in-flight callback calling
-  // umx::Publish()/umx::Read() can never deadlock!
-  if (d) {
-    (void)d->Remove(handle);
+  if (disp_ptr) {
+    (void)disp_ptr->Remove(handle);
   }
 }
 
 }  // namespace detail
-
 }  // namespace umx

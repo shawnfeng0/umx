@@ -44,10 +44,10 @@
 
 ### 2.3 定长高速 Pub/Sub 与零拷贝借出
 
-- **`REQ-API-03` `[x]`（v0.1）定长 `Publisher<T>` / `Subscriber<T>` / `Loan<T>`**
-  - **发布侧**：支持拷贝发布 `pub.Publish(msg, stamp_ns, flags)` 以及零拷贝原地构造 `auto loan = pub.LoanSample(); loan->x = ...; loan.Send();`（`loan` 析构未提交自动 `Discard()`，不污染订阅端）；提供 `pub.SubscriberCount()` 便于无订阅者时暂停采集/编码省电。
-  - **订阅侧**：支持非阻塞 `TryTake(&out, &meta)`、带超时/取消标记的阻塞 `Take(&out, timeout_ns, &meta, &cancel)`、`HasData()`、`WaitForData(timeout_ns)` 与精确丢帧统计 `dropped_count()`。
-  - **内置信封**：无需业务结构体手写时间戳，每条消息自动随路携带 `SampleMeta`（`seq`、`epoch`、`published_ns`、`stamp_ns`、`source_id`、`payload_len`、`flags`）。
+- **`REQ-API-03` `[x]`（v0.1 + 去 DDS 重构）定长 `Publisher<T>` / `Subscriber<T>` / `Loan<T>`**
+  - **发布侧**：支持拷贝发布 `pub.Publish(msg, stamp_ns, flags)` 以及零拷贝原地构造 `auto loan = pub.Loan(); loan->x = ...; loan.Send();`（`loan` 析构未提交自动 `Discard()`，不污染订阅端）；提供 `pub.SubscriberCount()` 便于无订阅者时暂停采集/编码省电。
+  - **订阅侧**：支持非阻塞 `TryRecv(&out, &meta)`、非阻塞仅取最新 `TryRecvLatest(&out, &meta)`（同订阅者每次调用可自由混用）、带超时/取消标记的阻塞 `Recv(&out, timeout_ns, &meta, &cancel)`、`HasData()`、`WaitForData(timeout_ns)` 与精确丢帧统计 `dropped_count()`。
+  - **内置信封**：开启 `enable_meta` 时每条消息自动随路携带紧凑 `SampleMeta`（`published_ns`、`stamp_ns`、`source_id`、`payload_len`、`flags`）；默认 `enable_meta == false` 走 0B 裸载荷直传。
 
 ### 2.4 多发布者场景与话题发现
 
@@ -58,16 +58,20 @@
 
 ### 2.5 变长/大载荷真零拷贝与可插拔编解码
 
-- **`REQ-API-05` `[x]`（v0.1）`BytesPublisher` / `BytesSubscriber` / `BytesView` / `Codec<T>`**
-  - **无空洞原地借出 + 自动缩容**：支持 `auto loan = bpub.LoanBytes(max_cap); ... loan.Send(actual_len);`，自动退还尾部未使用字节，适配变长图像/H.264/H.265/音频与序列化帧。
-  - **1 写 N 读真零拷贝**：`bsub.TryTakeView(&view)` / `TakeView(&view, timeout_ns)` 返回移动语义 RAII `BytesView`，多订阅者直接共享同一物理内存地址，且 `BytesView` 生命周期可安全长于 `Subscriber` 与 `Node`。
-  - **可插拔序列化**：用户特化 `umx::Codec<MyType>` 后可直接调用 `bpub.PublishEncoded(msg)`（原地直编入 SHM + Shrink-on-Send，零中间缓冲拷贝）与 `bsub.TryTakeDecoded(&msg)`，无需绑定特定 IDL（兼容 Nanopb / Protobuf / FlatBuffers / MessagePack）。
+- **`REQ-API-05` `[x]`（v0.1 + 去 DDS 重构）`BytesPublisher` / `BytesSubscriber` / `BytesView` / `Codec<T>`**
+  - **无空洞原地借出 + 自动缩容**：支持 `auto loan = bpub.Loan(max_cap); ... loan.Send(actual_len);`，自动退还尾部未使用字节，适配变长图像/H.264/H.265/音频与序列化帧。
+  - **1 写 N 读真零拷贝**：`bsub.TryRecv(&view)` / `TryRecvLatest(&view)` / `Recv(&view, timeout_ns)` 返回移动语义 RAII `BytesView`，多订阅者直接共享同一物理内存地址，且 `BytesView` 生命周期可安全长于 `Subscriber` 与 `Node`。
+  - **可插拔序列化**：用户特化 `umx::Codec<MyType>` 后可直接调用 `EncodedPublisher<T>::Publish(msg)`（原地直编入环 + Shrink-on-Send，零中间缓冲拷贝）与 `EncodedSubscriber<T>::TryRecv(&msg)` / `TryRecvLatest(&msg)` / `Recv(&msg, timeout_ns)`，无需绑定特定 IDL（兼容 Nanopb / Protobuf / FlatBuffers / MessagePack）。
 
-### 2.6 QoS 策略与消息保鲜期
+### 2.6 三档 `TopicMode` 语义、混合溢出控制与消息保鲜期
 
-- **`REQ-API-06` `[x]`（v0.1 + v0.2 Step 1）QoS 契约与 `Lifespan` 过期过滤**
-  - 支持通道级 `OverflowPolicy`（`kOverwriteOldest` 高频流 / `kRejectNew` 关键事件不静默丢弃）、`Durability`（`kTransientLocal` 晚加入拿最新状态 / `kVolatile`）、`Scope`（`kProcess` / `kMachine` / `kExportable`）与订阅端 `ConsumePolicy`（`kSequential` / `kLatest`）。
-  - 支持订阅端保鲜期过滤 `sub.SetMaxAgeNs(ns)` 与 `sub.expired_count()`（覆盖 `Subscriber<T>` / `BytesSubscriber` / `RawSubscriber` 与纯 C11 ABI），自动跳过超过保鲜期的陈旧样本且不误触发看门狗刷新。
+- **`REQ-API-06` `[x]`（v0.1 + v0.2 + 去 DDS 重构）`TopicConfig` / `BytesTopicConfig`、`OverflowMode`、`History` 与 `Lifespan`**
+  - **三档核心通道模式（`TopicMode`）**：
+    - `TopicMode::kBroadcast`（默认）：无锁零自旋覆盖广播环（`SlotPubSubRingCore`），另提供 2-slot 状态观察预设 `TopicConfig::Watch()`；
+    - `TopicMode::kStream`：支持同话题混合 `OverflowMode::kOverwrite` / `kBackpressure` 订阅、Kafka 风格竞争消费者组（`group_id != 0`）与零拷贝 `BytesView`；
+    - `TopicMode::kQueue`：严格无损有界队列（满队列返回 `UMX_ERR_FULL`，0 订阅者时保留未读帧，所有订阅端强制 `has_backpressure() == true`）。
+  - **iceoryx2 风格最小能力匹配与初始历史**：`History::{kDefault, kNone, kLatest, kAll}`（`kDefault` 在 `kBroadcast`/`kStream` 解析为 `kLatest`，在 `kQueue` 解析为 `kAll`）；订阅端按 `existing.topic_mode >= req.mode` 做最小能力匹配，能力不足返回 `UMX_ERR_MODE_MISMATCH`。
+  - **保鲜期过滤（`Lifespan`）**：支持 `sub.SetMaxAgeNs(ns)` 与 `sub.expired_count()`（覆盖 `Subscriber<T>` / `BytesSubscriber` / `RawSubscriber` 与纯 C11 ABI），自动跳过过期样本且不误触发看门狗刷新。
 
 ### 2.7 事件驱动调度（零线程 & 可选单线程）
 
@@ -82,25 +86,25 @@
 
 ### 2.8 极简一行便捷层（按需启用）
 
-- **`REQ-API-08` `[x]`（v0.1）`<umx/easy.h>` 懒加载入口**
-  - 一行 `umx::Publish(topic, msg)`、`umx::Read(topic, &out)`、`umx::WaitRead(topic, &out, timeout_ns)`（均零后台线程）。
+- **`REQ-API-08` `[x]`（v0.1 + 去 DDS 重构）`<umx/easy.h>` 懒加载入口**
+  - 一行 `umx::Publish(topic, msg)`、`umx::TryRecv(topic, &out)`、`umx::TryRecvLatest(topic, &out)`、`umx::Recv(topic, &out, timeout_ns)`（均零后台线程）。
   - 一行 `auto guard = umx::Subscribe(topic, cb)`（懒启动单共享 `AsyncDispatcher`，返回移动语义 RAII `SubscriptionGuard`，离开作用域同步摘除回调防悬垂引用）。
   - 独立编译单元按需链接；不引用则零全局状态、零线程、零 Flash/RAM 占用；支持 `umx::easy::Configure()` 与 `umx::easy::Shutdown()`。
 
 ### 2.9 嵌入式 / MCU / 仿真专用 API
 
-- **`REQ-API-09` `[x]`（v0.1）静态零堆、可插拔分配器与虚拟时钟**
-  - `node.RegisterStaticInline` / `RegisterStaticZeroCopy`：绑定调用方静态数组，通道零堆分配。
+- **`REQ-API-09` `[x]`（v0.1 + 去 DDS 重构）静态零堆、可插拔分配器与虚拟时钟**
+  - `node.RegisterStatic` / `RegisterStaticBytes`：绑定调用方静态数组，通道零堆分配。
   - `umx::pal::SetAllocator(alloc, free)`：全局接管库内与 C ABI 句柄分配（对齐分配自动基于基础回调实现）。
   - `umx::pal::SetClockHook(fn)`：注入确定性虚拟时钟，支撑锁步仿真、离线回放与毫秒级确定性超时单测。
 
 ### 2.10 类型擦除旁路、纯 C11 ABI 与错误处理
 
-- **`REQ-API-10` `[x]`（v0.1）类型擦除 `RawPublisher` / `RawSubscriber`**
-  - 无需业务消息头文件即可按路径打开并自动识别 `InlineRing` 或 `ZeroCopyRing`，提供 `Info()` 自省、`TryTake`/`Take`（缓冲区不足返回 `UMX_ERR_NO_MEM` 并填写真实 `payload_len`）与 `TryTakeView`（零拷贝），支撑跨链路 Bridge、录制器与 CLI 工具。
-- **`REQ-API-11` `[x]`（v0.1 + v0.2 Step 1）纯 C11 稳定 ABI 与无异常错误约定**
-  - `<umx/umx_c.h>` 严格通过 `-std=c11 -Wall -Wextra -Werror`，提供完整 Node / 固定 PubSub / 变长零拷贝 Loan+View / Raw Sub / ListTopics / Lifespan 接口，便于 C 固件、Rust/Python FFI 绑定。
-  - C++ 无异常句柄统一暴露 `valid()` / `explicit operator bool()` / `error()`；错误码严格区分可恢复运行态（`EMPTY`/`FULL`/`TIMEOUT`/`BUSY`/`CANCELED`）与硬契约错误（`TYPE_MISMATCH`/`QOS_MISMATCH`/`VERSION_MISMATCH`/`CORRUPTED`）；库内零私自 `printf`，仅通过 `umx_set_log_hook` 可选输出诊断日志。
+- **`REQ-API-10` `[x]`（v0.1 + 去 DDS 重构）类型擦除 `RawPublisher` / `RawSubscriber`**
+  - 无需业务消息头文件即可按路径打开并自动识别 `PayloadKind::kFixed` 或 `PayloadKind::kBytes`，提供 `Info()` 自省、`TryRecv`/`TryRecvLatest`/`Recv`（缓冲区不足返回 `UMX_ERR_NO_MEM` 并填写真实 `payload_len`）与 `TryRecvView`/`TryRecvLatestView`（零拷贝），支撑跨链路 Bridge、录制器与 CLI 工具。
+- **`REQ-API-11` `[x]`（v0.1 + v0.2 + 去 DDS 重构）纯 C11 稳定 ABI 与无异常错误约定**
+  - `<umx/umx_c.h>` 严格通过 `-std=c11 -Wall -Wextra -Werror`，提供完整 Node / 固定 PubSub (`umx_pub_loan` / `umx_sub_try_recv` / `umx_sub_try_recv_latest` / `umx_sub_recv`) / 变长零拷贝 (`umx_bytes_pub_loan` / `umx_bytes_sub_try_recv` / `umx_bytes_sub_try_recv_latest` / `umx_bytes_sub_recv`) / Raw Sub / ListTopics / Lifespan 接口，便于 C 固件、Rust/Python FFI 绑定。
+  - C++ 无异常句柄统一暴露 `valid()` / `explicit operator bool()` / `error()`；错误码严格区分可恢复运行态（`EMPTY`/`FULL`/`TIMEOUT`/`BUSY`/`CANCELED`）与硬契约错误（`TYPE_MISMATCH`/`MODE_MISMATCH`/`VERSION_MISMATCH`/`CORRUPTED`）；库内零私自 `printf`，仅通过 `umx_set_log_hook` 可选输出诊断日志。
 
 ### 2.11 跨链路桥接、Kafka 风格同话题混合订阅与三层类型序列化（v0.2 新增核心需求）
 
@@ -109,12 +113,11 @@
   - 通过 `Bridge` 声明式配置 `ExportRule` / `ImportRule`（前缀 `Mount/Remap`、对称直落例外、按话题 `min_interval_ns` 限频、单路由可选 `reliable` ARQ 重传），以零隐式线程 `Poll()` 嵌入主循环或 `EventLoop`，实时暴露 `LinkStats`（收发帧数、CRC 错帧、COBS 重同步次数、丢包序号缺口、重传次数）。
 - **`REQ-API-13` `[~]`（暂缓，后置至 v0.2 后期或 v0.3）轻量 RPC API（`Client<Req, Rep>` / `Server<Req, Rep>`）**
   - 遵循 4 条铁律：满队列 Fail-Fast（`UMX_ERR_BUSY`）绝不覆写排队请求；携带 `req_id` + `deadline_ns` 服务端过期直丢；严格按 `req_id` 匹配防迟到响应串台；At-Most-Once 不隐式自动重试。
-- **`REQ-API-14` `[x]`（v0.2 Step 2）Kafka 风格同话题混合可靠度订阅、至少消费一次策略与消费者组**
-  - **同话题混挂不同可靠度订阅者**：同一个 Topic 可同时挂载：
-    - **`kBestEffort`（允许丢弃 / 绝不背压）**：如 debug 监听、可视化、可丢帧处理线程，不参与背压控制，落后时静默跳帧并累计 `dropped_count()`，**绝不阻塞发布者或其它订阅者**；
-    - **`kStrict`（严格消费 / 参与背压）**：从订阅位置（`kFromCurrent` / `kFromLatest` / `kFromEarliest`）开始必须逐条收到，队列满时发布端返回 `UMX_ERR_FULL`，绝不覆写尚未消费的槽位（跨进程 `SIGKILL` 后自动通过 PID 存活探测释放背压）。
-  - **补充保留策略（`RetentionPolicy`）**：支持 `kAtLeastOneConsumed`（每条消息在被至少一个订阅者/消费者组消费前不允许覆盖或提前回收）与 `kStrictSubscribersOnly`（只保护已注册的 `kStrict` 订阅者/组）。
-  - **Kafka 风格消费者组（`ConsumerGroup`）**：支持在订阅时指定 `group_id`（`0` = 独立广播，非 `0` = 竞争消费者组）；同组多个订阅者通过 32-bit 无锁 CAS 竞争分摊消息（每条消息仅被组内一个 worker 消费），不同组之间各自独立收到完整消息流，且每个消费者组可独立配置 `kStrict` 或 `kBestEffort`。
+- **`REQ-API-14` `[x]`（v0.2 Step 2 + 去 DDS 重构）Kafka 风格同话题混合溢出控制与消费者组**
+  - **同话题混挂不同溢出策略订阅者（`TopicMode::kStream`）**：同一个 Topic 可同时挂载：
+    - **`OverflowMode::kOverwrite`（允许丢弃 / 绝不背压）**：如 debug 监听、可视化、可丢帧处理线程，不参与背压控制，落后时静默跳帧并累计 `dropped_count()`，**绝不阻塞发布者或其它订阅者**；
+    - **`OverflowMode::kBackpressure`（严格消费 / 参与背压）**：从订阅位置（`History::kNone` / `kLatest` / `kAll`）开始必须逐条收到，队列满时发布端返回 `UMX_ERR_FULL`，绝不覆写尚未消费的槽位。
+  - **Kafka 风格消费者组（`ConsumerGroup`）**：支持在订阅时指定 `group_id`（`0` = 独立广播，非 `0` = 竞争消费者组）；同组多个订阅者通过 32-bit 无锁 CAS 竞争分摊消息（每条消息仅被组内一个 worker 消费），不同组之间各自独立收到完整消息流，且每个消费者组可独立配置 `kOverwrite` 或 `kBackpressure`（在 `TopicMode::kQueue` 下强制 `has_backpressure() == true`）。
 - **`REQ-API-15` `[x]`（v0.2 Step 3）四层零宏类型分级与序列化架构（方案 1：核心零 IDL + C++17 零宏反射 + FlatBuffers 优先适配）**
   - **严格零宏原则**：不要求用户编写任何字段声明宏（如 `UMX_FIELDS`/`UMX_SERIALIZABLE`），用户照常编写原生 C++ `struct`，由编译器结合 C++17 `std::is_aggregate` + 结构化绑定自动完成成员遍历、递归类型检查与结构哈希计算。
   - **Tier 1 — 平凡 Wire-Safe POD**：经编译期递归成员扫描确认无隐蔽指针/函数指针后，直接走 `InlineRing` / `SnapshotPool` 零拷贝直传（支持进程内、跨进程 SHM 与跨系统链路）。
@@ -210,3 +213,6 @@
 | 2026-12-02 | 敲定序列化与 IDL 架构决策（`REQ-API-15` & `REQ-NFR-01`）：确认项目支持 C++17（`-fno-exceptions -fno-rtti`）；采用方案 1（四层架构 + 严格零宏）——不要求用户手写任何字段声明宏，利用 C++17 `std::is_aggregate` + 结构化绑定自动反射聚合结构体与深层递归拦截指针/函数指针；不自研私有 IDL，v0.2 优先内置 FlatBuffers 零拷贝适配器（`<umx/codec_flatbuffers.h>` + `TypedBytesView`），核心库 `libumx.a` 继续保持 C++14/C++17 双兼容与纯 C11 ABI。 |
 | 2026-12-03 | **UMX v0.2 全量需求交付与 4 平台验证完成**（Step 1~7 全部落地并验收通过）：`Lifespan`+`OnGroupData`、底层加固+Kafka 风格同话题混合可靠度/消费组、Mode C `FramePool`+四层零宏序列化/`ObjectRing<T>`、5 大常驻业务场景回归测试与示例、`components/umx_link/`（COBS+CRC32C+ARQ+随机 UART 故障注入）、`components/umx_wq/`+定向多 `EventLoop` 唤醒、以及 `umx-cli` 诊断工具。 |
 | 2026-12-09 | **进程内/RTOS 底层队列架构定稿**：① 将 `kZeroCopy` 大载荷租约零拷贝广播策略标记为暂缓支持（记录为 `REQ-FUTURE-08` 及 `REQ-CORE-05` `[~]`）；② 底层统一收敛至 `zeroring` 双核心（`kBestEffort` → `SlotPubSubRingCore` 定长+跨多槽变长；`kReliable` → `MpmcRingCore` 严格/混合订阅/多消费组/非平凡对象），移除 `umx` 内重复造轮子的队列实现；③ 确立 **Topic 级固定 QoS**（后续挂载不一致返回 `UMX_ERR_QOS_MISMATCH`）与 **默认 0B 裸载荷直传 + 按需紧凑元数据头**（仅在显式开启元数据、`Scope::kExportable` 或 `Lifespan` 时附加）。 |
+| 2026-12-10 | **去 DDS 化公共 API 重构（Rust + iceoryx2 语义）**：① 将 DDS 风格命名重构为三档 `TopicMode::{kBroadcast, kStream, kQueue}`（含 2-slot 状态观察预设 `TopicConfig::Watch()`）、2 值 `OverflowMode::{kOverwrite, kBackpressure}` 与 `History::{kDefault, kNone, kLatest, kAll}`；② 发布/订阅动词统一为 `Loan()` / `Send()` 与 `TryRecv` / `TryRecvLatest` / `Recv`（同一订阅者每次读取可自由混用顺序与最新采样）；③ 按 `iceoryx2` 最小能力匹配原则放宽订阅端校验（`existing.topic_mode >= req.mode`，不因队列深度/History 差异拒绝），错误码收敛为 `UMX_ERR_MODE_MISMATCH`；④ 清理 SHM 遗留字段，并将内部头文件下沉至 `src/core/region.h` 与 `include/umx/detail/{channel_header,wake}.h`。 |
+| 2026-12-12 | **PAL 新增 `WakeEvent`（ISR / 信号处理函数安全的合并式唤醒原语）与 Keil RTX5 后端**：`umx::pal::WakeEvent::Signal()` 可在线程 / RTOS 中断 / POSIX 信号处理函数中调用，无锁、不阻塞、不自旋，ISR 判断收敛在实现内部（POSIX `sem_post`、RTX5 `osSemaphoreRelease`）；新增 `pal_rtx5.cc`（`-DUMX_PAL_RTX5=1`，控制块内嵌零堆、对象懒创建）、独立测试 `pal_wake_test.cc`、`tests/rtos/run_rtx5_qemu.sh`（含真实 NVIC 中断唤醒用例）、Zephyr/NuttX 冒烟 16/16。 |
+| 2026-12-12 | **订阅通知 / Waker / 派发者 v1 机制全面落地**：① 新增 `MpscEventRing`（仅 32-bit 原子、默认内联零堆、满环置 `rescan_all` 不阻塞）与 `NotifyHub`（每域一个、单槽无自旋 `DirectSlot` + 溢出转 Dispatcher、控制环 `ADD/REMOVE+ack` 零 UAF、边沿触发）；② 重写 `wake.cc`（零互斥锁/零自旋/SimClock 1ms 分片）与 `EventLoop`（移除 16 路等待上限）；③ 提供 C11/C++17 `<umx/waker.h>`、`<umx/waker_posix.h>`（Linux `eventfd` / POSIX `sem_t`）、`<umx/waker_rtos.h>`（RTX5 / Zephyr），以及 `DefaultNode()` / `umx_node_default()`、`WakerRegistration` 和 `DispatcherMode::{kLazy, kExplicitOnly, kExternal}`（确定性默认优先级不继承创建者、支持静态栈 zero-heap 与 Plan A 启动失败重试）；④ 补齐 Linux `SIGALRM`/`SIGUSR1` 与 Zephyr/NuttX/RTX5 Cortex-M3 真实中断 `Publish` 回归验证（17/17）。 |

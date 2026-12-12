@@ -156,19 +156,13 @@ struct FlatBufferTopic {
   using TableType = Table;
 
   const char *path;
-  BytesTopicQos qos;
+  BytesTopicConfig config;
   uint32_t type_hash;
 
   constexpr explicit FlatBufferTopic(
-      const char *p, BytesTopicQos q = DefaultQos(),
+      const char *p, BytesTopicConfig cfg = BytesTopicConfig{},
       uint32_t hash = FlatBufferTraits<Table>::kTypeHash) noexcept
-      : path(p), qos(q), type_hash(hash) {}
-
-  static constexpr BytesTopicQos DefaultQos() noexcept {
-    BytesTopicQos q{};
-    q.encoding = Encoding::kFlatBuffers;
-    return q;
-  }
+      : path(p), config(cfg), type_hash(hash) {}
 };
 
 template <typename Table>
@@ -183,7 +177,6 @@ class FlatBufferPublisher {
   umx_err error() const noexcept { return pub_.error(); }
   void Close() noexcept { pub_.Close(); }
 
-  /// Publish a finished FlatBuffer byte span into the ZeroCopyRing.
   umx_err PublishBuffer(const uint8_t *buf, uint32_t len,
                         uint64_t stamp_ns = 0u, uint16_t flags = 0u) noexcept {
     if (!valid()) return pub_.error();
@@ -192,7 +185,6 @@ class FlatBufferPublisher {
   }
 
 #if UMX_HAS_FLATBUFFERS
-  /// Publish directly from a finished `flatbuffers::FlatBufferBuilder`.
   umx_err PublishBuilder(const flatbuffers::FlatBufferBuilder &fbb,
                          uint64_t stamp_ns = 0u, uint16_t flags = 0u) noexcept {
     return PublishBuffer(fbb.GetBufferPointer(),
@@ -200,8 +192,7 @@ class FlatBufferPublisher {
   }
 #endif
 
-  /// Borrow a contiguous SHM/ByteArena slice for zero-copy custom/direct encoding.
-  BytesLoan LoanBytes(uint32_t size) noexcept { return pub_.LoanBytes(size); }
+  BytesLoan Loan(uint32_t size) noexcept { return pub_.Loan(size); }
 
   uint32_t SubscriberCount() const noexcept { return pub_.SubscriberCount(); }
 
@@ -228,7 +219,7 @@ class FlatBufferSubscriber {
   uint64_t expired_count() const noexcept { return sub_.expired_count(); }
   uint64_t dropped_count() const noexcept { return sub_.dropped_count(); }
   uint32_t group_id() const noexcept { return sub_.group_id(); }
-  bool is_strict() const noexcept { return sub_.is_strict(); }
+  bool has_backpressure() const noexcept { return sub_.has_backpressure(); }
 
   bool HasData() const noexcept { return sub_.HasData(); }
   umx_err WaitForData(int64_t timeout_ns,
@@ -236,27 +227,37 @@ class FlatBufferSubscriber {
     return sub_.WaitForData(timeout_ns, cancel);
   }
 
-  /// Zero-copy, zero-malloc read with FlatBuffers Verifier boundary validation.
-  umx_err TryTakeView(TypedBytesView<Table> *out_view) noexcept {
+  umx_err TryRecv(TypedBytesView<Table> *out_view) noexcept {
     if (!out_view) return UMX_ERR_INVALID;
     BytesView raw;
-    const umx_err rc = sub_.TryTakeView(&raw);
+    const umx_err rc = sub_.TryRecv(&raw);
     if (rc != UMX_OK) return rc;
     return TypedBytesView<Table>::VerifyAndAdopt(
         static_cast<BytesView &&>(raw), out_view);
   }
 
-  umx_err TakeView(TypedBytesView<Table> *out_view, int64_t timeout_ns = -1,
-                   const std::atomic<bool> *cancel = nullptr) noexcept {
+  umx_err TryRecvLatest(TypedBytesView<Table> *out_view) noexcept {
     if (!out_view) return UMX_ERR_INVALID;
     BytesView raw;
-    const umx_err rc = sub_.TakeView(&raw, timeout_ns, cancel);
+    const umx_err rc = sub_.TryRecvLatest(&raw);
     if (rc != UMX_OK) return rc;
     return TypedBytesView<Table>::VerifyAndAdopt(
         static_cast<BytesView &&>(raw), out_view);
   }
 
-  WaitChannelItem MakeWaitItem() const noexcept { return sub_.MakeWaitItem(); }
+  umx_err Recv(TypedBytesView<Table> *out_view, int64_t timeout_ns = -1,
+               const std::atomic<bool> *cancel = nullptr) noexcept {
+    if (!out_view) return UMX_ERR_INVALID;
+    BytesView raw;
+    const umx_err rc = sub_.Recv(&raw, timeout_ns, cancel);
+    if (rc != UMX_OK) return rc;
+    return TypedBytesView<Table>::VerifyAndAdopt(
+        static_cast<BytesView &&>(raw), out_view);
+  }
+
+  detail::WaitChannelItem MakeWaitItem() const noexcept {
+    return sub_.MakeWaitItem();
+  }
 
  private:
   BytesSubscriber sub_{};
@@ -265,8 +266,8 @@ class FlatBufferSubscriber {
 template <typename Table>
 inline FlatBufferPublisher<Table> AdvertiseFlatBuffer(
     Node &node, const FlatBufferTopic<Table> &topic) noexcept {
-  return FlatBufferPublisher<Table>(
-      node.AdvertiseBytes(topic.path, topic.qos, topic.type_hash));
+  return FlatBufferPublisher<Table>(node.AdvertiseBytesWithEncoding(
+      topic.path, topic.config, Encoding::kFlatBuffers, topic.type_hash));
 }
 
 template <typename Table>
@@ -274,15 +275,24 @@ inline FlatBufferSubscriber<Table> SubscribeFlatBuffer(
     Node &node, const FlatBufferTopic<Table> &topic,
     const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
   return FlatBufferSubscriber<Table>(
-      node.SubscribeBytes(topic.path, topic.qos, topic.type_hash, opts));
+      node.SubscribeBytes(topic.path, topic.config, topic.type_hash, opts));
 }
 
-/// Free zero-copy helper for users who already hold a `BytesSubscriber`.
 template <typename Table>
-inline umx_err TryTakeFlatView(BytesSubscriber &sub,
+inline umx_err TryRecvFlatView(BytesSubscriber &sub,
                                TypedBytesView<Table> *out_view) noexcept {
   BytesView raw;
-  const umx_err rc = sub.TryTakeView(&raw);
+  const umx_err rc = sub.TryRecv(&raw);
+  if (rc != UMX_OK) return rc;
+  return TypedBytesView<Table>::VerifyAndAdopt(
+      static_cast<BytesView &&>(raw), out_view);
+}
+
+template <typename Table>
+inline umx_err TryRecvLatestFlatView(
+    BytesSubscriber &sub, TypedBytesView<Table> *out_view) noexcept {
+  BytesView raw;
+  const umx_err rc = sub.TryRecvLatest(&raw);
   if (rc != UMX_OK) return rc;
   return TypedBytesView<Table>::VerifyAndAdopt(
       static_cast<BytesView &&>(raw), out_view);

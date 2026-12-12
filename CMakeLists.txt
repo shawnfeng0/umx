@@ -40,6 +40,7 @@ add_subdirectory(components/umx_ev)
 set(UMX_SOURCES
     src/core/types.cc
     src/core/region.cc
+    src/core/dispatcher.cc
     src/core/wake.cc
     src/core/node.cc
     src/core/event_loop.cc
@@ -82,10 +83,13 @@ if (UMX_BUILD_TESTS)
 
     set(UMX_TEST_SOURCES
         components/umx_pal/tests/pal_test.cc
+        components/umx_pal/tests/pal_wake_test.cc
         components/umx_ev/tests/umx_ev_test.cc
         components/umx_ev/tests/event_poll_internal_test.cc
         tests/region_test.cc
         tests/wake_test.cc
+        tests/notify_dispatcher_test.cc
+        tests/notify_isr_test.cc
         tests/node_test.cc
         tests/event_loop_test.cc
         tests/v02_group_lifespan_test.cc
@@ -98,7 +102,7 @@ if (UMX_BUILD_TESTS)
     )
 
     add_executable(umx_test ${UMX_TEST_SOURCES})
-    target_include_directories(umx_test PRIVATE components/umx_ev/src)
+    target_include_directories(umx_test PRIVATE src components/umx_ev/src)
     target_link_libraries(umx_test PRIVATE umx umx_link umx_wq umx_ev umx_pal GTest::gtest_main)
     add_test(NAME umx_test COMMAND umx_test)
 

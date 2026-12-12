@@ -1,295 +1,133 @@
-#include <umx/wake.h>
+#include <umx/detail/wake.h>
 
+#include <climits>
+#include <cstdint>
 #include <new>
-#include <stddef.h>
-#include <stdint.h>
 
+#include <umx/detail/dispatcher.h>
+#include <umx/waker.h>
 #include <umx_pal/pal.h>
 
-
-#if defined(__SANITIZE_THREAD__)
-#define UMX_TSAN_ACTIVE 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define UMX_TSAN_ACTIVE 1
-#endif
-#endif
-
 namespace umx {
+namespace detail {
 
 namespace {
 
-constexpr uint64_t kSimClockSliceNs = 1ULL * pal::kNsPerMs;
+constexpr uint64_t kSimClockMaxWaitSliceNs = 1000000ULL;
 
-// ============================================================================
-// Portable Zero-Heap Intra-Process Parking Table (MCU/RTOS + Multi-Any Hub)
-// ============================================================================
-
-#define UMX_WAKE_USE_INTRA_BUCKETS 1
-
-#if defined(UMX_WAKE_USE_INTRA_BUCKETS)
-constexpr size_t kWakeBucketCount = 4u;
-
-struct WakeBucket {
-  pal::Mutex mu;
-  pal::CondVar cv;
-};
+#if defined(UMX_SINGLE_CORE_MCU) && UMX_SINGLE_CORE_MCU
+constexpr size_t kInlineWaitNodes = 4u;
+#else
+constexpr size_t kInlineWaitNodes = 8u;
 #endif
 
-struct AnyWaiterNode {
-  const WaitChannelItem *items{nullptr};
-  size_t count{0u};
-  pal::CondVar cv{};
-  bool signaled{false};
-  AnyWaiterNode *prev{nullptr};
-  AnyWaiterNode *next{nullptr};
-};
-
-// Zero-heap targeted multi-channel waiter registry (REQ-CORE-08):
-// Eliminates global broadcast thundering herd when multiple tiered EventLoops
-// sleep concurrently on RTOS/intra-process channels.
-struct AnyWakeRegistry {
-  pal::Mutex mu;
-  AnyWaiterNode *head{nullptr};
-  std::atomic<uint32_t> waiters{0u};
-};
-
-// Placement-constructed once via 32-bit spin-init (avoids __cxa_guard / __cxa_atexit on RTOS).
-struct IntraWakeState {
-  std::atomic<uint32_t> init_state{0u};  // 0=uninit, 1=initing, 2=ready
-#if defined(UMX_WAKE_USE_INTRA_BUCKETS)
-  alignas(WakeBucket) uint8_t buckets_raw[kWakeBucketCount * sizeof(WakeBucket)];
-#endif
-  alignas(AnyWakeRegistry) uint8_t any_raw[sizeof(AnyWakeRegistry)];
-
-  void EnsureInit() noexcept {
-    if (UMX_LIKELY(init_state.load(std::memory_order_acquire) == 2u)) {
-      return;
-    }
-    uint32_t expected = 0u;
-    if (init_state.compare_exchange_strong(expected, 1u,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire)) {
-#if defined(UMX_WAKE_USE_INTRA_BUCKETS)
-      for (size_t i = 0; i < kWakeBucketCount; ++i) {
-        ::new (buckets_raw + i * sizeof(WakeBucket)) WakeBucket();
-      }
-#endif
-      ::new (any_raw) AnyWakeRegistry();
-      init_state.store(2u, std::memory_order_release);
-      return;
-    }
-    while (init_state.load(std::memory_order_acquire) != 2u) {
-      pal::CpuRelax();
-    }
+uint64_t ComputeDeadlineNs(int64_t timeout_ns) noexcept {
+  if (timeout_ns <= 0) {
+    return 0u;
   }
-
-#if defined(UMX_WAKE_USE_INTRA_BUCKETS)
-  WakeBucket &BucketFor(const void *addr) noexcept {
-    EnsureInit();
-    const size_t idx =
-        (reinterpret_cast<uintptr_t>(addr) >> 7u) & (kWakeBucketCount - 1u);
-    return *reinterpret_cast<WakeBucket *>(buckets_raw +
-                                           idx * sizeof(WakeBucket));
+  const uint64_t now = pal::MonotonicTimeNs();
+  const uint64_t delta = static_cast<uint64_t>(timeout_ns);
+  if (delta > (UINT64_MAX - now)) {
+    return UINT64_MAX;
   }
-#endif
-
-  AnyWakeRegistry &AnyReg() noexcept {
-    EnsureInit();
-    return *reinterpret_cast<AnyWakeRegistry *>(any_raw);
-  }
-};
-
-IntraWakeState g_intra_wake;
-
-void NotifyTargetedAnyWaiters(const ChannelHotHeader *hot) noexcept {
-  if (!hot || g_intra_wake.init_state.load(std::memory_order_acquire) != 2u) {
-    return;
-  }
-  AnyWakeRegistry &reg = g_intra_wake.AnyReg();
-  if (UMX_LIKELY(reg.waiters.load(std::memory_order_seq_cst) == 0u)) {
-    return;
-  }
-  pal::LockGuard<pal::Mutex> lk(reg.mu);
-  for (AnyWaiterNode *n = reg.head; n != nullptr; n = n->next) {
-    for (size_t i = 0u; i < n->count; ++i) {
-      if (n->items[i].hot == hot) {
-        n->signaled = true;
-        n->cv.NotifyOne();
-        break;
-      }
-    }
-  }
+  return now + delta;
 }
 
-// ============================================================================
-// OS Kernel Wait / Wake Backends (Linux futex / macOS os_sync / RTOS CondVar)
-// ============================================================================
-
-enum class KernelWaitStatus : uint8_t {
-  kWokenOrChanged = 0,
-  kTimedOut = 1,
-  kInterrupted = 2,
-};
-
-
-void KernelWakeAll(std::atomic<uint32_t> *bell, bool /*shared*/) noexcept {
-  WakeBucket &b = g_intra_wake.BucketFor(bell);
-  {
-    pal::LockGuard<pal::Mutex> lk(b.mu);
+bool ComputeWaitSliceNs(int64_t timeout_ns, uint64_t deadline_ns,
+                        uint64_t *out_slice_ns, bool *out_infinite) noexcept {
+  if (timeout_ns == 0) {
+    *out_infinite = false;
+    *out_slice_ns = 0u;
+    return false;
   }
-  b.cv.NotifyAll();
+  if (timeout_ns > 0) {
+    const uint64_t now = pal::MonotonicTimeNs();
+    if (now >= deadline_ns) {
+      *out_infinite = false;
+      *out_slice_ns = 0u;
+      return false;
+    }
+    uint64_t rem = deadline_ns - now;
+    if (pal::HasClockHook() && rem > kSimClockMaxWaitSliceNs) {
+      rem = kSimClockMaxWaitSliceNs;
+    }
+    if (rem > static_cast<uint64_t>(INT64_MAX)) {
+      rem = static_cast<uint64_t>(INT64_MAX);
+    }
+    *out_infinite = false;
+    *out_slice_ns = rem;
+    return true;
+  }
+  if (pal::HasClockHook()) {
+    *out_infinite = false;
+    *out_slice_ns = kSimClockMaxWaitSliceNs;
+    return true;
+  }
+  *out_infinite = true;
+  *out_slice_ns = 0u;
+  return true;
 }
 
-KernelWaitStatus KernelWaitSingle(std::atomic<uint32_t> *bell, uint32_t expected,
-                                  bool /*shared*/, bool infinite,
-                                  uint64_t rel_ns) noexcept {
-  WakeBucket &b = g_intra_wake.BucketFor(bell);
-  pal::LockGuard<pal::Mutex> lk(b.mu);
-  auto changed = [&]() noexcept {
-    return bell->load(std::memory_order_acquire) != expected;
-  };
-  if (changed()) {
-    return KernelWaitStatus::kWokenOrChanged;
-  }
+void WaitOneSlice(pal::WakeEvent &ev, bool infinite, uint64_t slice_ns) noexcept {
   if (infinite) {
-    b.cv.Wait(b.mu, changed);
-    return KernelWaitStatus::kWokenOrChanged;
+    ev.Wait();
+  } else {
+    (void)ev.WaitForNs(slice_ns);
   }
-  if (rel_ns == 0u) {
-    return KernelWaitStatus::kTimedOut;
-  }
-  const bool ok = b.cv.WaitForNs(b.mu, rel_ns, changed);
-  return ok ? KernelWaitStatus::kWokenOrChanged : KernelWaitStatus::kTimedOut;
 }
 
+void DrainWakeEvent(pal::WakeEvent &ev) noexcept { (void)ev.TryWait(); }
 
-struct SingleWaiterGuard {
-  ChannelHotHeader *hot;
-  explicit SingleWaiterGuard(ChannelHotHeader *h) noexcept : hot(h) {
-    hot->waiters.fetch_add(1u, std::memory_order_seq_cst);
+struct SingleWatcherGuard {
+  NotifyHub *hub{nullptr};
+  WatcherNode *node{nullptr};
+  bool registered{false};
+
+  ~SingleWatcherGuard() noexcept {
+    if (registered && hub && node) {
+      hub->UnregisterWatcher(node);
+    }
   }
-  ~SingleWaiterGuard() noexcept {
-    hot->waiters.fetch_sub(1u, std::memory_order_acq_rel);
-  }
-  SingleWaiterGuard(const SingleWaiterGuard &) = delete;
-  SingleWaiterGuard &operator=(const SingleWaiterGuard &) = delete;
 };
 
-struct MultiWaiterGuard {
-  const WaitChannelItem *items;
-  size_t count;
-  AnyWaiterNode *node;
-  MultiWaiterGuard(const WaitChannelItem *it, size_t n,
-                   AnyWaiterNode *waiter_node = nullptr) noexcept
-      : items(it), count(n), node(waiter_node) {
-    if (node) {
-      node->items = it;
-      node->count = n;
-      node->signaled = false;
-      AnyWakeRegistry &reg = g_intra_wake.AnyReg();
-      {
-        pal::LockGuard<pal::Mutex> lk(reg.mu);
-        node->prev = nullptr;
-        node->next = reg.head;
-        if (reg.head) {
-          reg.head->prev = node;
+struct MultiWatcherGuard {
+  const WaitChannelItem *items{nullptr};
+  WatcherNode *nodes{nullptr};
+  size_t registered_count{0u};
+  bool heap_allocated{false};
+
+  ~MultiWatcherGuard() noexcept {
+    if (nodes && items) {
+      for (size_t i = registered_count; i > 0u; --i) {
+        const size_t idx = i - 1u;
+        NotifyHub *hub = ResolveHubForHot(items[idx].hot);
+        if (hub) {
+          hub->UnregisterWatcher(&nodes[idx]);
         }
-        reg.head = node;
+        if (heap_allocated) {
+          nodes[idx].~WatcherNode();
+        }
       }
-      reg.waiters.fetch_add(1u, std::memory_order_seq_cst);
-    }
-    for (size_t i = 0; i < count; ++i) {
-      items[i].hot->waiters.fetch_add(1u, std::memory_order_seq_cst);
+      if (heap_allocated) {
+        pal::FreeAligned(nodes);
+      }
     }
   }
-  ~MultiWaiterGuard() noexcept {
-    for (size_t i = 0; i < count; ++i) {
-      items[i].hot->waiters.fetch_sub(1u, std::memory_order_acq_rel);
-    }
-    if (node) {
-      AnyWakeRegistry &reg = g_intra_wake.AnyReg();
-      reg.waiters.fetch_sub(1u, std::memory_order_acq_rel);
-      pal::LockGuard<pal::Mutex> lk(reg.mu);
-      if (node->prev) {
-        node->prev->next = node->next;
-      } else if (reg.head == node) {
-        reg.head = node->next;
-      }
-      if (node->next) {
-        node->next->prev = node->prev;
-      }
-      node->prev = nullptr;
-      node->next = nullptr;
-    }
-  }
-  MultiWaiterGuard(const MultiWaiterGuard &) = delete;
-  MultiWaiterGuard &operator=(const MultiWaiterGuard &) = delete;
 };
-
-bool CheckAnyReady(const WaitChannelItem *items, size_t count,
-                   size_t *out_ready_idx) noexcept {
-  for (size_t i = 0; i < count; ++i) {
-    (void)items[i].hot->published_count.load(std::memory_order_seq_cst);
-    if (items[i].pred(items[i].ctx)) {
-      if (out_ready_idx) {
-        *out_ready_idx = i;
-      }
-      return true;
-    }
-  }
-  return false;
-}
 
 }  // namespace
 
-// ============================================================================
-// Public ChannelWake API
-// ============================================================================
-
-bool WakeSupportsNativeWaitv() noexcept {
-#if defined(UMX_HAS_LINUX_FUTEX_WAITV)
-  static std::atomic<int32_t> s_cached{-1};
-  int32_t v = s_cached.load(std::memory_order_acquire);
-  if (v >= 0) {
-    return v == 1;
-  }
-  // Probe kernel support with an immediate-return dummy futex_waitv (val mismatch -> EAGAIN).
-  uint32_t dummy = 0u;
-  struct futex_waitv wv {};
-  wv.val = 1u;  // Mismatch => returns EAGAIN immediately on kernels with futex_waitv
-  wv.uaddr = reinterpret_cast<uintptr_t>(&dummy);
-  wv.flags = FUTEX_32 | FUTEX_PRIVATE_FLAG;
-  wv.__reserved = 0u;
-  const long rc = ::syscall(SYS_futex_waitv, &wv, 1u, 0u, nullptr, 0);
-  const bool supported = (rc >= 0) || (errno != ENOSYS);
-  s_cached.store(supported ? 1 : 0, std::memory_order_release);
-  return supported;
-#else
-  return false;
-#endif
-}
-
-void NotifyChannel(ChannelHotHeader *hot, bool shared) noexcept {
+void NotifyChannel(ChannelHotHeader *hot, bool /*shared*/) noexcept {
   if (!hot) {
     return;
   }
-  // Vyukov Eventcount zero-RMW fast path:
-  // Order prior payload/state writes before inspecting `waiters`.
-#if !defined(UMX_TSAN_ACTIVE)
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-#endif
-  if (UMX_LIKELY(hot->waiters.load(std::memory_order_seq_cst) == 0u)) {
-    return;
-  }
-  hot->bell.fetch_add(1u, std::memory_order_seq_cst);
-  KernelWakeAll(&hot->bell, shared);
-  NotifyTargetedAnyWaiters(hot);
+  NotifyHotHeader(hot);
 }
 
-umx_err WaitChannelBell(ChannelHotHeader *hot, bool (*pred)(void *ctx),
-                        void *ctx, int64_t timeout_ns, const WakeOptions &opts,
+umx_err WaitChannelBell(ChannelHotHeader *hot, bool (*pred)(void *ctx), void *ctx,
+                        int64_t timeout_ns, const WakeOptions &opts,
                         const std::atomic<bool> *cancel) noexcept {
+  (void)opts;
   if (!hot || !pred) {
     return UMX_ERR_INVALID;
   }
@@ -303,229 +141,166 @@ umx_err WaitChannelBell(ChannelHotHeader *hot, bool (*pred)(void *ctx),
     return UMX_ERR_TIMEOUT;
   }
 
-  const bool infinite = (timeout_ns < 0);
-  const uint64_t start_ns = infinite ? 0u : pal::MonotonicTimeNs();
-  const uint64_t deadline_ns =
-      infinite ? 0u : (start_ns + static_cast<uint64_t>(timeout_ns));
-
-  // Phase 1: Brief adaptive spin (check clock only every 32 iterations).
-  for (uint32_t spin = 0; spin < opts.spin_iters; ++spin) {
-    pal::CpuRelax();
-    if (pred(ctx)) {
-      return UMX_OK;
-    }
-    if (cancel && cancel->load(std::memory_order_acquire)) {
-      return UMX_ERR_CANCELED;
-    }
-    if (!infinite && ((spin & 31u) == 31u)) {
-      if (pal::MonotonicTimeNs() >= deadline_ns) {
-        return pred(ctx) ? UMX_OK : UMX_ERR_TIMEOUT;
-      }
-    }
+  NotifyHub *hub = ResolveHubForHot(hot);
+  if (!hub) {
+    return UMX_ERR_INVALID;
   }
 
-  // Phase 2: Park via kernel futex / os_sync_wait_on_address / PAL CondVar.
-  SingleWaiterGuard guard(hot);
+  const uint64_t deadline_ns = ComputeDeadlineNs(timeout_ns);
+
+  // Declare WakeEvent BEFORE SingleWatcherGuard so the watcher is always
+  // unregistered before WakeEvent destructs.
+  pal::WakeEvent ev;
+  WatcherNode node{};
+  SingleWatcherGuard guard{hub, &node, false};
+
+  const umx_waker_t waker = MakeDirectWakeEventWaker(&ev);
+  const umx_err reg_rc = hub->RegisterWatcher(hot, &node, waker, /*wake_on_add=*/true);
+  if (reg_rc != UMX_OK) {
+    return reg_rc;
+  }
+  guard.registered = true;
+
   for (;;) {
-    const uint32_t bell_snap = hot->bell.load(std::memory_order_seq_cst);
-    // Synchronize with writer's seq_cst published_count increment (Dekker pair).
-    (void)hot->published_count.load(std::memory_order_seq_cst);
-    if (pred(ctx)) {
-      return UMX_OK;
-    }
+    DrainWakeEvent(ev);
     if (cancel && cancel->load(std::memory_order_acquire)) {
       return UMX_ERR_CANCELED;
     }
-
-    uint64_t wait_slice_ns = 0u;
-    bool slice_infinite = infinite;
-    if (!infinite) {
-      const uint64_t now_ns = pal::MonotonicTimeNs();
-      if (now_ns >= deadline_ns) {
-        return pred(ctx) ? UMX_OK : UMX_ERR_TIMEOUT;
+    if (pred(ctx)) {
+      return UMX_OK;
+    }
+    if (hub->NeedLazyRetry()) {
+      const umx_err retry_rc =
+          hub->StartDispatcher(nullptr, /*wait_if_starting=*/false);
+      if (retry_rc != UMX_OK) {
+        return retry_rc;
       }
-      wait_slice_ns = deadline_ns - now_ns;
-      if (pal::HasClockHook() && wait_slice_ns > kSimClockSliceNs) {
-        wait_slice_ns = kSimClockSliceNs;
-      }
+      continue;
     }
 
-    const KernelWaitStatus st = KernelWaitSingle(
-        &hot->bell, bell_snap, opts.shared, slice_infinite, wait_slice_ns);
-    if (st == KernelWaitStatus::kInterrupted) {
-      return UMX_ERR_CANCELED;
+    uint64_t slice_ns = 0u;
+    bool infinite = false;
+    if (!ComputeWaitSliceNs(timeout_ns, deadline_ns, &slice_ns, &infinite)) {
+      return UMX_ERR_TIMEOUT;
     }
-    if (st == KernelWaitStatus::kTimedOut && !infinite) {
-      if (pred(ctx)) {
-        return UMX_OK;
-      }
-      if (!pal::HasClockHook() || pal::MonotonicTimeNs() >= deadline_ns) {
-        return UMX_ERR_TIMEOUT;
-      }
-    }
+    WaitOneSlice(ev, infinite, slice_ns);
   }
 }
 
 umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
                        int64_t timeout_ns, size_t *out_ready_idx,
                        const std::atomic<bool> *cancel) noexcept {
-  if (!items || count == 0u || count > kMaxWaitAnyChannels) {
+  if (count == 0u || count > kMaxWaitAnyChannels || !items) {
     return UMX_ERR_INVALID;
   }
-  for (size_t i = 0; i < count; ++i) {
+  for (size_t i = 0u; i < count; ++i) {
     if (!items[i].hot || !items[i].pred) {
       return UMX_ERR_INVALID;
     }
   }
-
-  // Fast single-channel path: delegate directly to WaitChannelBell.
-  if (count == 1u) {
-    WakeOptions opts{};
-    opts.shared = items[0].shared;
-    const umx_err err = WaitChannelBell(items[0].hot, items[0].pred,
-                                        items[0].ctx, timeout_ns, opts, cancel);
-    if (err == UMX_OK && out_ready_idx) {
-      *out_ready_idx = 0u;
-    }
-    return err;
-  }
-
   if (cancel && cancel->load(std::memory_order_acquire)) {
     return UMX_ERR_CANCELED;
   }
-  if (CheckAnyReady(items, count, out_ready_idx)) {
-    return UMX_OK;
+  for (size_t i = 0u; i < count; ++i) {
+    if (items[i].pred(items[i].ctx)) {
+      if (out_ready_idx) {
+        *out_ready_idx = i;
+      }
+      return UMX_OK;
+    }
   }
   if (timeout_ns == 0) {
     return UMX_ERR_TIMEOUT;
   }
 
-  const bool infinite = (timeout_ns < 0);
-  const uint64_t start_ns = infinite ? 0u : pal::MonotonicTimeNs();
-  const uint64_t deadline_ns =
-      infinite ? 0u : (start_ns + static_cast<uint64_t>(timeout_ns));
+  const uint64_t deadline_ns = ComputeDeadlineNs(timeout_ns);
 
-  // Brief adaptive spin before kernel park.
-  for (uint32_t spin = 0; spin < 32u; ++spin) {
-    pal::CpuRelax();
-    if (CheckAnyReady(items, count, out_ready_idx)) {
-      return UMX_OK;
+  // Declare WakeEvent BEFORE MultiWatcherGuard so all watchers unregister before
+  // WakeEvent destructs.
+  pal::WakeEvent ev;
+  WatcherNode inline_nodes[kInlineWaitNodes]{};
+  WatcherNode *nodes = inline_nodes;
+  bool heap_allocated = false;
+  if (count > kInlineWaitNodes) {
+    void *raw = pal::AllocAligned(count * sizeof(WatcherNode),
+                                  alignof(WatcherNode));
+    if (!raw) {
+      return UMX_ERR_NO_MEM;
     }
+    nodes = static_cast<WatcherNode *>(raw);
+    for (size_t i = 0u; i < count; ++i) {
+      ::new (&nodes[i]) WatcherNode{};
+    }
+    heap_allocated = true;
+  }
+
+  MultiWatcherGuard guard{items, nodes, 0u, heap_allocated};
+  const umx_waker_t waker = MakeDirectWakeEventWaker(&ev);
+
+  for (size_t i = 0u; i < count; ++i) {
+    NotifyHub *hub = ResolveHubForHot(items[i].hot);
+    if (!hub) {
+      // If a failure occurred while heap_allocated, ensure remaining un-registered
+      // placement-new objects are still destroyed cleanly on return.
+      if (heap_allocated) {
+        for (size_t j = i; j < count; ++j) {
+          nodes[j].~WatcherNode();
+        }
+      }
+      return UMX_ERR_INVALID;
+    }
+    const umx_err rc =
+        hub->RegisterWatcher(items[i].hot, &nodes[i], waker, /*wake_on_add=*/true);
+    if (rc != UMX_OK) {
+      if (heap_allocated) {
+        for (size_t j = i; j < count; ++j) {
+          nodes[j].~WatcherNode();
+        }
+      }
+      return rc;
+    }
+    guard.registered_count = i + 1u;
+  }
+
+  for (;;) {
+    DrainWakeEvent(ev);
     if (cancel && cancel->load(std::memory_order_acquire)) {
       return UMX_ERR_CANCELED;
     }
-  }
-  if (!infinite && pal::MonotonicTimeNs() >= deadline_ns) {
-    return CheckAnyReady(items, count, out_ready_idx) ? UMX_OK
-                                                      : UMX_ERR_TIMEOUT;
-  }
-
-#if defined(UMX_HAS_LINUX_FUTEX_WAITV)
-  if (WakeSupportsNativeWaitv()) {
-    MultiWaiterGuard guard(items, count, nullptr);
-    struct futex_waitv waitv[kMaxWaitAnyChannels];
-    for (;;) {
-      for (size_t i = 0; i < count; ++i) {
-        waitv[i].val = items[i].hot->bell.load(std::memory_order_seq_cst);
-        waitv[i].uaddr = reinterpret_cast<uintptr_t>(&items[i].hot->bell);
-        waitv[i].flags =
-            FUTEX_32 | (items[i].shared ? 0u : static_cast<uint32_t>(FUTEX_PRIVATE_FLAG));
-        waitv[i].__reserved = 0u;
-      }
-      if (CheckAnyReady(items, count, out_ready_idx)) {
+    for (size_t i = 0u; i < count; ++i) {
+      if (items[i].pred(items[i].ctx)) {
+        if (out_ready_idx) {
+          *out_ready_idx = i;
+        }
         return UMX_OK;
       }
-      if (cancel && cancel->load(std::memory_order_acquire)) {
-        return UMX_ERR_CANCELED;
-      }
-
-      struct timespec abs_ts {};
-      const struct timespec *ts_ptr = nullptr;
-      if (!infinite) {
-        const uint64_t now_ns = pal::MonotonicTimeNs();
-        if (now_ns >= deadline_ns) {
-          return CheckAnyReady(items, count, out_ready_idx) ? UMX_OK
-                                                            : UMX_ERR_TIMEOUT;
+    }
+    bool retried = false;
+    for (size_t i = 0u; i < count; ++i) {
+      NotifyHub *hub = ResolveHubForHot(items[i].hot);
+      if (hub && hub->NeedLazyRetry()) {
+        const umx_err retry_rc =
+            hub->StartDispatcher(nullptr, /*wait_if_starting=*/false);
+        if (retry_rc != UMX_OK) {
+          return retry_rc;
         }
-        uint64_t rem_ns = deadline_ns - now_ns;
-        if (pal::HasClockHook() && rem_ns > kSimClockSliceNs) {
-          rem_ns = kSimClockSliceNs;
-        }
-        abs_ts = RealMonotonicDeadlineTs(rem_ns);
-        ts_ptr = &abs_ts;
-      }
-
-      const long rc = ::syscall(SYS_futex_waitv, waitv,
-                                static_cast<unsigned int>(count), 0u, ts_ptr,
-                                CLOCK_MONOTONIC);
-      if (rc < 0) {
-        const int e = errno;
-        if (e == EINTR) {
-          return UMX_ERR_CANCELED;
-        }
-        if (e == ETIMEDOUT && !infinite) {
-          if (CheckAnyReady(items, count, out_ready_idx)) {
-            return UMX_OK;
-          }
-          if (!pal::HasClockHook() || pal::MonotonicTimeNs() >= deadline_ns) {
-            return UMX_ERR_TIMEOUT;
-          }
-        }
+        retried = true;
       }
     }
-  }
-#endif
-
-  // Portable fallback:
-  // - Pure intra-process (RTOS / non-SHM / Scope::kProcess): zero-polling CondVar hub.
-  // - Multi-SHM on platforms without futex_waitv (e.g. macOS): adaptive micro-sleep
-  //   (respects EINTR & zero hidden threads).
-  bool any_cross_proc = false;
-
-  if (!any_cross_proc) {
-    AnyWaiterNode waiter_node{};
-    MultiWaiterGuard guard(items, count, &waiter_node);
-    AnyWakeRegistry &reg = g_intra_wake.AnyReg();
-    for (;;) {
-      if (CheckAnyReady(items, count, out_ready_idx)) {
-        return UMX_OK;
-      }
-      if (cancel && cancel->load(std::memory_order_acquire)) {
-        return UMX_ERR_CANCELED;
-      }
-
-      pal::LockGuard<pal::Mutex> lk(reg.mu);
-      // Re-check once under lock before sleeping in case a notification arrived
-      // before we acquired `reg.mu`.
-      auto woke = [&]() noexcept {
-        return waiter_node.signaled ||
-               (cancel && cancel->load(std::memory_order_acquire));
-      };
-      if (woke()) {
-        waiter_node.signaled = false;
-        continue;
-      }
-      if (infinite) {
-        waiter_node.cv.Wait(reg.mu, woke);
-        waiter_node.signaled = false;
-      } else {
-        const uint64_t now_ns = pal::MonotonicTimeNs();
-        if (now_ns >= deadline_ns) {
-          return CheckAnyReady(items, count, out_ready_idx) ? UMX_OK
-                                                            : UMX_ERR_TIMEOUT;
-        }
-        const uint64_t rem_ns = deadline_ns - now_ns;
-        const bool ok = waiter_node.cv.WaitForNs(reg.mu, rem_ns, woke);
-        waiter_node.signaled = false;
-        if (!ok && pal::MonotonicTimeNs() >= deadline_ns) {
-          return CheckAnyReady(items, count, out_ready_idx) ? UMX_OK
-                                                            : UMX_ERR_TIMEOUT;
-        }
-      }
+    if (retried) {
+      continue;
     }
-  }
 
-  return UMX_ERR_UNSUPPORTED;
+    uint64_t slice_ns = 0u;
+    bool infinite = false;
+    if (!ComputeWaitSliceNs(timeout_ns, deadline_ns, &slice_ns, &infinite)) {
+      return UMX_ERR_TIMEOUT;
+    }
+    WaitOneSlice(ev, infinite, slice_ns);
+  }
 }
 
+bool WakeSupportsNativeWaitv() noexcept { return false; }
+
+}  // namespace detail
 }  // namespace umx

@@ -32,6 +32,7 @@ target_sources(app PRIVATE
     "${UMX_ROOT}/components/umx_wq/src/work_queue.cc"
     "${UMX_ROOT}/src/core/types.cc"
     "${UMX_ROOT}/src/core/region.cc"
+    "${UMX_ROOT}/src/core/dispatcher.cc"
     "${UMX_ROOT}/src/core/wake.cc"
     "${UMX_ROOT}/src/core/node.cc"
     "${UMX_ROOT}/src/core/event_loop.cc"

@@ -7,6 +7,7 @@
 
 #include <umx_pal/pal.h>
 
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
@@ -104,7 +105,7 @@ bool Thread::Start(ThreadEntryFn fn, void *ctx,
 
   const bool need_attr =
       (opts.stack_bytes > 0u) || (opts.stack_buf != nullptr) ||
-      (opts.priority > 0);
+      (opts.priority > 0) || opts.explicit_sched;
   if (!need_attr) {
     if (pthread_create(&storage_.handle, nullptr, &Thread::RunEntry, &arg_) !=
         0) {
@@ -136,7 +137,10 @@ bool Thread::Start(ThreadEntryFn fn, void *ctx,
 #if defined(SCHED_RR)
     struct sched_param sp {};
     int clamped = opts.priority;
-#if !defined(__ZEPHYR__)
+#if defined(__ZEPHYR__)
+    if (clamped < 0) clamped = 0;
+    if (clamped > 14) clamped = 14;
+#else
     const int min_p = sched_get_priority_min(SCHED_RR);
     const int max_p = sched_get_priority_max(SCHED_RR);
     if (min_p >= 0 && max_p >= min_p) {
@@ -153,12 +157,30 @@ bool Thread::Start(ThreadEntryFn fn, void *ctx,
       tried_prio = true;
     }
 #endif
+  } else if (opts.explicit_sched) {
+#if defined(SCHED_OTHER)
+    struct sched_param sp {};
+    sp.sched_priority = 0;
+#if !defined(__APPLE__) && !defined(__ZEPHYR__)
+    const int min_p = sched_get_priority_min(SCHED_OTHER);
+    const int max_p = sched_get_priority_max(SCHED_OTHER);
+    if (min_p >= 0 && max_p >= min_p) {
+      if (sp.sched_priority < min_p) sp.sched_priority = min_p;
+      if (sp.sched_priority > max_p) sp.sched_priority = max_p;
+    }
+#endif
+    (void)pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+    (void)pthread_attr_setschedparam(&attr, &sp);
+#endif
+#if defined(PTHREAD_EXPLICIT_SCHED)
+    (void)pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+#endif
   }
 
   int rc =
       pthread_create(&storage_.handle, &attr, &Thread::RunEntry, &arg_);
   if (rc != 0 && tried_prio) {
-    // Gracefully fall back to default scheduling when unprivileged (EPERM).
+    // Gracefully fall back to explicit SCHED_OTHER when unprivileged (EPERM).
     pthread_attr_destroy(&attr);
     if (pthread_attr_init(&attr) != 0) {
       return false;
@@ -167,6 +189,25 @@ bool Thread::Start(ThreadEntryFn fn, void *ctx,
       (void)pthread_attr_setstack(&attr, opts.stack_buf, opts.stack_bytes);
     } else if (opts.stack_bytes > 0u) {
       (void)pthread_attr_setstacksize(&attr, opts.stack_bytes);
+    }
+    if (opts.explicit_sched) {
+#if defined(SCHED_OTHER)
+      struct sched_param sp {};
+      sp.sched_priority = 0;
+#if !defined(__APPLE__) && !defined(__ZEPHYR__)
+      const int min_p = sched_get_priority_min(SCHED_OTHER);
+      const int max_p = sched_get_priority_max(SCHED_OTHER);
+      if (min_p >= 0 && max_p >= min_p) {
+        if (sp.sched_priority < min_p) sp.sched_priority = min_p;
+        if (sp.sched_priority > max_p) sp.sched_priority = max_p;
+      }
+#endif
+      (void)pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+      (void)pthread_attr_setschedparam(&attr, &sp);
+#endif
+#if defined(PTHREAD_EXPLICIT_SCHED)
+      (void)pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+#endif
     }
     rc = pthread_create(&storage_.handle, &attr, &Thread::RunEntry, &arg_);
   }
@@ -299,6 +340,103 @@ bool CondVar::WaitUntilNs(Mutex &mu, uint64_t deadline_ns) noexcept {
       return NativeMonotonicTimeNs() < deadline_ns;
     }
   }
+}
+
+// ============================================================================
+// WakeEvent (async-signal-safe: sem_post / dispatch_semaphore_signal only)
+// ============================================================================
+
+WakeEvent::WakeEvent() noexcept {
+#if defined(__APPLE__)
+  storage_.handle = dispatch_semaphore_create(0);
+#else
+  sem_init(&storage_.handle, 0, 0u);
+#endif
+}
+
+WakeEvent::~WakeEvent() noexcept {
+#if defined(__APPLE__)
+  dispatch_release(storage_.handle);
+#else
+  sem_destroy(&storage_.handle);
+#endif
+}
+
+void WakeEvent::Signal() noexcept {
+  // Coalesce: only the 0->1 transition posts, so an ISR storm cannot overflow
+  // the semaphore count. seq_cst pairs with the consumer's clear-then-recheck.
+  if (pending_.exchange(1u, std::memory_order_seq_cst) == 0u) {
+#if defined(__APPLE__)
+    dispatch_semaphore_signal(storage_.handle);
+#else
+    sem_post(&storage_.handle);
+#endif
+  }
+}
+
+bool WakeEvent::TryWait() noexcept {
+#if defined(__APPLE__)
+  if (dispatch_semaphore_wait(storage_.handle, DISPATCH_TIME_NOW) != 0) {
+    return false;
+  }
+#else
+  while (sem_trywait(&storage_.handle) != 0) {
+    if (errno != EINTR) {
+      return false;
+    }
+  }
+#endif
+  // Clear AFTER taking the post: a Signal() racing between the take and this
+  // store is merged into the wakeup the caller is about to act on, and the
+  // caller must re-scan its work source after Wait*() returns.
+  (void)pending_.exchange(0u, std::memory_order_seq_cst);
+  return true;
+}
+
+bool WakeEvent::AcquireBlocking(uint64_t timeout_ns, bool forever) noexcept {
+#if defined(__APPLE__)
+  const dispatch_time_t when =
+      forever ? DISPATCH_TIME_FOREVER
+              : dispatch_time(DISPATCH_TIME_NOW,
+                              static_cast<int64_t>(timeout_ns > INT64_MAX / 2
+                                                       ? INT64_MAX / 2
+                                                       : timeout_ns));
+  if (dispatch_semaphore_wait(storage_.handle, when) != 0) {
+    return false;
+  }
+#else
+  if (forever) {
+    while (sem_wait(&storage_.handle) != 0) {
+      if (errno != EINTR) {
+        return false;
+      }
+    }
+  } else {
+    if (timeout_ns > kMaxWaitSliceNs) {
+      timeout_ns = kMaxWaitSliceNs;
+    }
+    struct timespec ts = {0, 0};
+    clock_gettime(CLOCK_REALTIME, &ts);  // sem_timedwait is CLOCK_REALTIME-based
+    const uint64_t total_ns =
+        static_cast<uint64_t>(ts.tv_nsec) + (timeout_ns % kNsPerSec);
+    ts.tv_sec += static_cast<time_t>(timeout_ns / kNsPerSec) +
+                 static_cast<time_t>(total_ns / kNsPerSec);
+    ts.tv_nsec = static_cast<long>(total_ns % kNsPerSec);
+    while (sem_timedwait(&storage_.handle, &ts) != 0) {
+      if (errno != EINTR) {
+        return false;
+      }
+    }
+  }
+#endif
+  (void)pending_.exchange(0u, std::memory_order_seq_cst);
+  return true;
+}
+
+void WakeEvent::Wait() noexcept { (void)AcquireBlocking(0u, true); }
+
+bool WakeEvent::WaitForNs(uint64_t timeout_ns) noexcept {
+  return AcquireBlocking(timeout_ns, false);
 }
 
 // ============================================================================

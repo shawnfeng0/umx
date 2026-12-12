@@ -1,12 +1,11 @@
 /**
  * @file umx_bench.cc
- * UMX v0.1 Latency Micro-Benchmark verifying design redlines (docs/umx_design.md):
- *   1. Intra-process InlineRing small POD publish + take (< 1 us)
- *   2. Cross-process SHM ping-pong half-RTT busy-spin (< 1 us)
- *   3. Cross-process SHM ping-pong half-RTT sleeping kernel wakeup (< 10 us)
- *   4. Cross-process ZeroCopyRing 1 MB frame transfer (O(1) zero-copy)
+ * UMX Latency Micro-Benchmark verifying design redlines (docs/umx_design.md):
+ *   1. Intra-process Broadcast (SlotPubSubRingCore) 32B Publish + TryRecv (< 1 us)
+ *   2. Intra-process Stream (MpmcRingCore) 32B Publish + TryRecv (< 1 us)
  */
 
+#include <umx/detail/wake.h>
 #include <umx/node.h>
 #include <umx/topic.h>
 #include <umx_pal/pal.h>
@@ -17,7 +16,6 @@
 #include <cstring>
 #include <string>
 #include <vector>
-
 
 namespace {
 
@@ -50,20 +48,17 @@ Percentiles ComputeStats(std::vector<uint64_t> &samples_ns) {
 }
 
 void PrintRow(const char *label, const Percentiles &s, const char *budget) {
-  std::printf("%-44s | P50: %6.3f us | P99: %6.3f us | P99.9: %6.3f us | mean: %6.3f us | target: %s\n",
+  std::printf("%-46s | P50: %6.3f us | P99: %6.3f us | P99.9: %6.3f us | mean: %6.3f us | target: %s\n",
               label, s.p50_us, s.p99_us, s.p999_us, s.mean_us, budget);
 }
 
-void BenchIntraProcess() {
+void BenchIntraProcess(const char *label, const char *path,
+                       const umx::TopicConfig &cfg) {
   umx::NodeOptions opts{};
   opts.domain = "bench_inproc";
   umx::Node node(opts);
 
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.queue_depth = 16u;
-  qos.durability = umx::Durability::kVolatile;
-  const umx::Topic<SmallPod> kTopic("/bench/inproc", qos);
+  const umx::Topic<SmallPod> kTopic(path, cfg);
 
   auto pub = node.Advertise(kTopic);
   auto sub = node.Subscribe(kTopic);
@@ -76,7 +71,7 @@ void BenchIntraProcess() {
   for (int i = 0; i < kWarmup; ++i) {
     in.seq = static_cast<uint32_t>(i);
     (void)pub.Publish(in);
-    (void)sub.TryTake(&out);
+    (void)sub.TryRecv(&out);
   }
 
   std::vector<uint64_t> lat_ns;
@@ -85,21 +80,24 @@ void BenchIntraProcess() {
     in.seq = static_cast<uint32_t>(i);
     const uint64_t t0 = umx::pal::MonotonicTimeNs();
     (void)pub.Publish(in);
-    (void)sub.TryTake(&out);
+    (void)sub.TryRecv(&out);
     const uint64_t t1 = umx::pal::MonotonicTimeNs();
     lat_ns.push_back(t1 - t0);
   }
 
-  PrintRow("1. Intra-process InlineRing (32B Pub+Take)", ComputeStats(lat_ns),
-           "< 1.0 us");
+  PrintRow(label, ComputeStats(lat_ns), "< 1.0 us");
 }
-
 
 }  // namespace
 
 int main() {
-  std::printf("=== UMX v0.1 Latency Benchmark (WakeSupportsNativeWaitv=%s) ===\n",
-              umx::WakeSupportsNativeWaitv() ? "true" : "false");
-  BenchIntraProcess();
+  std::printf("=== UMX Latency Benchmark (WakeSupportsNativeWaitv=%s) ===\n",
+              umx::detail::WakeSupportsNativeWaitv() ? "true" : "false");
+  BenchIntraProcess("1. Broadcast (SlotPubSub 32B Pub+TryRecv)",
+                    "/bench/broadcast",
+                    umx::TopicConfig::Broadcast(16u, umx::History::kNone));
+  BenchIntraProcess("2. Stream    (MpmcRing   32B Pub+TryRecv)",
+                    "/bench/stream",
+                    umx::TopicConfig::Stream(16u, umx::History::kNone));
   return 0;
 }

@@ -8,6 +8,7 @@
  *   3. Mutex + RAII guards (explicit init/destroy for RTOS compatibility)
  *   4. Condition variable with monotonic nanosecond waits
  *   5. Pluggable memory allocator + alignment-safe helpers
+ *   6. WakeEvent: ISR / signal-handler safe, lock-free-to-signal wakeup
  *
  * Zero exceptions, zero RTTI, zero STL containers, zero <chrono>.
  */
@@ -21,7 +22,11 @@
 #include <new>
 #include <utility>
 
+#if defined(UMX_PAL_RTX5) && UMX_PAL_RTX5
+#include <umx_pal/pal_types_rtx5.h>
+#else
 #include <umx_pal/pal_types_posix.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define UMX_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -112,11 +117,36 @@ uint64_t CurrentThreadId() noexcept;
 
 using ThreadEntryFn = void (*)(void *ctx);
 
+#ifndef UMX_DISPATCHER_PRIORITY_DEFAULT
+#if defined(UMX_PAL_RTX5) && UMX_PAL_RTX5
+#define UMX_DISPATCHER_PRIORITY_DEFAULT 24 /* osPriorityNormal */
+#elif defined(UMX_PAL_FREERTOS) && UMX_PAL_FREERTOS
+#define UMX_DISPATCHER_PRIORITY_DEFAULT (configMAX_PRIORITIES / 2)
+#elif defined(__ZEPHYR__)
+#define UMX_DISPATCHER_PRIORITY_DEFAULT 5
+#elif defined(__NuttX__) || defined(UMX_RTOS_NUTTX)
+#define UMX_DISPATCHER_PRIORITY_DEFAULT 100
+#else
+#define UMX_DISPATCHER_PRIORITY_DEFAULT 0 /* explicit SCHED_OTHER */
+#endif
+#endif
+
+#ifndef UMX_DISPATCHER_STACK_BYTES_DEFAULT
+#if defined(UMX_PAL_RTX5) && UMX_PAL_RTX5
+#define UMX_DISPATCHER_STACK_BYTES_DEFAULT 2048u
+#elif UMX_SINGLE_CORE_MCU
+#define UMX_DISPATCHER_STACK_BYTES_DEFAULT 1536u
+#else
+#define UMX_DISPATCHER_STACK_BYTES_DEFAULT 0u
+#endif
+#endif
+
 struct ThreadOptions {
-  size_t stack_bytes{0u};    ///< 0 => OS / RTOS default stack size
-  void *stack_buf{nullptr};  ///< Optional caller-provided static stack buffer (RTOS)
-  int priority{0};           ///< 0 => default priority; >0 => RTOS/POSIX priority
-  const char *name{nullptr}; ///< Optional thread name (truncated to 15 chars)
+  size_t stack_bytes{0u};      ///< 0 => OS / RTOS default stack size
+  void *stack_buf{nullptr};    ///< Optional caller-provided static stack buffer (RTOS)
+  int priority{0};             ///< 0 => default priority; >0 => RTOS/POSIX priority
+  const char *name{nullptr};   ///< Optional thread name (truncated to 15 chars)
+  bool explicit_sched{false};  ///< true => apply explicit scheduling/priority (never inherit)
 };
 
 class Thread {
@@ -298,6 +328,49 @@ class CondVar {
 
  private:
   detail::NativeCondVarStorage storage_{};
+};
+
+// ============================================================================
+// WakeEvent (ISR / signal-handler safe wakeup primitive)
+// ============================================================================
+
+/// Coalescing binary wakeup event: many Signal() calls before a Wait() collapse
+/// into a single wakeup (edge semantics, like libuv `uv_async_send`).
+///
+/// `Signal()` may be called from ANY context - thread, RTOS ISR, or POSIX
+/// signal handler - and never blocks, never takes a mutex and never spins. The
+/// "am I in an interrupt?" decision is made INSIDE the implementation (RTX5:
+/// `osSemaphoreRelease` is ISR-callable; Zephyr `k_sem_give` / NuttX
+/// `nxsem_post` are ISR-safe; POSIX uses async-signal-safe `sem_post`), so
+/// callers never pick a `FromISR` variant. Wait*() are thread-context only and
+/// must be called by a single consumer at a time.
+class WakeEvent {
+ public:
+  WakeEvent() noexcept;
+  ~WakeEvent() noexcept;
+
+  WakeEvent(const WakeEvent &) = delete;
+  WakeEvent(WakeEvent &&) = delete;
+  WakeEvent &operator=(const WakeEvent &) = delete;
+  WakeEvent &operator=(WakeEvent &&) = delete;
+
+  /// Wake the (single) waiter; safe from thread, ISR and signal handler.
+  void Signal() noexcept;
+
+  /// Consume a pending wakeup without blocking. Returns true if one was pending.
+  bool TryWait() noexcept;
+
+  /// Block until a wakeup is pending, then consume it. Thread context only.
+  void Wait() noexcept;
+
+  /// Block up to `timeout_ns`. Returns false on timeout. Thread context only.
+  bool WaitForNs(uint64_t timeout_ns) noexcept;
+
+ private:
+  bool AcquireBlocking(uint64_t timeout_ns, bool forever) noexcept;
+
+  detail::NativeWakeStorage storage_{};
+  std::atomic<uint32_t> pending_{0u};  ///< 1 => a post is outstanding (coalescing)
 };
 
 // ============================================================================

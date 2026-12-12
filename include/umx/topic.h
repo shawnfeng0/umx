@@ -1,7 +1,7 @@
 /**
  * @file topic.h
- * Compile-time Topic<T>, TopicGroup<T>, BytesTopic, TypeHash<T>, and pluggable
- * Codec<T> contract declarations for UMX (C++14, zero heap, zero RTTI).
+ * Compile-time Topic<T>, TopicGroup<T>, BytesTopic, TopicConfig, BytesTopicConfig,
+ * TypeHash<T>, and pluggable Codec<T> declarations for UMX (zero heap, zero RTTI).
  */
 
 #pragma once
@@ -12,7 +12,6 @@
 
 #include <type_traits>
 
-#include <umx/region.h>
 #include <umx/type_traits.h>
 #include <umx/types.h>
 
@@ -110,7 +109,6 @@ constexpr uint32_t HashNormalizedPrettyName(uint32_t h,
   return Fnv1aMixStr(h, pretty + start, end - start);
 }
 
-// C++14 SFINAE helpers for optional `T::kSchemaVersion` and `T::kTypeName`.
 template <typename...>
 struct VoidT {
   using type = void;
@@ -165,32 +163,71 @@ constexpr uint32_t TypeHash() noexcept {
 }
 
 // ============================================================================
-// QoS Contracts
+// TopicConfig & BytesTopicConfig (De-DDS-ified Channel Configurations)
 // ============================================================================
 
-struct TopicQos {
+struct TopicConfig {
   uint32_t queue_depth{8u};
-  QueuePolicy policy{QueuePolicy::kAuto};
-  OverflowPolicy overflow{OverflowPolicy::kOverwriteOldest};
-  Durability durability{Durability::kTransientLocal};
-  Scope scope{Scope::kMachine};
-  Encoding encoding{Encoding::kRawPod};
-  RetentionPolicy retention{RetentionPolicy::kDefault};
+  TopicMode mode{TopicMode::kBroadcast};
+  History history{History::kDefault};
+  Scope scope{Scope::kProcess};
   bool enable_meta{false};
+
+  /// 2-slot double-buffered latest-value channel (Rust `tokio::sync::watch` style).
+  static constexpr TopicConfig Watch() noexcept {
+    return TopicConfig{2u, TopicMode::kBroadcast, History::kLatest,
+                       Scope::kProcess, false};
+  }
+
+  /// Lock-free 0-spin overwrite broadcast ring (`SlotPubSubRingCore`).
+  static constexpr TopicConfig Broadcast(
+      uint32_t depth = 8u, History hist = History::kLatest) noexcept {
+    return TopicConfig{depth, TopicMode::kBroadcast, hist,
+                       Scope::kProcess, false};
+  }
+
+  /// Multi-cursor stream supporting mixed `kOverwrite`/`kBackpressure` & groups.
+  static constexpr TopicConfig Stream(
+      uint32_t depth = 8u, History hist = History::kLatest) noexcept {
+    return TopicConfig{depth, TopicMode::kStream, hist,
+                       Scope::kProcess, false};
+  }
+
+  /// Strict lossless bounded queue with 0-subscriber retention & backpressure.
+  static constexpr TopicConfig Queue(uint32_t depth = 8u) noexcept {
+    return TopicConfig{depth, TopicMode::kQueue, History::kAll,
+                       Scope::kProcess, false};
+  }
 };
 
-struct BytesTopicQos {
-  uint32_t queue_depth{8u};
+struct BytesTopicConfig {
   size_t arena_bytes{65536u};
   uint32_t payload_align{64u};
   uint32_t max_payload_size{0u};
-  QueuePolicy policy{QueuePolicy::kAuto};
-  OverflowPolicy overflow{OverflowPolicy::kOverwriteOldest};
-  Durability durability{Durability::kTransientLocal};
-  Scope scope{Scope::kMachine};
-  Encoding encoding{Encoding::kRawBytes};
-  RetentionPolicy retention{RetentionPolicy::kDefault};
+  TopicMode mode{TopicMode::kBroadcast};
+  History history{History::kDefault};
+  Scope scope{Scope::kProcess};
   bool enable_meta{false};
+
+  static constexpr BytesTopicConfig Broadcast(
+      size_t arena = 65536u, uint32_t align = 64u,
+      History hist = History::kLatest) noexcept {
+    return BytesTopicConfig{arena, align, 0u, TopicMode::kBroadcast, hist,
+                            Scope::kProcess, false};
+  }
+
+  static constexpr BytesTopicConfig Stream(
+      size_t arena = 65536u, uint32_t align = 64u,
+      History hist = History::kLatest) noexcept {
+    return BytesTopicConfig{arena, align, 0u, TopicMode::kStream, hist,
+                            Scope::kProcess, false};
+  }
+
+  static constexpr BytesTopicConfig Queue(
+      size_t arena = 65536u, uint32_t align = 64u) noexcept {
+    return BytesTopicConfig{arena, align, 0u, TopicMode::kQueue,
+                            History::kAll, Scope::kProcess, false};
+  }
 };
 
 // ============================================================================
@@ -270,23 +307,45 @@ struct Topic {
   using MessageType = T;
 
   const char *path;
-  TopicQos qos;
+  TopicConfig config;
   uint32_t type_hash;
 
-  constexpr explicit Topic(const char *p, TopicQos q = TopicQos{},
+  constexpr explicit Topic(const char *p, TopicConfig cfg = TopicConfig{},
                            uint32_t hash = TypeHash<T>()) noexcept
-      : path(p), qos(q), type_hash(hash) {}
+      : path(p), config(cfg), type_hash(hash) {}
 };
 
+/// Stack-bound concrete sub-topic produced by `TopicGroup<T>::operator[]`.
+/// Inherits from `Topic<T>` so all `const Topic<T>&` APIs accept `group[i]`
+/// directly via standard C++ template deduction with zero overload duplication.
 template <typename T>
-struct BoundTopic {
-  using MessageType = T;
+struct BoundTopic : Topic<T> {
+  TopicPath path_buf;
 
-  TopicPath path;
-  TopicQos qos;
-  uint32_t type_hash;
+  BoundTopic(const TopicPath &p, const TopicConfig &cfg,
+             uint32_t hash) noexcept
+      : Topic<T>(nullptr, cfg, hash), path_buf(p) {
+    this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
+  }
 
-  const char *c_str() const noexcept { return path.c_str(); }
+  BoundTopic(const BoundTopic &other) noexcept
+      : Topic<T>(nullptr, other.config, other.type_hash),
+        path_buf(other.path_buf) {
+    this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
+  }
+
+  BoundTopic &operator=(const BoundTopic &other) noexcept {
+    if (this != &other) {
+      this->config = other.config;
+      this->type_hash = other.type_hash;
+      path_buf = other.path_buf;
+      this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
+    }
+    return *this;
+  }
+
+  const char *c_str() const noexcept { return path_buf.c_str(); }
+  bool valid() const noexcept { return path_buf.valid(); }
 };
 
 namespace detail {
@@ -322,12 +381,13 @@ struct TopicGroup {
   using MessageType = T;
 
   const char *prefix;
-  TopicQos qos;
+  TopicConfig config;
   uint32_t type_hash;
 
-  constexpr explicit TopicGroup(const char *pfx, TopicQos q = TopicQos{},
+  constexpr explicit TopicGroup(const char *pfx,
+                                TopicConfig cfg = TopicConfig{},
                                 uint32_t hash = TypeHash<T>()) noexcept
-      : prefix(pfx), qos(q), type_hash(hash) {}
+      : prefix(pfx), config(cfg), type_hash(hash) {}
 
   template <typename Int,
             typename std::enable_if<std::is_integral<Int>::value &&
@@ -336,13 +396,15 @@ struct TopicGroup {
   BoundTopic<T> operator[](Int index) const noexcept {
     uint32_t idx = 0u;
     if (!detail::ToTopicIndex(index, &idx)) {
-      return BoundTopic<T>{TopicPath{}, qos, type_hash};
+      return BoundTopic<T>(TopicPath{}, config, type_hash);
     }
-    return BoundTopic<T>{TopicPath::MakeFromIndex(prefix, idx), qos, type_hash};
+    return BoundTopic<T>(TopicPath::MakeFromIndex(prefix, idx), config,
+                         type_hash);
   }
 
   BoundTopic<T> operator[](const char *key) const noexcept {
-    return BoundTopic<T>{TopicPath::MakeFromKey(prefix, key), qos, type_hash};
+    return BoundTopic<T>(TopicPath::MakeFromKey(prefix, key), config,
+                         type_hash);
   }
 };
 
@@ -352,32 +414,53 @@ struct TopicGroup {
 
 struct BytesTopic {
   const char *path;
-  BytesTopicQos qos;
+  BytesTopicConfig config;
   uint32_t type_hash;
 
-  constexpr explicit BytesTopic(const char *p,
-                                BytesTopicQos q = BytesTopicQos{},
-                                uint32_t hash = 0u) noexcept
-      : path(p), qos(q), type_hash(hash) {}
+  constexpr explicit BytesTopic(
+      const char *p, BytesTopicConfig cfg = BytesTopicConfig{},
+      uint32_t hash = 0u) noexcept
+      : path(p), config(cfg), type_hash(hash) {}
 };
 
-struct BoundBytesTopic {
-  TopicPath path;
-  BytesTopicQos qos;
-  uint32_t type_hash;
+struct BoundBytesTopic : BytesTopic {
+  TopicPath path_buf;
 
-  const char *c_str() const noexcept { return path.c_str(); }
+  BoundBytesTopic(const TopicPath &p, const BytesTopicConfig &cfg,
+                  uint32_t hash) noexcept
+      : BytesTopic(nullptr, cfg, hash), path_buf(p) {
+    this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
+  }
+
+  BoundBytesTopic(const BoundBytesTopic &other) noexcept
+      : BytesTopic(nullptr, other.config, other.type_hash),
+        path_buf(other.path_buf) {
+    this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
+  }
+
+  BoundBytesTopic &operator=(const BoundBytesTopic &other) noexcept {
+    if (this != &other) {
+      this->config = other.config;
+      this->type_hash = other.type_hash;
+      path_buf = other.path_buf;
+      this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
+    }
+    return *this;
+  }
+
+  const char *c_str() const noexcept { return path_buf.c_str(); }
+  bool valid() const noexcept { return path_buf.valid(); }
 };
 
 struct BytesTopicGroup {
   const char *prefix;
-  BytesTopicQos qos;
+  BytesTopicConfig config;
   uint32_t type_hash;
 
-  constexpr explicit BytesTopicGroup(const char *pfx,
-                                     BytesTopicQos q = BytesTopicQos{},
-                                     uint32_t hash = 0u) noexcept
-      : prefix(pfx), qos(q), type_hash(hash) {}
+  constexpr explicit BytesTopicGroup(
+      const char *pfx, BytesTopicConfig cfg = BytesTopicConfig{},
+      uint32_t hash = 0u) noexcept
+      : prefix(pfx), config(cfg), type_hash(hash) {}
 
   template <typename Int,
             typename std::enable_if<std::is_integral<Int>::value &&
@@ -386,14 +469,15 @@ struct BytesTopicGroup {
   BoundBytesTopic operator[](Int index) const noexcept {
     uint32_t idx = 0u;
     if (!detail::ToTopicIndex(index, &idx)) {
-      return BoundBytesTopic{TopicPath{}, qos, type_hash};
+      return BoundBytesTopic(TopicPath{}, config, type_hash);
     }
-    return BoundBytesTopic{TopicPath::MakeFromIndex(prefix, idx), qos,
-                           type_hash};
+    return BoundBytesTopic(TopicPath::MakeFromIndex(prefix, idx), config,
+                           type_hash);
   }
 
   BoundBytesTopic operator[](const char *key) const noexcept {
-    return BoundBytesTopic{TopicPath::MakeFromKey(prefix, key), qos, type_hash};
+    return BoundBytesTopic(TopicPath::MakeFromKey(prefix, key), config,
+                           type_hash);
   }
 };
 
@@ -402,7 +486,7 @@ struct BytesTopicGroup {
 // ============================================================================
 
 /// Specialize `umx::Codec<MyType>` for zero-extra-copy in-place encoding over
-/// `BytesPublisher::PublishEncoded<MyType>` and `BytesSubscriber::TryTakeDecoded<MyType>`.
+/// `BytesPublisher::PublishEncoded<MyType>` and `BytesSubscriber::TryRecvDecoded<MyType>`.
 /// Required static members in user specialization:
 ///   - static constexpr Encoding kEncoding = ...;
 ///   - static constexpr uint32_t kTypeHash = ...;

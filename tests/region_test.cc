@@ -1,4 +1,4 @@
-#include <umx/region.h>
+#include "core/region.h"
 #include <umx/types.h>
 
 #include <gtest/gtest.h>
@@ -18,9 +18,10 @@ UMX_ASSERT_WIRE_POD(WireImu, 24);
 }  // namespace
 
 TEST(UmxRegionTest, ErrorStringsAndLogHook) {
-  EXPECT_STREQ(umx_strerror(UMX_OK), "OK");
-  EXPECT_NE(umx_strerror(UMX_ERR_TYPE_MISMATCH), nullptr);
-  EXPECT_NE(umx_strerror(static_cast<umx_err>(-999)), nullptr);
+  ASSERT_STREQ(umx_strerror(UMX_OK), "OK");
+  ASSERT_NE(umx_strerror(UMX_ERR_TYPE_MISMATCH), nullptr);
+  ASSERT_NE(umx_strerror(UMX_ERR_MODE_MISMATCH), nullptr);
+  ASSERT_NE(umx_strerror(static_cast<umx_err>(-999)), nullptr);
 
   struct Capture {
     int calls{0};
@@ -38,45 +39,38 @@ TEST(UmxRegionTest, ErrorStringsAndLogHook) {
       &cap);
 
   umx::detail::Log(UMX_LOG_WARN, "test-warn");
-  EXPECT_EQ(cap.calls, 1);
-  EXPECT_EQ(cap.last_level, UMX_LOG_WARN);
-  EXPECT_EQ(cap.last_msg, "test-warn");
+  ASSERT_EQ(cap.calls, 1);
+  ASSERT_EQ(cap.last_level, UMX_LOG_WARN);
+  ASSERT_EQ(cap.last_msg, "test-warn");
 
   umx_set_log_hook(nullptr, nullptr);
   umx::detail::Log(UMX_LOG_ERROR, "silenced");
-  EXPECT_EQ(cap.calls, 1);
+  ASSERT_EQ(cap.calls, 1);
 }
 
-TEST(UmxRegionTest, TopicAndDomainValidationAndBijectiveEncoding) {
-  EXPECT_TRUE(umx::ValidateTopicName("/sensor/imu/0"));
-  EXPECT_TRUE(umx::ValidateTopicName("/@rpc/ctrl/req"));
-  EXPECT_TRUE(umx::ValidateTopicName("/a"));
+TEST(UmxRegionTest, TopicAndDomainValidation) {
+  ASSERT_TRUE(umx::ValidateTopicName("/sensor/imu/0"));
+  ASSERT_TRUE(umx::ValidateTopicName("/@rpc/ctrl/req"));
+  ASSERT_TRUE(umx::ValidateTopicName("/a"));
 
   // Reject path traversal, missing leading slash, trailing slash, tilde, empty segments.
-  EXPECT_FALSE(umx::ValidateTopicName(nullptr));
-  EXPECT_FALSE(umx::ValidateTopicName(""));
-  EXPECT_FALSE(umx::ValidateTopicName("/"));
-  EXPECT_FALSE(umx::ValidateTopicName("sensor/imu"));
-  EXPECT_FALSE(umx::ValidateTopicName("/sensor/imu/"));
-  EXPECT_FALSE(umx::ValidateTopicName("/sensor//imu"));
-  EXPECT_FALSE(umx::ValidateTopicName("/sensor/../imu"));
-  EXPECT_FALSE(umx::ValidateTopicName("/.."));
-  EXPECT_FALSE(umx::ValidateTopicName("/."));
-  EXPECT_FALSE(umx::ValidateTopicName("/sensor/im~u"));
-  EXPECT_FALSE(umx::ValidateTopicName("/sensor/imu name"));
+  ASSERT_FALSE(umx::ValidateTopicName(nullptr));
+  ASSERT_FALSE(umx::ValidateTopicName(""));
+  ASSERT_FALSE(umx::ValidateTopicName("/"));
+  ASSERT_FALSE(umx::ValidateTopicName("sensor/imu"));
+  ASSERT_FALSE(umx::ValidateTopicName("/sensor/imu/"));
+  ASSERT_FALSE(umx::ValidateTopicName("/sensor//imu"));
+  ASSERT_FALSE(umx::ValidateTopicName("/sensor/../imu"));
+  ASSERT_FALSE(umx::ValidateTopicName("/.."));
+  ASSERT_FALSE(umx::ValidateTopicName("/."));
+  ASSERT_FALSE(umx::ValidateTopicName("/sensor/im~u"));
+  ASSERT_FALSE(umx::ValidateTopicName("/sensor/imu name"));
 
-  EXPECT_TRUE(umx::ValidateDomainName("default"));
-  EXPECT_TRUE(umx::ValidateDomainName("robot_01-sim"));
-  EXPECT_FALSE(umx::ValidateDomainName(""));
-  EXPECT_FALSE(umx::ValidateDomainName("../escape"));
-  EXPECT_FALSE(umx::ValidateDomainName("a/b"));
-
-  char encoded[128]{};
-  char decoded[128]{};
-  ASSERT_TRUE(umx::EncodeTopicFilename("/@rpc/ctrl/set_gain/req", encoded, sizeof(encoded)));
-  EXPECT_STREQ(encoded, "@rpc~ctrl~set_gain~req.shm");
-  ASSERT_TRUE(umx::DecodeTopicFilename(encoded, decoded, sizeof(decoded)));
-  EXPECT_STREQ(decoded, "/@rpc/ctrl/set_gain/req");
+  ASSERT_TRUE(umx::ValidateDomainName("default"));
+  ASSERT_TRUE(umx::ValidateDomainName("robot_01-sim"));
+  ASSERT_FALSE(umx::ValidateDomainName(""));
+  ASSERT_FALSE(umx::ValidateDomainName("../escape"));
+  ASSERT_FALSE(umx::ValidateDomainName("a/b"));
 }
 
 TEST(UmxRegionTest, StaticRegionAndHeapRegionAlignmentAndMove) {

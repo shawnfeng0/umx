@@ -30,21 +30,16 @@ int main() {
   constexpr uint32_t kPcmBytes = 640u;  // 20ms @ 16kHz 16-bit mono
   constexpr uint32_t kFrames = 60u;
 
-  umx::BytesTopicQos qos{};
-  qos.arena_bytes = 128u * 1024u;
-  qos.queue_depth = 32u;
-  qos.policy = umx::QueuePolicy::kReliable;
-  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  qos.scope = umx::Scope::kProcess;
-  qos.enable_meta = true;
+  umx::BytesTopicConfig cfg = umx::BytesTopicConfig::Stream(128u * 1024u);
+  cfg.enable_meta = true;
 
-  umx::BytesTopic mic("/example/audio/mic", qos);
+  umx::BytesTopic mic("/example/audio/mic", cfg);
   auto pub = node.AdvertiseBytes(mic);
-  auto sub_denoise = node.SubscribeBytes(mic, umx::ConsumePolicy::kSequential);
-  auto sub_record = node.SubscribeBytes(mic, umx::ConsumePolicy::kSequential);
-  auto sub_translate = node.SubscribeBytes(mic, umx::ConsumePolicy::kSequential);
-  auto sub_call = node.SubscribeBytes(mic, umx::ConsumePolicy::kLatest);
-  auto sub_debug = node.SubscribeBytes(mic, umx::ConsumePolicy::kSequential);
+  auto sub_denoise = node.SubscribeBytes(mic);
+  auto sub_record = node.SubscribeBytes(mic);
+  auto sub_translate = node.SubscribeBytes(mic);
+  auto sub_call = node.SubscribeBytes(mic);
+  auto sub_debug = node.SubscribeBytes(mic);
   if (!pub || !sub_denoise || !sub_record || !sub_translate || !sub_call ||
       !sub_debug) {
     return 1;
@@ -55,11 +50,13 @@ int main() {
   std::atomic<uint32_t> c_denoise{0}, c_record{0}, c_translate{0}, c_call{0},
       c_debug{0};
 
-  auto fast_loop = [&](umx::BytesSubscriber &s, std::atomic<uint32_t> &cnt) {
+  auto fast_loop = [&](umx::BytesSubscriber &s, std::atomic<uint32_t> &cnt,
+                       bool latest_only) {
     ready.fetch_add(1u, std::memory_order_release);
     while (!stop.load(std::memory_order_acquire) || s.HasData()) {
       umx::BytesView v;
-      if (s.TryTakeView(&v) == UMX_OK) {
+      const umx_err rc = latest_only ? s.TryRecvLatest(&v) : s.TryRecv(&v);
+      if (rc == UMX_OK) {
         cnt.fetch_add(1u, std::memory_order_relaxed);
       } else {
         s.WaitForData(2'000'000LL);
@@ -67,13 +64,13 @@ int main() {
     }
   };
 
-  std::thread t1(fast_loop, std::ref(sub_denoise), std::ref(c_denoise));
-  std::thread t2(fast_loop, std::ref(sub_record), std::ref(c_record));
+  std::thread t1(fast_loop, std::ref(sub_denoise), std::ref(c_denoise), false);
+  std::thread t2(fast_loop, std::ref(sub_record), std::ref(c_record), false);
   std::thread t3([&] {
     ready.fetch_add(1u, std::memory_order_release);
     while (!stop.load(std::memory_order_acquire)) {
       umx::BytesView v;
-      if (sub_translate.TryTakeView(&v) == UMX_OK) {
+      if (sub_translate.TryRecv(&v) == UMX_OK) {
         c_translate.fetch_add(1u, std::memory_order_relaxed);
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
       } else {
@@ -81,19 +78,21 @@ int main() {
       }
     }
   });
-  std::thread t4(fast_loop, std::ref(sub_call), std::ref(c_call));
+  std::thread t4(fast_loop, std::ref(sub_call), std::ref(c_call), true);
   std::thread t5([&] {
     ready.fetch_add(1u, std::memory_order_release);
     bool stalled_once = false;
     while (!stop.load(std::memory_order_acquire)) {
       umx::BytesView v;
-      if (sub_debug.TryTakeView(&v) == UMX_OK) {
+      const umx_err rc =
+          stalled_once ? sub_debug.TryRecvLatest(&v) : sub_debug.TryRecv(&v);
+      if (rc == UMX_OK) {
         const uint32_t n = c_debug.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (!stalled_once && n == 3u) {
           v.Release();
           std::this_thread::sleep_for(std::chrono::milliseconds(15));
           sub_debug.Close();
-          sub_debug = node.SubscribeBytes(mic, umx::ConsumePolicy::kLatest);
+          sub_debug = node.SubscribeBytes(mic);
           stalled_once = true;
         }
       } else {
@@ -105,7 +104,7 @@ int main() {
   while (ready.load(std::memory_order_acquire) < 5u) umx::pal::ThreadYield();
 
   for (uint32_t f = 1u; f <= kFrames; ++f) {
-    auto loan = pub.LoanBytes(kPcmBytes);
+    auto loan = pub.Loan(kPcmBytes);
     if (!loan) return 2;
     std::memset(loan.bytes(), static_cast<int>(f & 0xFFu), kPcmBytes);
     loan.Send(kPcmBytes, umx::pal::MonotonicTimeNs());

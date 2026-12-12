@@ -80,11 +80,11 @@ TEST(UmxV02Step2Test, SpscByteRingShrinkOnCommitAndConcurrentStress) {
     w.data[0] = 0xAAu;
     w.data[1] = 0xBBu;
     ring.Commit(w, 2u);
-    EXPECT_EQ(ring.ReadableBytes(), 2u);
+    ASSERT_EQ(ring.ReadableBytes(), 2u);
     uint8_t out[2]{};
     ASSERT_EQ(ring.Read(out, 2u), 2u);
-    EXPECT_EQ(out[0], 0xAAu);
-    EXPECT_EQ(out[1], 0xBBu);
+    ASSERT_EQ(out[0], 0xAAu);
+    ASSERT_EQ(out[1], 0xBBu);
   }
 
   constexpr uint32_t kTotalBytes = 100000u;
@@ -131,7 +131,7 @@ TEST(UmxV02Step2Test, SpscByteRingShrinkOnCommitAndConcurrentStress) {
     recvd += n;
   }
   prod.join();
-  EXPECT_TRUE(ring.Empty());
+  ASSERT_TRUE(ring.Empty());
 }
 
 TEST(UmxV02Step2Test, PalCondVarHugeDeadlineDoesNotOverflow) {
@@ -158,293 +158,252 @@ TEST(UmxV02Step2Test, PalCondVarHugeDeadlineDoesNotOverflow) {
     waiting = true;
     cv.NotifyOne();
     // UINT64_MAX deadline must be clamped into safe slices without time_t overflow.
-    EXPECT_TRUE(cv.WaitUntilNs(mu, UINT64_MAX, [&] { return ready; }));
+    ASSERT_TRUE(cv.WaitUntilNs(mu, UINT64_MAX, [&] { return ready; }));
   }
   t.join();
 }
 
 // ============================================================================
-// 2. Same-Topic Mixed kStrict + kBestEffort (InlineRing & ZeroCopyRing)
+// 2. Same-Topic Mixed kBackpressure + kOverwrite (TopicMode::kStream)
 // ============================================================================
 
-TEST(UmxV02Step2Test, InlineSameTopicMixedStrictAndBestEffort) {
+TEST(UmxV02Step2Test, StreamSameTopicMixedBackpressureAndOverwrite) {
   umx::NodeOptions nopts{};
   const std::string dom = UniqueDomain("mixed_inline");
   nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  umx::TopicQos qos{};
-  qos.queue_depth = 4u;
-  qos.policy = umx::QueuePolicy::kReliable;
-  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  qos.durability = umx::Durability::kVolatile;
-  qos.scope = umx::Scope::kProcess;
-
-  auto pub = node.Advertise<KafkaMsg>("/mixed/events", qos);
+  const auto cfg = umx::TopicConfig::Stream(4u, umx::History::kNone);
+  auto pub = node.Advertise<KafkaMsg>("/mixed/events", cfg);
   ASSERT_TRUE(pub.valid());
 
-  // Sub 1: kBestEffort (stalls forever — must NEVER stall publisher!)
+  // Sub 1: kOverwrite (stalls forever — must NEVER stall publisher!)
   umx::SubscribeOptions be_opts{};
-  be_opts.delivery = umx::DeliveryMode::kBestEffort;
-  be_opts.start_pos = umx::StartPosition::kFromCurrent;
-  auto sub_be = node.Subscribe<KafkaMsg>("/mixed/events", qos, be_opts);
+  be_opts.overflow = umx::OverflowMode::kOverwrite;
+  be_opts.history = umx::History::kNone;
+  auto sub_be = node.Subscribe<KafkaMsg>("/mixed/events", cfg, be_opts);
   ASSERT_TRUE(sub_be.valid());
-  EXPECT_FALSE(sub_be.is_strict());
+  ASSERT_FALSE(sub_be.has_backpressure());
 
-  // Sub 2: kStrict (must receive EVERY message from subscribe point onward!)
-  umx::SubscribeOptions strict_opts{};
-  strict_opts.delivery = umx::DeliveryMode::kStrict;
-  strict_opts.start_pos = umx::StartPosition::kFromCurrent;
-  auto sub_strict = node.Subscribe<KafkaMsg>("/mixed/events", qos, strict_opts);
-  ASSERT_TRUE(sub_strict.valid());
-  EXPECT_TRUE(sub_strict.is_strict());
+  // Sub 2: kBackpressure (must receive EVERY message from subscribe point onward!)
+  umx::SubscribeOptions bp_opts{};
+  bp_opts.overflow = umx::OverflowMode::kBackpressure;
+  bp_opts.history = umx::History::kNone;
+  auto sub_bp = node.Subscribe<KafkaMsg>("/mixed/events", cfg, bp_opts);
+  ASSERT_TRUE(sub_bp.valid());
+  ASSERT_TRUE(sub_bp.has_backpressure());
 
-  // Strict + kLatest is rejected as invalid contract.
+  // Invalid overflow enum value is rejected with UMX_ERR_INVALID.
   umx::SubscribeOptions bad_opts{};
-  bad_opts.delivery = umx::DeliveryMode::kStrict;
-  bad_opts.consume = umx::ConsumePolicy::kLatest;
-  auto bad_sub = node.Subscribe<KafkaMsg>("/mixed/events", qos, bad_opts);
-  EXPECT_FALSE(bad_sub.valid());
-  EXPECT_EQ(bad_sub.error(), UMX_ERR_INVALID);
+  bad_opts.overflow = static_cast<umx::OverflowMode>(99);
+  auto bad_sub = node.Subscribe<KafkaMsg>("/mixed/events", cfg, bad_opts);
+  ASSERT_FALSE(bad_sub.valid());
+  ASSERT_EQ(bad_sub.error(), UMX_ERR_INVALID);
 
-  // Fill queue_depth=4: 0..3 succeed, 4 hits UMX_ERR_FULL because sub_strict hasn't read!
+  // Fill queue_depth=4: 0..3 succeed, 4 hits UMX_ERR_FULL because sub_bp hasn't read!
   for (uint32_t i = 0; i < 4u; ++i) {
-    EXPECT_EQ(pub.Publish(KafkaMsg{i, i * 10u}), UMX_OK);
+    ASSERT_EQ(pub.Publish(KafkaMsg{i, i * 10u}), UMX_OK);
   }
-  EXPECT_EQ(pub.Publish(KafkaMsg{4u, 40u}), UMX_ERR_FULL);
+  ASSERT_EQ(pub.Publish(KafkaMsg{4u, 40u}), UMX_ERR_FULL);
 
-  // Drain sub_strict while sub_be stays completely stalled -> publisher flows freely!
+  // Drain sub_bp while sub_be stays completely stalled -> publisher flows freely!
   for (uint32_t i = 0; i < 20u; ++i) {
     KafkaMsg m{};
-    ASSERT_EQ(sub_strict.TryTake(&m), UMX_OK);
-    EXPECT_EQ(m.seq_val, i);
-    EXPECT_EQ(m.payload, i * 10u);
+    ASSERT_EQ(sub_bp.TryRecv(&m), UMX_OK);
+    ASSERT_EQ(m.seq_val, i);
+    ASSERT_EQ(m.payload, i * 10u);
     if (i + 4u < 20u) {
-      EXPECT_EQ(pub.Publish(KafkaMsg{i + 4u, (i + 4u) * 10u}), UMX_OK);
+      ASSERT_EQ(pub.Publish(KafkaMsg{i + 4u, (i + 4u) * 10u}), UMX_OK);
     }
   }
-  EXPECT_EQ(sub_strict.dropped_count(), 0u);
+  ASSERT_EQ(sub_bp.dropped_count(), 0u);
 
   // Now stalled sub_be wakes up: skips old overwritten messages, counts drops accurately.
   KafkaMsg be_msg{};
-  ASSERT_EQ(sub_be.TryTake(&be_msg), UMX_OK);
-  EXPECT_EQ(be_msg.seq_val, 16u);
-  EXPECT_EQ(sub_be.dropped_count(), 16u);
+  ASSERT_EQ(sub_be.TryRecv(&be_msg), UMX_OK);
+  ASSERT_EQ(be_msg.seq_val, 16u);
+  ASSERT_EQ(sub_be.dropped_count(), 16u);
 
-  // Close sub_strict -> topic reverts immediately to wait-free kOverwriteOldest!
-  sub_strict.Close();
+  // Close sub_bp -> topic reverts immediately to wait-free overwrite!
+  sub_bp.Close();
   for (uint32_t i = 20u; i < 50u; ++i) {
-    EXPECT_EQ(pub.Publish(KafkaMsg{i, i * 10u}), UMX_OK);
+    ASSERT_EQ(pub.Publish(KafkaMsg{i, i * 10u}), UMX_OK);
   }
 }
 
-TEST(UmxV02Step2Test, InlineRejectNewWithBestEffortDebugMonitor) {
+TEST(UmxV02Step2Test, StreamBackpressureHandlerWithLossyDebugMonitor) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueDomain("rj_debug");
+  const std::string dom = UniqueDomain("stream_dbg");
   nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
-  umx::TopicQos qos{};
-  qos.queue_depth = 4u;
-  qos.overflow = umx::OverflowPolicy::kRejectNew;
-  qos.durability = umx::Durability::kTransientLocal;
-  qos.scope = umx::Scope::kProcess;
-
-  auto pub = node.Advertise<KafkaMsg>("/cmd/arm", qos);
+  const auto cfg = umx::TopicConfig::Stream(4u, umx::History::kAll);
+  auto pub = node.Advertise<KafkaMsg>("/cmd/arm", cfg);
   ASSERT_TRUE(pub.valid());
 
-  // Debug monitor attaches as kBestEffort on a kRejectNew topic.
-  umx::SubscribeOptions dbg_opts{};
-  dbg_opts.delivery = umx::DeliveryMode::kBestEffort;
-  auto dbg = node.Subscribe<KafkaMsg>("/cmd/arm", qos, dbg_opts);
-  ASSERT_TRUE(dbg.valid());
-  EXPECT_FALSE(dbg.is_strict());
-
-  // Publish 4 commands before real handler joins.
-  for (uint32_t i = 0; i < 4u; ++i) {
-    EXPECT_EQ(pub.Publish(KafkaMsg{i, i}), UMX_OK);
-  }
-  EXPECT_EQ(pub.Publish(KafkaMsg{4u, 4u}), UMX_ERR_FULL);
-
-  // Debug monitor peeks all 4 commands — must NOT advance RejectNew floor_seq!
-  for (uint32_t i = 0; i < 4u; ++i) {
-    KafkaMsg m{};
-    ASSERT_EQ(dbg.TryTake(&m), UMX_OK);
-    EXPECT_EQ(m.seq_val, i);
-  }
-  EXPECT_EQ(pub.Publish(KafkaMsg{4u, 4u}), UMX_ERR_FULL);
-
-  // Real handler joins (kAuto -> kStrict on kRejectNew) and receives all 4 commands!
-  auto handler = node.Subscribe<KafkaMsg>("/cmd/arm", qos);
+  // Handler attaches with kBackpressure; debug monitor attaches with kOverwrite.
+  umx::SubscribeOptions bp_opts{};
+  bp_opts.overflow = umx::OverflowMode::kBackpressure;
+  auto handler = node.Subscribe<KafkaMsg>("/cmd/arm", cfg, bp_opts);
   ASSERT_TRUE(handler.valid());
-  EXPECT_TRUE(handler.is_strict());
+  ASSERT_TRUE(handler.has_backpressure());
+
+  umx::SubscribeOptions dbg_opts{};
+  dbg_opts.overflow = umx::OverflowMode::kOverwrite;
+  auto dbg = node.Subscribe<KafkaMsg>("/cmd/arm", cfg, dbg_opts);
+  ASSERT_TRUE(dbg.valid());
+  ASSERT_FALSE(dbg.has_backpressure());
+
+  for (uint32_t i = 0; i < 4u; ++i) {
+    ASSERT_EQ(pub.Publish(KafkaMsg{i, i}), UMX_OK);
+  }
+  ASSERT_EQ(pub.Publish(KafkaMsg{4u, 4u}), UMX_ERR_FULL);
+
+  // Debug monitor drains all 4 commands — must NOT release handler's backpressure!
   for (uint32_t i = 0; i < 4u; ++i) {
     KafkaMsg m{};
-    ASSERT_EQ(handler.TryTake(&m), UMX_OK);
-    EXPECT_EQ(m.seq_val, i);
+    ASSERT_EQ(dbg.TryRecv(&m), UMX_OK);
+    ASSERT_EQ(m.seq_val, i);
+  }
+  ASSERT_EQ(pub.Publish(KafkaMsg{4u, 4u}), UMX_ERR_FULL);
+
+  // Handler drains all 4 commands -> frees ring slots!
+  for (uint32_t i = 0; i < 4u; ++i) {
+    KafkaMsg m{};
+    ASSERT_EQ(handler.TryRecv(&m), UMX_OK);
+    ASSERT_EQ(m.seq_val, i);
   }
 
   // Now debug monitor stalls while handler keeps processing 10 more commands -> 0 stalls!
   for (uint32_t i = 4u; i < 14u; ++i) {
     ASSERT_EQ(pub.Publish(KafkaMsg{i, i}), UMX_OK);
     KafkaMsg m{};
-    ASSERT_EQ(handler.TryTake(&m), UMX_OK);
-    EXPECT_EQ(m.seq_val, i);
+    ASSERT_EQ(handler.TryRecv(&m), UMX_OK);
+    ASSERT_EQ(m.seq_val, i);
   }
-  EXPECT_EQ(handler.dropped_count(), 0u);
+  ASSERT_EQ(handler.dropped_count(), 0u);
 }
 
-TEST(UmxV02Step2Test, ZeroCopySameTopicMixedStrictAndBestEffort) {
+TEST(UmxV02Step2Test, BytesStreamSameTopicMixedBackpressureAndOverwrite) {
   umx::NodeOptions nopts{};
   const std::string dom = UniqueDomain("mixed_zc");
   nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
-  umx::BytesTopicQos qos{};
-  qos.queue_depth = 4u;
-  qos.arena_bytes = 512u;  // 4 x 128B (64B header + 64B aligned payload)
-  qos.policy = umx::QueuePolicy::kReliable;
-  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  qos.durability = umx::Durability::kVolatile;
-  qos.scope = umx::Scope::kProcess;
-
-  auto pub = node.AdvertiseBytes("/mixed/zc", qos);
+  // 512B arena with 64B alignment -> 4 x 128B frames (64B header + 64B aligned payload)
+  const auto cfg = umx::BytesTopicConfig::Stream(512u, 64u, umx::History::kNone);
+  auto pub = node.AdvertiseBytes("/mixed/zc", cfg);
   ASSERT_TRUE(pub.valid());
 
   umx::SubscribeOptions be_opts{};
-  be_opts.delivery = umx::DeliveryMode::kBestEffort;
-  be_opts.start_pos = umx::StartPosition::kFromCurrent;
-  auto sub_be = node.SubscribeBytes("/mixed/zc", qos, 0u, be_opts);
+  be_opts.overflow = umx::OverflowMode::kOverwrite;
+  be_opts.history = umx::History::kNone;
+  auto sub_be = node.SubscribeBytes("/mixed/zc", cfg, 0u, be_opts);
 
-  umx::SubscribeOptions strict_opts{};
-  strict_opts.delivery = umx::DeliveryMode::kStrict;
-  strict_opts.start_pos = umx::StartPosition::kFromCurrent;
-  auto sub_strict = node.SubscribeBytes("/mixed/zc", qos, 0u, strict_opts);
-  ASSERT_TRUE(sub_be.valid() && sub_strict.valid());
+  umx::SubscribeOptions bp_opts{};
+  bp_opts.overflow = umx::OverflowMode::kBackpressure;
+  bp_opts.history = umx::History::kNone;
+  auto sub_bp = node.SubscribeBytes("/mixed/zc", cfg, 0u, bp_opts);
+  ASSERT_TRUE(sub_be.valid() && sub_bp.valid());
 
   for (uint32_t i = 0; i < 4u; ++i) {
     ASSERT_EQ(pub.Publish(&i, sizeof(i)), UMX_OK);
   }
   uint32_t overflow_val = 4u;
-  EXPECT_EQ(pub.Publish(&overflow_val, sizeof(overflow_val)), UMX_ERR_FULL);
+  ASSERT_EQ(pub.Publish(&overflow_val, sizeof(overflow_val)), UMX_ERR_FULL);
 
-  // Strict reader consumes 0..15 while best-effort stalls completely.
+  // Backpressured reader consumes 0..15 while overwrite reader stalls completely.
   for (uint32_t i = 0; i < 16u; ++i) {
     umx::BytesView view;
-    ASSERT_EQ(sub_strict.TryTakeView(&view), UMX_OK);
+    ASSERT_EQ(sub_bp.TryRecv(&view), UMX_OK);
     ASSERT_EQ(view.size(), sizeof(uint32_t));
     uint32_t v = 0u;
     std::memcpy(&v, view.data(), sizeof(v));
-    EXPECT_EQ(v, i);
+    ASSERT_EQ(v, i);
     view.Release();
     if (i + 4u < 16u) {
       uint32_t next_v = i + 4u;
       ASSERT_EQ(pub.Publish(&next_v, sizeof(next_v)), UMX_OK);
     }
   }
-  EXPECT_EQ(sub_strict.dropped_count(), 0u);
+  ASSERT_EQ(sub_bp.dropped_count(), 0u);
 
-  // Best-effort wakes up and skips evicted frames without ever blocking pub.
+  // Overwrite reader wakes up and skips evicted frames without ever blocking pub.
   umx::BytesView be_view;
-  ASSERT_EQ(sub_be.TryTakeView(&be_view), UMX_OK);
-  EXPECT_GT(sub_be.dropped_count(), 0u);
+  ASSERT_EQ(sub_be.TryRecv(&be_view), UMX_OK);
+  ASSERT_GT(sub_be.dropped_count(), 0u);
   be_view.Release();
 
-  // Closing strict reader unblocks unlimited overwrite publishing.
-  sub_strict.Close();
+  // Closing backpressured reader unblocks unlimited overwrite publishing.
+  sub_bp.Close();
   for (uint32_t i = 16u; i < 40u; ++i) {
     ASSERT_EQ(pub.Publish(&i, sizeof(i)), UMX_OK);
   }
 }
 
 // ============================================================================
-// 3. RetentionPolicy::kAtLeastOneConsumed & StartPosition
+// 3. TopicMode::kQueue Zero-Subscriber Retention & History::{kAll, kLatest, kNone}
 // ============================================================================
 
-TEST(UmxV02Step2Test, AtLeastOneConsumedInlineAndZeroCopy) {
+TEST(UmxV02Step2Test, QueueZeroSubscriberRetentionFixedAndBytes) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueDomain("at_least_one");
+  const std::string dom = UniqueDomain("queue_retain");
   nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
-  // --- Fixed-Size Topic<T> ---
-  umx::TopicQos qos{};
-  qos.queue_depth = 4u;
-  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  qos.durability = umx::Durability::kVolatile;
-  qos.retention = umx::RetentionPolicy::kAtLeastOneConsumed;
-  qos.scope = umx::Scope::kProcess;
-
-  auto pub = node.Advertise<KafkaMsg>("/retain/inline", qos);
+  // --- Fixed-Size Topic<T> (TopicMode::kQueue) ---
+  const auto qcfg = umx::TopicConfig::Queue(4u);
+  auto pub = node.Advertise<KafkaMsg>("/retain/inline", qcfg);
   ASSERT_TRUE(pub.valid());
 
   // 0 subscribers yet: 4 messages buffered, 5th returns UMX_ERR_FULL.
   for (uint32_t i = 0; i < 4u; ++i) {
     ASSERT_EQ(pub.Publish(KafkaMsg{i, i}), UMX_OK);
   }
-  EXPECT_EQ(pub.Publish(KafkaMsg{4u, 4u}), UMX_ERR_FULL);
+  ASSERT_EQ(pub.Publish(KafkaMsg{4u, 4u}), UMX_ERR_FULL);
 
-  // A kLatest reader jumping to seq 3 must NOT falsely mark 0,1,2 as consumed!
-  {
-    umx::SubscribeOptions latest_opts{};
-    latest_opts.consume = umx::ConsumePolicy::kLatest;
-    latest_opts.delivery = umx::DeliveryMode::kBestEffort;
-    latest_opts.start_pos = umx::StartPosition::kFromLatest;
-    auto sub_latest = node.Subscribe<KafkaMsg>("/retain/inline", qos, latest_opts);
-    ASSERT_TRUE(sub_latest.valid());
-    KafkaMsg m{};
-    ASSERT_EQ(sub_latest.TryTake(&m), UMX_OK);
-    EXPECT_EQ(m.seq_val, 3u);
-    EXPECT_EQ(pub.Publish(KafkaMsg{4u, 4u}), UMX_ERR_FULL);
-  }
-
-  // Now a sequential kBestEffort reader joins with kAuto -> starts at consumed_seq (0)!
-  auto sub = node.Subscribe<KafkaMsg>("/retain/inline", qos);
+  // Late subscriber attaches (default History::kAll on kQueue) -> starts at 0!
+  auto sub = node.Subscribe<KafkaMsg>("/retain/inline", qcfg);
   ASSERT_TRUE(sub.valid());
+  ASSERT_TRUE(sub.has_backpressure());
   KafkaMsg m{};
-  ASSERT_EQ(sub.TryTake(&m), UMX_OK);
-  EXPECT_EQ(m.seq_val, 0u);
+  ASSERT_EQ(sub.TryRecv(&m), UMX_OK);
+  ASSERT_EQ(m.seq_val, 0u);
   // Consuming seq 0 freed 1 slot immediately!
   ASSERT_EQ(pub.Publish(KafkaMsg{4u, 4u}), UMX_OK);
-  EXPECT_EQ(pub.Publish(KafkaMsg{5u, 5u}), UMX_ERR_FULL);
+  ASSERT_EQ(pub.Publish(KafkaMsg{5u, 5u}), UMX_ERR_FULL);
 
-  // Consuming 1, 2, 3 frees all 3 remaining slots -> 5, 6, 7 are ALL free!
-  ASSERT_EQ(sub.TryTake(&m), UMX_OK);
-  EXPECT_EQ(m.seq_val, 1u);
-  ASSERT_EQ(sub.TryTake(&m), UMX_OK);
-  EXPECT_EQ(m.seq_val, 2u);
-  ASSERT_EQ(sub.TryTake(&m), UMX_OK);
-  EXPECT_EQ(m.seq_val, 3u);
+  // Consuming 1, 2, 3 frees 3 more slots -> 5, 6, 7 all succeed!
+  ASSERT_EQ(sub.TryRecv(&m), UMX_OK);
+  ASSERT_EQ(m.seq_val, 1u);
+  ASSERT_EQ(sub.TryRecv(&m), UMX_OK);
+  ASSERT_EQ(m.seq_val, 2u);
+  ASSERT_EQ(sub.TryRecv(&m), UMX_OK);
+  ASSERT_EQ(m.seq_val, 3u);
   ASSERT_EQ(pub.Publish(KafkaMsg{5u, 5u}), UMX_OK);
   ASSERT_EQ(pub.Publish(KafkaMsg{6u, 6u}), UMX_OK);
   ASSERT_EQ(pub.Publish(KafkaMsg{7u, 7u}), UMX_OK);
 
-  // --- Variable-Length BytesTopic ---
-  umx::BytesTopicQos bqos{};
-  bqos.queue_depth = 4u;
-  bqos.arena_bytes = 512u;  // 4 x 128B (64B header + 64B aligned payload)
-  bqos.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  bqos.durability = umx::Durability::kVolatile;
-  bqos.retention = umx::RetentionPolicy::kAtLeastOneConsumed;
-  bqos.scope = umx::Scope::kProcess;
-
-  auto bpub = node.AdvertiseBytes("/retain/zc", bqos);
+  // --- Variable-Length BytesTopic (TopicMode::kQueue) ---
+  const auto bqcfg = umx::BytesTopicConfig::Queue(512u, 64u);
+  auto bpub = node.AdvertiseBytes("/retain/zc", bqcfg);
   ASSERT_TRUE(bpub.valid());
   for (uint32_t i = 0; i < 4u; ++i) {
     ASSERT_EQ(bpub.Publish(&i, sizeof(i)), UMX_OK);
   }
   uint32_t v4 = 4u;
-  EXPECT_EQ(bpub.Publish(&v4, sizeof(v4)), UMX_ERR_FULL);
+  ASSERT_EQ(bpub.Publish(&v4, sizeof(v4)), UMX_ERR_FULL);
 
-  auto bsub = node.SubscribeBytes("/retain/zc", bqos);
+  auto bsub = node.SubscribeBytes("/retain/zc", bqcfg);
   ASSERT_TRUE(bsub.valid());
+  ASSERT_TRUE(bsub.has_backpressure());
   for (uint32_t i = 0; i < 4u; ++i) {
     umx::BytesView view;
-    ASSERT_EQ(bsub.TryTakeView(&view), UMX_OK);
+    ASSERT_EQ(bsub.TryRecv(&view), UMX_OK);
     uint32_t v = 999u;
     std::memcpy(&v, view.data(), sizeof(v));
-    EXPECT_EQ(v, i);
+    ASSERT_EQ(v, i);
   }
   // All 4 views released & consumed -> publishing 4..7 succeeds!
   for (uint32_t i = 4u; i < 8u; ++i) {
@@ -452,103 +411,105 @@ TEST(UmxV02Step2Test, AtLeastOneConsumedInlineAndZeroCopy) {
   }
 }
 
-TEST(UmxV02Step2Test, StartPositionFromEarliestLatestCurrent) {
+TEST(UmxV02Step2Test, InitialHistoryAllLatestAndNone) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueDomain("start_pos");
+  const std::string dom = UniqueDomain("history_pos");
   nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
-  umx::TopicQos qos{};
-  qos.queue_depth = 4u;
-  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  qos.durability = umx::Durability::kVolatile;
-  qos.scope = umx::Scope::kProcess;
+  for (int m = 0; m < 2; ++m) {
+    const umx::TopicMode mode =
+        (m == 0) ? umx::TopicMode::kBroadcast : umx::TopicMode::kStream;
+    const std::string path = (m == 0) ? "/hist/bc" : "/hist/stream";
+    umx::TopicConfig cfg{4u, mode, umx::History::kNone, umx::Scope::kProcess,
+                         false};
 
-  auto pub = node.Advertise<KafkaMsg>("/start/test", qos);
-  for (uint32_t i = 0; i < 6u; ++i) {
-    ASSERT_EQ(pub.Publish(KafkaMsg{i, i}), UMX_OK);
+    auto pub = node.Advertise<KafkaMsg>(path.c_str(), cfg);
+    for (uint32_t i = 0; i < 6u; ++i) {
+      ASSERT_EQ(pub.Publish(KafkaMsg{i, i}), UMX_OK);
+    }
+
+    // Attach all three history modes against the same populated ring snapshot.
+    umx::SubscribeOptions o_all{};
+    o_all.history = umx::History::kAll;
+    auto s_all = node.Subscribe<KafkaMsg>(path.c_str(), cfg, o_all);
+
+    umx::SubscribeOptions o_lat{};
+    o_lat.history = umx::History::kLatest;
+    auto s_lat = node.Subscribe<KafkaMsg>(path.c_str(), cfg, o_lat);
+
+    umx::SubscribeOptions o_none{};
+    o_none.history = umx::History::kNone;
+    auto s_none = node.Subscribe<KafkaMsg>(path.c_str(), cfg, o_none);
+
+    // History::kAll (queue_depth=4 -> seq 2,3,4,5)
+    for (uint32_t expected = 2u; expected < 6u; ++expected) {
+      KafkaMsg m_out{};
+      ASSERT_EQ(s_all.TryRecv(&m_out), UMX_OK);
+      ASSERT_EQ(m_out.seq_val, expected);
+    }
+    KafkaMsg extra{};
+    ASSERT_EQ(s_all.TryRecv(&extra), UMX_ERR_EMPTY);
+
+    // History::kLatest (seq 5 only)
+    KafkaMsg ml{};
+    ASSERT_EQ(s_lat.TryRecv(&ml), UMX_OK);
+    ASSERT_EQ(ml.seq_val, 5u);
+    ASSERT_EQ(s_lat.TryRecv(&ml), UMX_ERR_EMPTY);
+
+    // History::kNone (empty until seq 6 is published)
+    ASSERT_EQ(s_none.TryRecv(&ml), UMX_ERR_EMPTY);
+    ASSERT_EQ(pub.Publish(KafkaMsg{6u, 6u}), UMX_OK);
+    ASSERT_EQ(s_none.TryRecv(&ml), UMX_OK);
+    ASSERT_EQ(ml.seq_val, 6u);
   }
-
-  // Earliest retained (queue_depth=4 -> seq 2,3,4,5)
-  umx::SubscribeOptions o_early{};
-  o_early.start_pos = umx::StartPosition::kFromEarliest;
-  auto s_early = node.Subscribe<KafkaMsg>("/start/test", qos, o_early);
-  for (uint32_t expected = 2u; expected < 6u; ++expected) {
-    KafkaMsg m{};
-    ASSERT_EQ(s_early.TryTake(&m), UMX_OK);
-    EXPECT_EQ(m.seq_val, expected);
-  }
-
-  // Latest (seq 5 only)
-  umx::SubscribeOptions o_lat{};
-  o_lat.start_pos = umx::StartPosition::kFromLatest;
-  auto s_lat = node.Subscribe<KafkaMsg>("/start/test", qos, o_lat);
-  KafkaMsg ml{};
-  ASSERT_EQ(s_lat.TryTake(&ml), UMX_OK);
-  EXPECT_EQ(ml.seq_val, 5u);
-  EXPECT_EQ(s_lat.TryTake(&ml), UMX_ERR_EMPTY);
-
-  // Current (empty until seq 6 is published)
-  umx::SubscribeOptions o_cur{};
-  o_cur.start_pos = umx::StartPosition::kFromCurrent;
-  auto s_cur = node.Subscribe<KafkaMsg>("/start/test", qos, o_cur);
-  EXPECT_EQ(s_cur.TryTake(&ml), UMX_ERR_EMPTY);
-  ASSERT_EQ(pub.Publish(KafkaMsg{6u, 6u}), UMX_OK);
-  ASSERT_EQ(s_cur.TryTake(&ml), UMX_OK);
-  EXPECT_EQ(ml.seq_val, 6u);
 }
 
 // ============================================================================
-// 4. Kafka-Style Competing Consumer Groups (Typed & Bytes)
+// 4. Kafka-Style Competing Consumer Groups (Typed & Bytes on TopicMode::kStream)
 // ============================================================================
 
-TEST(UmxV02Step2Test, InlineConsumerGroupsStrictCompetingAndIndependentBroadcast) {
+TEST(UmxV02Step2Test, StreamConsumerGroupsCompetingAndIndependentBroadcast) {
   umx::NodeOptions nopts{};
   const std::string dom = UniqueDomain("kafka_inline");
   nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
-  umx::TopicQos qos{};
-  qos.queue_depth = 32u;
-  qos.policy = umx::QueuePolicy::kReliable;
-  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  qos.durability = umx::Durability::kVolatile;
-  qos.scope = umx::Scope::kProcess;
-
-  auto pub = node.Advertise<KafkaMsg>("/kafka/orders", qos);
+  const auto cfg = umx::TopicConfig::Stream(32u, umx::History::kNone);
+  auto pub = node.Advertise<KafkaMsg>("/kafka/orders", cfg);
   ASSERT_TRUE(pub.valid());
 
-  // Group 100 (kStrict): 3 competing workers share work losslessly.
+  // Group 100 (kBackpressure): 3 competing workers share work losslessly.
   umx::SubscribeOptions g1_opts{};
-  g1_opts.delivery = umx::DeliveryMode::kStrict;
-  g1_opts.start_pos = umx::StartPosition::kFromCurrent;
+  g1_opts.overflow = umx::OverflowMode::kBackpressure;
+  g1_opts.history = umx::History::kNone;
   g1_opts.group_id = 100u;
 
-  auto w1 = node.Subscribe<KafkaMsg>("/kafka/orders", qos, g1_opts);
-  auto w2 = node.Subscribe<KafkaMsg>("/kafka/orders", qos, g1_opts);
-  auto w3 = node.Subscribe<KafkaMsg>("/kafka/orders", qos, g1_opts);
+  auto w1 = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, g1_opts);
+  auto w2 = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, g1_opts);
+  auto w3 = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, g1_opts);
   ASSERT_TRUE(w1.valid() && w2.valid() && w3.valid());
-  EXPECT_EQ(w1.group_id(), 100u);
+  ASSERT_EQ(w1.group_id(), 100u);
 
-  // Joining existing strict group 100 with kBestEffort must fail with QOS_MISMATCH.
+  // Joining existing backpressured group 100 with kOverwrite must fail with MODE_MISMATCH.
   umx::SubscribeOptions bad_g1 = g1_opts;
-  bad_g1.delivery = umx::DeliveryMode::kBestEffort;
-  auto w_bad = node.Subscribe<KafkaMsg>("/kafka/orders", qos, bad_g1);
-  EXPECT_FALSE(w_bad.valid());
-  EXPECT_EQ(w_bad.error(), UMX_ERR_QOS_MISMATCH);
+  bad_g1.overflow = umx::OverflowMode::kOverwrite;
+  auto w_bad = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, bad_g1);
+  ASSERT_FALSE(w_bad.valid());
+  ASSERT_EQ(w_bad.error(), UMX_ERR_MODE_MISMATCH);
 
-  // Group 200 (kStrict): independent group of 2 workers receives full stream too!
+  // Group 200 (kBackpressure): independent group of 2 workers receives full stream too!
   umx::SubscribeOptions g2_opts = g1_opts;
   g2_opts.group_id = 200u;
-  auto g2_w1 = node.Subscribe<KafkaMsg>("/kafka/orders", qos, g2_opts);
-  auto g2_w2 = node.Subscribe<KafkaMsg>("/kafka/orders", qos, g2_opts);
+  auto g2_w1 = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, g2_opts);
+  auto g2_w2 = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, g2_opts);
   ASSERT_TRUE(g2_w1.valid() && g2_w2.valid());
 
-  // Standalone kBestEffort observer (stalled) — never blocks Group 100 or 200!
+  // Standalone kOverwrite observer (stalled) — never blocks Group 100 or 200!
   umx::SubscribeOptions obs_opts{};
-  obs_opts.delivery = umx::DeliveryMode::kBestEffort;
-  obs_opts.start_pos = umx::StartPosition::kFromCurrent;
-  auto obs = node.Subscribe<KafkaMsg>("/kafka/orders", qos, obs_opts);
+  obs_opts.overflow = umx::OverflowMode::kOverwrite;
+  obs_opts.history = umx::History::kNone;
+  auto obs = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, obs_opts);
   ASSERT_TRUE(obs.valid());
 
   constexpr uint32_t kTotal = 2000u;
@@ -561,7 +522,7 @@ TEST(UmxV02Step2Test, InlineConsumerGroupsStrictCompetingAndIndependentBroadcast
     KafkaMsg m{};
     uint32_t spin = 0u;
     for (;;) {
-      const umx_err rc = sub->TryTake(&m);
+      const umx_err rc = sub->TryRecv(&m);
       if (rc == UMX_OK) {
         out->push_back(m.seq_val);
         spin = 0u;
@@ -625,35 +586,28 @@ TEST(UmxV02Step2Test, InlineConsumerGroupsStrictCompetingAndIndependentBroadcast
 
   // Observer dropped frames because it stalled, without ever stalling groups!
   KafkaMsg om{};
-  ASSERT_EQ(obs.TryTake(&om), UMX_OK);
-  EXPECT_GT(obs.dropped_count(), 0u);
+  ASSERT_EQ(obs.TryRecv(&om), UMX_OK);
+  ASSERT_GT(obs.dropped_count(), 0u);
 }
 
-TEST(UmxV02Step2Test, ZeroCopyConsumerGroupStrictCompetingWorkers) {
+TEST(UmxV02Step2Test, BytesStreamConsumerGroupCompetingWorkers) {
   umx::NodeOptions nopts{};
   const std::string dom = UniqueDomain("kafka_zc");
   nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
-  umx::BytesTopicQos qos{};
-  qos.queue_depth = 16u;
-  qos.arena_bytes = 16384u;
-  qos.policy = umx::QueuePolicy::kReliable;
-  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  qos.durability = umx::Durability::kVolatile;
-  qos.scope = umx::Scope::kProcess;
-
-  auto pub = node.AdvertiseBytes("/kafka/blobs", qos);
+  const auto cfg = umx::BytesTopicConfig::Stream(16384u, 64u, umx::History::kNone);
+  auto pub = node.AdvertiseBytes("/kafka/blobs", cfg);
   ASSERT_TRUE(pub.valid());
 
   umx::SubscribeOptions g_opts{};
-  g_opts.delivery = umx::DeliveryMode::kStrict;
-  g_opts.start_pos = umx::StartPosition::kFromCurrent;
+  g_opts.overflow = umx::OverflowMode::kBackpressure;
+  g_opts.history = umx::History::kNone;
   g_opts.group_id = 77u;
 
-  auto w1 = node.SubscribeBytes("/kafka/blobs", qos, 0u, g_opts);
-  auto w2 = node.SubscribeBytes("/kafka/blobs", qos, 0u, g_opts);
-  auto w3 = node.SubscribeBytes("/kafka/blobs", qos, 0u, g_opts);
+  auto w1 = node.SubscribeBytes("/kafka/blobs", cfg, 0u, g_opts);
+  auto w2 = node.SubscribeBytes("/kafka/blobs", cfg, 0u, g_opts);
+  auto w3 = node.SubscribeBytes("/kafka/blobs", cfg, 0u, g_opts);
   ASSERT_TRUE(w1.valid() && w2.valid() && w3.valid());
 
   constexpr uint32_t kTotal = 800u;
@@ -664,7 +618,7 @@ TEST(UmxV02Step2Test, ZeroCopyConsumerGroupStrictCompetingWorkers) {
     uint32_t spin = 0u;
     for (;;) {
       umx::BytesView view;
-      const umx_err rc = sub->TryTakeView(&view);
+      const umx_err rc = sub->TryRecv(&view);
       if (rc == UMX_OK) {
         ASSERT_GE(view.size(), sizeof(uint32_t));
         uint32_t val = 0u;

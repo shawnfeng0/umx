@@ -1,4 +1,4 @@
-#include <umx/region.h>
+#include "core/region.h"
 
 #include <string.h>
 
@@ -15,9 +15,6 @@ bool IsAllowedDomainChar(char c) noexcept {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
          (c >= '0' && c <= '9') || c == '_' || c == '-';
 }
-
-constexpr char kShmSuffix[] = ".shm";
-constexpr size_t kShmSuffixLen = sizeof(kShmSuffix) - 1;
 
 }  // namespace
 
@@ -75,51 +72,6 @@ bool ValidateDomainName(const char *domain) noexcept {
     }
   }
   return true;
-}
-
-bool EncodeTopicFilename(const char *topic, char *out_buf,
-                         size_t out_cap) noexcept {
-  if (!out_buf || !ValidateTopicName(topic)) {
-    return false;
-  }
-  const size_t body_len = ::strlen(topic + 1);
-  if (body_len + kShmSuffixLen + 1 > out_cap) {
-    return false;
-  }
-  for (size_t i = 0; i < body_len; ++i) {
-    const char c = topic[1 + i];
-    out_buf[i] = (c == '/') ? '~' : c;
-  }
-  ::memcpy(out_buf + body_len, kShmSuffix, kShmSuffixLen + 1);
-  return true;
-}
-
-bool DecodeTopicFilename(const char *filename, char *out_topic,
-                         size_t out_cap) noexcept {
-  if (!filename || !out_topic) {
-    return false;
-  }
-  const size_t len = ::strlen(filename);
-  if (len <= kShmSuffixLen) {
-    return false;
-  }
-  const size_t body_len = len - kShmSuffixLen;
-  if (::memcmp(filename + body_len, kShmSuffix, kShmSuffixLen) != 0) {
-    return false;
-  }
-  if (1 + body_len + 1 > out_cap) {
-    return false;
-  }
-  out_topic[0] = '/';
-  for (size_t i = 0; i < body_len; ++i) {
-    const char c = filename[i];
-    if (c == '/') {
-      return false;  // encoded filename must be flat
-    }
-    out_topic[1 + i] = (c == '~') ? '/' : c;
-  }
-  out_topic[1 + body_len] = '\0';
-  return ValidateTopicName(out_topic);
 }
 
 // ============================================================================

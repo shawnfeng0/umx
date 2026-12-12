@@ -5,8 +5,8 @@
  * Demonstrates:
  *  - MPMC log producers publishing structured log entries in-process (`Scope::kProcess`)
  *  - >= 2 independent log sinks (Console sink + File sink)
- *  - Both `OverflowPolicy::kOverwriteOldest` (drop old) and `OverflowPolicy::kRejectNew`
- *    (non-blocking drop new) with accurate drop accounting and zero blocking.
+ *  - Both `TopicMode::kBroadcast` (lock-free overwrite oldest) and `TopicMode::kQueue`
+ *    (strict bounded queue returning `UMX_ERR_FULL` when full) with accurate accounting.
  */
 
 #include <umx/node.h>
@@ -29,15 +29,11 @@ struct LogEntry {
 };
 UMX_ASSERT_WIRE_POD(LogEntry, 76);
 
-static int RunOverwriteOldestDemo(umx::Node &node) {
-  umx::TopicQos qos{};
-  qos.queue_depth = 16u;
-  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  qos.scope = umx::Scope::kProcess;
-
-  umx::Topic<LogEntry> topic("/example/log/overwrite", qos);
-  auto console_sink = node.Subscribe(topic, umx::ConsumePolicy::kSequential);
-  auto file_sink = node.Subscribe(topic, umx::ConsumePolicy::kSequential);
+static int RunBroadcastOverwriteDemo(umx::Node &node) {
+  umx::Topic<LogEntry> topic("/example/log/overwrite",
+                             umx::TopicConfig::Broadcast(16u));
+  auto console_sink = node.Subscribe(topic);
+  auto file_sink = node.Subscribe(topic);
   if (!console_sink || !file_sink) return 1;
 
   std::atomic<bool> done{false};
@@ -47,7 +43,7 @@ static int RunOverwriteOldestDemo(umx::Node &node) {
   std::thread t_console([&] {
     while (!done.load(std::memory_order_acquire) || console_sink.HasData()) {
       LogEntry e{};
-      if (console_sink.TryTake(&e) == UMX_OK) {
+      if (console_sink.TryRecv(&e) == UMX_OK) {
         console_cnt.fetch_add(1u, std::memory_order_relaxed);
       } else {
         umx::pal::ThreadYield();
@@ -60,7 +56,7 @@ static int RunOverwriteOldestDemo(umx::Node &node) {
     std::this_thread::sleep_for(std::chrono::milliseconds(8));
     while (!done.load(std::memory_order_acquire) || file_sink.HasData()) {
       LogEntry e{};
-      if (file_sink.TryTake(&e) == UMX_OK) {
+      if (file_sink.TryRecv(&e) == UMX_OK) {
         file_cnt.fetch_add(1u, std::memory_order_relaxed);
       } else {
         umx::pal::ThreadYield();
@@ -89,7 +85,7 @@ static int RunOverwriteOldestDemo(umx::Node &node) {
   t_console.join();
   t_file.join();
 
-  std::printf("[Scenario 01 / OverwriteOldest] published=%u | console(rx=%u, drop=%llu) | file(rx=%u, drop=%llu)\n",
+  std::printf("[Scenario 01 / Broadcast] published=%u | console(rx=%u, drop=%llu) | file(rx=%u, drop=%llu)\n",
               kPerProducer * 2u, console_cnt.load(),
               static_cast<unsigned long long>(console_sink.dropped_count()),
               file_cnt.load(),
@@ -100,13 +96,9 @@ static int RunOverwriteOldestDemo(umx::Node &node) {
              : 2;
 }
 
-static int RunRejectNewDemo(umx::Node &node) {
-  umx::TopicQos qos{};
-  qos.queue_depth = 8u;
-  qos.overflow = umx::OverflowPolicy::kRejectNew;
-  qos.scope = umx::Scope::kProcess;
-
-  umx::Topic<LogEntry> topic("/example/log/reject_new", qos);
+static int RunQueueBackpressureDemo(umx::Node &node) {
+  umx::Topic<LogEntry> topic("/example/log/bounded_queue",
+                             umx::TopicConfig::Queue(8u));
   auto console_sink = node.Subscribe(topic);
   auto file_sink = node.Subscribe(topic);
   auto pub = node.Advertise(topic);
@@ -125,10 +117,10 @@ static int RunRejectNewDemo(umx::Node &node) {
 
   uint32_t drained_c = 0u, drained_f = 0u;
   LogEntry out{};
-  while (console_sink.TryTake(&out) == UMX_OK) ++drained_c;
-  while (file_sink.TryTake(&out) == UMX_OK) ++drained_f;
+  while (console_sink.TryRecv(&out) == UMX_OK) ++drained_c;
+  while (file_sink.TryRecv(&out) == UMX_OK) ++drained_f;
 
-  std::printf("[Scenario 01 / RejectNew]       accepted=%u, dropped_new=%u | console_rx=%u, file_rx=%u\n",
+  std::printf("[Scenario 01 / Queue]     accepted=%u, full_rejected=%u | console_rx=%u, file_rx=%u\n",
               accepted, rejected, drained_c, drained_f);
   return (accepted == 8u && rejected == 12u && drained_c == 8u && drained_f == 8u)
              ? 0
@@ -141,7 +133,7 @@ int main() {
   umx::Node node(opts);
   if (!node) return 1;
 
-  int rc = RunOverwriteOldestDemo(node);
+  int rc = RunBroadcastOverwriteDemo(node);
   if (rc != 0) return rc;
-  return RunRejectNewDemo(node);
+  return RunQueueBackpressureDemo(node);
 }

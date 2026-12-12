@@ -151,7 +151,7 @@ TEST(UmxWqTest, MultiThreadInFlightRescheduleAndCancelAndWait) {
   while (runs.load(std::memory_order_acquire) < 2u) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  EXPECT_NE(worker_tid.load(), umx::pal::CurrentThreadId());
+  ASSERT_NE(worker_tid.load(), umx::pal::CurrentThreadId());
 
   // CancelAndWait while running must wait cleanly for callback completion!
   in_cb.store(false);
@@ -166,7 +166,7 @@ TEST(UmxWqTest, MultiThreadInFlightRescheduleAndCancelAndWait) {
   });
   wq.CancelAndWait(item);
   unblocker.join();
-  EXPECT_TRUE(release_cb.load());
+  ASSERT_TRUE(release_cb.load());
 
   wq.Stop();
 }
@@ -178,17 +178,9 @@ TEST(UmxWqTest, SharedWorkQueueDrainsMultipleUmxSubscriptionsOffPublisherStack) 
   umx::Node node(nopts);
   ASSERT_TRUE(node);
 
-  umx::TopicQos pqos{};
-  pqos.queue_depth = 32u;
-  pqos.scope = umx::Scope::kProcess;
-
-  umx::BytesTopicQos bqos{};
-  bqos.arena_bytes = 32u * 1024u;
-  bqos.queue_depth = 32u;
-  bqos.scope = umx::Scope::kProcess;
-
-  umx::Topic<FastPod> t_imu("/wq/imu", pqos);
-  umx::BytesTopic t_bytes("/wq/bytes", bqos);
+  umx::Topic<FastPod> t_imu("/wq/imu", umx::TopicConfig::Broadcast(32u));
+  umx::BytesTopic t_bytes("/wq/bytes",
+                          umx::BytesTopicConfig::Broadcast(32u * 1024u));
   auto pub_imu = node.Advertise(t_imu);
   auto sub_imu = node.Subscribe(t_imu);
   auto pub_bytes = node.AdvertiseBytes(t_bytes);
@@ -254,9 +246,9 @@ TEST(UmxWqTest, SharedWorkQueueDrainsMultipleUmxSubscriptionsOffPublisherStack) 
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
-  EXPECT_EQ(imu_rx.load(), kBurst);
-  EXPECT_EQ(bytes_rx.load(), kBurst);
-  EXPECT_FALSE(ran_on_pub_thread.load());
+  ASSERT_EQ(imu_rx.load(), kBurst);
+  ASSERT_EQ(bytes_rx.load(), kBurst);
+  ASSERT_FALSE(ran_on_pub_thread.load());
 
   imu_wi.CancelAndWait();
   bytes_wi.CancelAndWait();
@@ -270,12 +262,9 @@ TEST(UmxWqTest, TieredAsyncDispatchersAndTargetedMultiEventLoopWakeup) {
   umx::Node node(nopts);
   ASSERT_TRUE(node);
 
-  umx::TopicQos qos{};
-  qos.queue_depth = 256u;
-  qos.scope = umx::Scope::kProcess;
-
-  umx::Topic<FastPod> t_fast("/tier/fast", qos);
-  umx::Topic<FastPod> t_slow("/tier/slow", qos);
+  const auto cfg = umx::TopicConfig::Broadcast(256u);
+  umx::Topic<FastPod> t_fast("/tier/fast", cfg);
+  umx::Topic<FastPod> t_slow("/tier/slow", cfg);
   auto pub_fast = node.Advertise(t_fast);
   auto pub_slow = node.Advertise(t_slow);
   auto sub_fast = node.Subscribe(t_fast);
@@ -329,17 +318,17 @@ TEST(UmxWqTest, TieredAsyncDispatchersAndTargetedMultiEventLoopWakeup) {
          std::chrono::steady_clock::now() < dl) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  EXPECT_EQ(fast_rx.load(), kFastCount);
+  ASSERT_EQ(fast_rx.load(), kFastCount);
 
   th_slow.join();
-  EXPECT_EQ(slow_rx.load(), 0u);
+  ASSERT_EQ(slow_rx.load(), 0u);
   // Slow loop slept the full ~60ms window undisturbed by 200 fast publishes!
-  EXPECT_GE(slow_wait_ms.load(), 45u);
+  ASSERT_GE(slow_wait_ms.load(), 45u);
 
   // Now publish to `/tier/slow` -> wakes immediately!
   ASSERT_EQ(pub_slow.Publish(FastPod{99u, 123u}), UMX_OK);
   (void)loop_slow.RunOnce(200LL * static_cast<int64_t>(umx::pal::kNsPerMs));
-  EXPECT_EQ(slow_rx.load(), 1u);
+  ASSERT_EQ(slow_rx.load(), 1u);
 
   disp_hi.Stop();
 }

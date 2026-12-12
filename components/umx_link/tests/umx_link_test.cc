@@ -409,21 +409,17 @@ TEST(UmxLinkTest, BestEffortOverRandomFaultyUartZeroCorruptedAndResyncs) {
   ir.local_prefix = "/remote/sensor/";
   ASSERT_EQ(br_b.AddImportRule(ir), UMX_OK);
 
-  umx::TopicQos qos{};
-  qos.queue_depth = 64u;
-  qos.scope = umx::Scope::kExportable;
-  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
+  umx::TopicConfig cfg = umx::TopicConfig::Broadcast(64u);
+  cfg.scope = umx::Scope::kExportable;
 
-  umx::Topic<ImuMsg> local_imu("/sensor/imu", qos);
+  umx::Topic<ImuMsg> local_imu("/sensor/imu", cfg);
   auto pub_a = node_a.Advertise(local_imu);
   ASSERT_TRUE(pub_a);
 
-  umx::TopicQos rx_qos{};
-  rx_qos.queue_depth = 64u;
-  rx_qos.scope = umx::Scope::kProcess;
-  rx_qos.enable_meta = true;
-  umx::Topic<ImuMsg> remote_imu("/remote/sensor/imu", rx_qos);
-  auto sub_b = node_b.Subscribe(remote_imu, umx::ConsumePolicy::kSequential);
+  umx::TopicConfig rx_cfg = umx::TopicConfig::Broadcast(64u);
+  rx_cfg.enable_meta = true;
+  umx::Topic<ImuMsg> remote_imu("/remote/sensor/imu", rx_cfg);
+  auto sub_b = node_b.Subscribe(remote_imu);
   ASSERT_TRUE(sub_b);
 
   constexpr uint32_t kTotal = 200u;
@@ -442,8 +438,8 @@ TEST(UmxLinkTest, BestEffortOverRandomFaultyUartZeroCorruptedAndResyncs) {
     }
     ImuMsg got{};
     umx::SampleMeta meta{};
-    while (sub_b.TryTake(&got, &meta) == UMX_OK) {
-      EXPECT_EQ(meta.flags & UMX_FLAG_REMOTE, UMX_FLAG_REMOTE);
+    while (sub_b.TryRecv(&got, &meta) == UMX_OK) {
+      ASSERT_EQ(meta.flags & UMX_FLAG_REMOTE, UMX_FLAG_REMOTE);
       if (got.checksum != ImuChecksum(got.seq, got.ax, got.ay, got.az) ||
           got.seq <= last_seq || got.seq > kTotal) {
         ++rx_corrupted;
@@ -455,15 +451,15 @@ TEST(UmxLinkTest, BestEffortOverRandomFaultyUartZeroCorruptedAndResyncs) {
   }
 
   // Zero corrupted frames EVER leaked into Node B!
-  EXPECT_EQ(rx_corrupted, 0u);
+  ASSERT_EQ(rx_corrupted, 0u);
   // Significant valid frames survived via instant COBS 0x00 resync!
-  EXPECT_GT(rx_valid, 20u);
-  EXPECT_LT(rx_valid, kTotal);
+  ASSERT_GT(rx_valid, 20u);
+  ASSERT_LT(rx_valid, kTotal);
   // Fault diagnostics accurately observed UART errors, resyncs & sequence gaps!
-  EXPECT_GT(wire_ab.dropped_bytes() + wire_ab.flipped_bytes(), 0u);
-  EXPECT_GT(br_b.stats().rx_crc_errors + br_b.stats().rx_cobs_errors, 0u);
-  EXPECT_GT(br_b.stats().rx_resyncs, 0u);
-  EXPECT_GT(br_b.stats().rx_seq_gaps, 0u);
+  ASSERT_GT(wire_ab.dropped_bytes() + wire_ab.flipped_bytes(), 0u);
+  ASSERT_GT(br_b.stats().rx_crc_errors + br_b.stats().rx_cobs_errors, 0u);
+  ASSERT_GT(br_b.stats().rx_resyncs, 0u);
+  ASSERT_GT(br_b.stats().rx_seq_gaps, 0u);
 }
 
 // ============================================================================
@@ -526,19 +522,15 @@ TEST(UmxLinkTest, ReliableArqOverHeavyRandomUartLossDelivers100PercentNoDupes) {
     ir.local_prefix = "/ctrl/";
     ASSERT_EQ(br_b.AddImportRule(ir), UMX_OK);
 
-    umx::TopicQos tx_qos{};
-    tx_qos.queue_depth = 64u;
-    tx_qos.scope = umx::Scope::kExportable;
-    tx_qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
+    umx::TopicConfig tx_cfg = umx::TopicConfig::Broadcast(64u);
+    tx_cfg.scope = umx::Scope::kExportable;
 
-    umx::TopicQos rx_qos{};
-    rx_qos.queue_depth = 64u;
-    rx_qos.scope = umx::Scope::kProcess;
+    umx::TopicConfig rx_cfg = umx::TopicConfig::Broadcast(64u);
 
-    umx::Topic<CmdMsg> tx_topic("/ctrl/cmd", tx_qos);
-    umx::Topic<CmdMsg> rx_topic("/ctrl/cmd", rx_qos);
+    umx::Topic<CmdMsg> tx_topic("/ctrl/cmd", tx_cfg);
+    umx::Topic<CmdMsg> rx_topic("/ctrl/cmd", rx_cfg);
     auto pub_a = node_a.Advertise(tx_topic);
-    auto sub_b = node_b.Subscribe(rx_topic, umx::ConsumePolicy::kSequential);
+    auto sub_b = node_b.Subscribe(rx_topic);
     ASSERT_TRUE(pub_a && sub_b);
 
     constexpr uint32_t kCmds = 60u;
@@ -558,7 +550,7 @@ TEST(UmxLinkTest, ReliableArqOverHeavyRandomUartLossDelivers100PercentNoDupes) {
       br_a.Poll();
 
       CmdMsg got{};
-      while (sub_b.TryTake(&got) == UMX_OK) {
+      while (sub_b.TryRecv(&got) == UMX_OK) {
         ASSERT_EQ(got.magic, 0xCAFEBABEu);
         ASSERT_EQ(got.arg, got.cmd_id * 10u);
         received.push_back(got.cmd_id);
@@ -576,7 +568,7 @@ TEST(UmxLinkTest, ReliableArqOverHeavyRandomUartLossDelivers100PercentNoDupes) {
     }
 
     // 100% delivered, 0 losses, 0 duplicates despite heavy random UART drops!
-    EXPECT_EQ(unique_seen.size(), kCmds)
+    ASSERT_EQ(unique_seen.size(), kCmds)
         << "seed=" << seed << " sent_idx=" << sent_idx
         << " tx_frames=" << br_a.stats().tx_frames
         << " tx_retx=" << br_a.stats().tx_retransmits
@@ -589,10 +581,10 @@ TEST(UmxLinkTest, ReliableArqOverHeavyRandomUartLossDelivers100PercentNoDupes) {
         << " b_crc=" << br_b.stats().rx_crc_errors
         << " b_cobs=" << br_b.stats().rx_cobs_errors
         << " b_imp=" << br_b.stats().rx_import_errors;
-    EXPECT_EQ(received.size(), kCmds) << "duplicate detected! seed=" << seed;
-    EXPECT_EQ(br_a.PendingArqCount(), 0u);
-    EXPECT_GT(br_a.stats().tx_retransmits, 0u) << "ARQ never had to retransmit?";
-    EXPECT_GT(br_a.stats().rx_acks, 0u);
+    ASSERT_EQ(received.size(), kCmds) << "duplicate detected! seed=" << seed;
+    ASSERT_EQ(br_a.PendingArqCount(), 0u);
+    ASSERT_GT(br_a.stats().tx_retransmits, 0u) << "ARQ never had to retransmit?";
+    ASSERT_GT(br_a.stats().rx_acks, 0u);
   }
 }
 
@@ -662,17 +654,19 @@ TEST(UmxLinkTest, ScopeGuardAntiEchoSymmetricPassthroughAndRateThrottle) {
   setup_symmetric_rules(br_r);
 
   // 1) Scope::kProcess topic MUST NOT be exported
-  umx::TopicQos proc_qos{};
-  proc_qos.scope = umx::Scope::kProcess;
-  umx::Topic<CmdMsg> priv_topic("/private/secret", proc_qos);
+  umx::TopicConfig proc_cfg = umx::TopicConfig::Broadcast(16u);
+  proc_cfg.scope = umx::Scope::kProcess;
+  proc_cfg.enable_meta = true;
+  umx::Topic<CmdMsg> priv_topic("/private/secret", proc_cfg);
   auto pub_priv = left.Advertise(priv_topic);
   auto sub_priv_r = right.Subscribe(priv_topic);
   ASSERT_EQ(pub_priv.Publish(CmdMsg{1u, 2u, 3u}), UMX_OK);
 
   // 2) Symmetric passthrough `/shared/time` -> reaches Right ONCE, NEVER echoes back!
-  umx::TopicQos exp_qos{};
-  exp_qos.scope = umx::Scope::kExportable;
-  umx::Topic<CmdMsg> shared_topic("/shared/time", exp_qos);
+  umx::TopicConfig exp_cfg = umx::TopicConfig::Broadcast(16u);
+  exp_cfg.scope = umx::Scope::kExportable;
+  exp_cfg.enable_meta = true;
+  umx::Topic<CmdMsg> shared_topic("/shared/time", exp_cfg);
   auto pub_shared_l = left.Advertise(shared_topic);
   auto sub_shared_l = left.Subscribe(shared_topic);
   auto sub_shared_r = right.Subscribe(shared_topic);
@@ -680,28 +674,28 @@ TEST(UmxLinkTest, ScopeGuardAntiEchoSymmetricPassthroughAndRateThrottle) {
 
   // Drain Left's own local copy first
   CmdMsg tmp{};
-  ASSERT_EQ(sub_shared_l.TryTake(&tmp), UMX_OK);
-  EXPECT_EQ(tmp.cmd_id, 77u);
+  ASSERT_EQ(sub_shared_l.TryRecv(&tmp), UMX_OK);
+  ASSERT_EQ(tmp.cmd_id, 77u);
 
   // Pump both bridges 20 times: if anti-echo failed, ping-pong would explode!
   for (int i = 0; i < 20; ++i) {
     br_l.Poll();
     br_r.Poll();
   }
-  EXPECT_EQ(sub_priv_r.TryTake(&tmp), UMX_ERR_EMPTY);  // kProcess blocked!
+  ASSERT_EQ(sub_priv_r.TryRecv(&tmp), UMX_ERR_EMPTY);  // kProcess blocked!
   umx::SampleMeta rmeta{};
-  ASSERT_EQ(sub_shared_r.TryTake(&tmp, &rmeta), UMX_OK);
-  EXPECT_EQ(tmp.cmd_id, 77u);
-  EXPECT_EQ(rmeta.flags & UMX_FLAG_REMOTE, UMX_FLAG_REMOTE);
-  EXPECT_EQ(sub_shared_r.TryTake(&tmp), UMX_ERR_EMPTY);
+  ASSERT_EQ(sub_shared_r.TryRecv(&tmp, &rmeta), UMX_OK);
+  ASSERT_EQ(tmp.cmd_id, 77u);
+  ASSERT_EQ(rmeta.flags & UMX_FLAG_REMOTE, UMX_FLAG_REMOTE);
+  ASSERT_EQ(sub_shared_r.TryRecv(&tmp), UMX_ERR_EMPTY);
   // Zero echo back to Left!
-  EXPECT_EQ(sub_shared_l.TryTake(&tmp), UMX_ERR_EMPTY);
-  EXPECT_EQ(br_l.stats().tx_frames, 1u);
-  EXPECT_EQ(br_r.stats().tx_frames, 0u);
+  ASSERT_EQ(sub_shared_l.TryRecv(&tmp), UMX_ERR_EMPTY);
+  ASSERT_EQ(br_l.stats().tx_frames, 1u);
+  ASSERT_EQ(br_r.stats().tx_frames, 0u);
 
   // 3) Prefix remap `/self/batt` -> `/peer/batt` + 10ms rate throttling!
-  umx::Topic<CmdMsg> self_batt("/self/batt", exp_qos);
-  umx::Topic<CmdMsg> peer_batt("/peer/batt", proc_qos);
+  umx::Topic<CmdMsg> self_batt("/self/batt", exp_cfg);
+  umx::Topic<CmdMsg> peer_batt("/peer/batt", proc_cfg);
   auto pub_batt_l = left.Advertise(self_batt);
   auto sub_batt_r = right.Subscribe(peer_batt);
   br_l.RefreshDiscovery();
@@ -720,10 +714,10 @@ TEST(UmxLinkTest, ScopeGuardAntiEchoSymmetricPassthroughAndRateThrottle) {
   br_r.Poll();
 
   std::vector<uint32_t> batt_rx;
-  while (sub_batt_r.TryTake(&tmp) == UMX_OK) batt_rx.push_back(tmp.cmd_id);
+  while (sub_batt_r.TryRecv(&tmp) == UMX_OK) batt_rx.push_back(tmp.cmd_id);
   ASSERT_EQ(batt_rx.size(), 2u);
-  EXPECT_EQ(batt_rx[0], 1u);
-  EXPECT_EQ(batt_rx[1], 6u);
+  ASSERT_EQ(batt_rx[0], 1u);
+  ASSERT_EQ(batt_rx[1], 6u);
 }
 
 // ============================================================================
@@ -757,13 +751,12 @@ static void VerifyTransportEndToEnd(umx::link::ByteTransport &ta,
   ir.local_prefix = "/net/";
   ASSERT_EQ(bb.AddImportRule(ir), UMX_OK);
 
-  umx::TopicQos tx_qos{};
-  tx_qos.scope = umx::Scope::kExportable;
-  umx::TopicQos rx_qos{};
-  rx_qos.scope = umx::Scope::kProcess;
+  umx::TopicConfig tx_cfg = umx::TopicConfig::Broadcast(16u);
+  tx_cfg.scope = umx::Scope::kExportable;
+  umx::TopicConfig rx_cfg = umx::TopicConfig::Broadcast(16u);
 
-  umx::Topic<CmdMsg> t_tx("/net/ping", tx_qos);
-  umx::Topic<CmdMsg> t_rx("/net/ping", rx_qos);
+  umx::Topic<CmdMsg> t_tx("/net/ping", tx_cfg);
+  umx::Topic<CmdMsg> t_rx("/net/ping", rx_cfg);
   auto pub = na.Advertise(t_tx);
   auto sub = nb.Subscribe(t_rx);
   ASSERT_TRUE(pub && sub);
@@ -778,15 +771,15 @@ static void VerifyTransportEndToEnd(umx::link::ByteTransport &ta,
     ba.Poll();
     bb.Poll();
     CmdMsg out{};
-    while (sub.TryTake(&out) == UMX_OK) {
+    while (sub.TryRecv(&out) == UMX_OK) {
       ++rx;
-      EXPECT_EQ(out.cmd_id, rx);
-      EXPECT_EQ(out.magic, 0xABCDu);
+      ASSERT_EQ(out.cmd_id, rx);
+      ASSERT_EQ(out.magic, 0xABCDu);
     }
     if (rx < 5u) umx::pal::ThreadYield();
   }
-  EXPECT_EQ(rx, 5u);
-  EXPECT_EQ(ba.PendingArqCount(), 0u);
+  ASSERT_EQ(rx, 5u);
+  ASSERT_EQ(ba.PendingArqCount(), 0u);
 }
 
 TEST(UmxLinkTest, PosixFdTcpAndUdpTransports) {

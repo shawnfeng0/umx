@@ -1,0 +1,1164 @@
+#include <umx/detail/dispatcher.h>
+
+#include <new>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
+#if !defined(__APPLE__) && !(defined(UMX_PAL_RTX5) && UMX_PAL_RTX5)
+#include <semaphore.h>
+#endif
+
+#if defined(UMX_PAL_RTX5) && UMX_PAL_RTX5
+#include "cmsis_os2.h"
+#elif defined(__ZEPHYR__)
+#include <zephyr/kernel.h>
+#endif
+
+#if defined(__SANITIZE_THREAD__)
+#define UMX_TSAN_ACTIVE 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define UMX_TSAN_ACTIVE 1
+#endif
+#endif
+
+namespace umx {
+namespace detail {
+
+namespace {
+
+#if UMX_SINGLE_CORE_MCU
+constexpr uint32_t kMaxNotifyHubs = 16u;
+#else
+constexpr uint32_t kMaxNotifyHubs = 256u;
+#endif
+
+std::atomic<NotifyHub *> g_hubs[kMaxNotifyHubs]{};
+std::atomic<uint32_t> g_hub_claimed[kMaxNotifyHubs]{};
+std::atomic<uint32_t> g_disp_start_fail_count{0u};
+
+static_assert(sizeof(std::atomic<NotifyHub *>) == sizeof(void *),
+              "atomic<NotifyHub*> must be pointer-sized");
+
+struct DefaultHubStorage {
+  std::atomic<uint32_t> init_state{0u};  // 0=uninit, 1=initing, 2=ready, 3=destroyed
+  alignas(NotifyHub) uint8_t raw[sizeof(NotifyHub)];
+};
+
+DefaultHubStorage g_default_hub;
+
+#if !UMX_SINGLE_CORE_MCU
+void AtExitShutdownDefaultHub() noexcept {
+  uint32_t expected = 2u;
+  if (!g_default_hub.init_state.compare_exchange_strong(
+          expected, 3u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    return;
+  }
+  g_hubs[0].store(nullptr, std::memory_order_seq_cst);
+  auto *h = reinterpret_cast<NotifyHub *>(g_default_hub.raw);
+  h->Shutdown();
+  h->~NotifyHub();
+}
+#endif
+
+bool AtomicDecIfPositive(std::atomic<uint32_t> &v) noexcept {
+  uint32_t cur = v.load(std::memory_order_acquire);
+  while (cur != 0u) {
+    if (v.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel,
+                                std::memory_order_acquire)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+void SetDispatcherStartFailCountForTest(uint32_t fail_count) noexcept {
+  g_disp_start_fail_count.store(fail_count, std::memory_order_seq_cst);
+}
+
+uint32_t GetDispatcherStartFailCountForTest() noexcept {
+  return g_disp_start_fail_count.load(std::memory_order_acquire);
+}
+
+NotifyHub *DefaultNotifyHub() noexcept {
+  const uint32_t st = g_default_hub.init_state.load(std::memory_order_acquire);
+  if (UMX_LIKELY(st == 2u)) {
+    return g_hubs[0].load(std::memory_order_acquire);
+  }
+  if (st == 3u) {
+    return nullptr;
+  }
+  uint32_t expected = 0u;
+  if (g_default_hub.init_state.compare_exchange_strong(
+          expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    auto *h = ::new (static_cast<void *>(g_default_hub.raw)) NotifyHub(0u);
+    g_hubs[0].store(h, std::memory_order_release);
+#if !UMX_SINGLE_CORE_MCU
+    (void)::atexit(&AtExitShutdownDefaultHub);
+#endif
+    g_default_hub.init_state.store(2u, std::memory_order_release);
+    return h;
+  }
+  for (;;) {
+    const uint32_t cur =
+        g_default_hub.init_state.load(std::memory_order_acquire);
+    if (cur == 2u) {
+      return g_hubs[0].load(std::memory_order_acquire);
+    }
+    if (cur == 3u) {
+      return nullptr;
+    }
+    pal::PauseOrYield();
+  }
+}
+
+NotifyHub *ResolveHubForHot(const ChannelHotHeader *hot) noexcept {
+  if (!hot) {
+    return nullptr;
+  }
+  const uint32_t packed = hot->notify_topic_id.load(std::memory_order_acquire);
+  const uint32_t hub_id = ChannelHotHeader::UnpackHubId(packed);
+  if (hub_id == 0u) {
+    return DefaultNotifyHub();
+  }
+  if (hub_id >= kMaxNotifyHubs) {
+    return nullptr;
+  }
+  return g_hubs[hub_id].load(std::memory_order_acquire);
+}
+
+bool RegisterDynamicHub(NotifyHub *hub, uint32_t *out_hub_id) noexcept {
+  if (!hub || !out_hub_id) {
+    return false;
+  }
+  for (uint32_t i = 1u; i < kMaxNotifyHubs; ++i) {
+    uint32_t expected = 0u;
+    if (g_hub_claimed[i].compare_exchange_strong(expected, 1u,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+      hub->SetHubId(i);
+      *out_hub_id = i;
+      g_hubs[i].store(hub, std::memory_order_release);
+      return true;
+    }
+  }
+  return false;
+}
+
+void UnregisterDynamicHub(uint32_t hub_id) noexcept {
+  if (hub_id > 0u && hub_id < kMaxNotifyHubs) {
+    g_hubs[hub_id].store(nullptr, std::memory_order_seq_cst);
+    g_hub_claimed[hub_id].store(0u, std::memory_order_release);
+  }
+}
+
+// ============================================================================
+// NotifyHub Implementation
+// ============================================================================
+
+NotifyHub::NotifyHub(uint32_t hub_id) noexcept : hub_id_(hub_id) {
+  chunks_[0].store(inline_slots_, std::memory_order_relaxed);
+  for (uint32_t i = 1u; i < kMaxChunks; ++i) {
+    chunks_[i].store(nullptr, std::memory_order_relaxed);
+  }
+  default_opts_.stack_bytes = 0u;
+  default_opts_.stack_buf = nullptr;
+  default_opts_.priority = UMX_DISPATCHER_PRIORITY_DEFAULT;
+  default_opts_.name = nullptr;
+}
+
+NotifyHub::~NotifyHub() noexcept { Shutdown(); }
+
+umx_err NotifyHub::Configure(const DispatcherOptions &opts, DispatcherMode mode,
+                             uint32_t event_ring_cap) noexcept {
+  if (mode != DispatcherMode::kLazy &&
+      mode != DispatcherMode::kExplicitOnly &&
+      mode != DispatcherMode::kExternal) {
+    return UMX_ERR_INVALID;
+  }
+  default_opts_ = opts;
+  mode_ = mode;
+  if (event_ring_cap > 0u) {
+    if (!event_ring_.Init(event_ring_cap)) {
+      return UMX_ERR_NO_MEM;
+    }
+  }
+  return UMX_OK;
+}
+
+NotifyHub::TopicNotifySlot *NotifyHub::GetSlot(
+    uint32_t topic_id) const noexcept {
+  if (topic_id == 0u) {
+    return nullptr;
+  }
+  const uint32_t idx = topic_id - 1u;
+  const uint32_t chunk_idx = idx / kChunkSlots;
+  const uint32_t offset = idx % kChunkSlots;
+  if (chunk_idx >= kMaxChunks) {
+    return nullptr;
+  }
+  TopicNotifySlot *chunk = chunks_[chunk_idx].load(std::memory_order_acquire);
+  if (!chunk) {
+    return nullptr;
+  }
+  return &chunk[offset];
+}
+
+uint32_t NotifyHub::BindTopicSlotLocked(ChannelHotHeader *hot) noexcept {
+  const uint32_t packed = hot->notify_topic_id.load(std::memory_order_acquire);
+  const uint32_t existing_tid = ChannelHotHeader::UnpackTopicId(packed);
+  if (existing_tid != 0u) {
+    TopicNotifySlot *s = GetSlot(existing_tid);
+    if (s && s->in_use.load(std::memory_order_acquire) != 0u &&
+        s->hot.load(std::memory_order_acquire) == hot) {
+      return existing_tid;
+    }
+  }
+
+  const uint32_t cur_alloc = allocated_slots_.load(std::memory_order_relaxed);
+  for (uint32_t idx = 0u; idx < cur_alloc; ++idx) {
+    TopicNotifySlot *s = GetSlot(idx + 1u);
+    if (s && s->in_use.load(std::memory_order_acquire) == 0u &&
+        s->ref_watchers.load(std::memory_order_acquire) == 0u &&
+        s->direct_state.load(std::memory_order_acquire) == 0u) {
+      s->watchers_head = nullptr;
+      s->dispatch_epoch.store(0u, std::memory_order_relaxed);
+      s->direct_target = nullptr;
+      s->direct_extra = 0u;
+      s->direct_kind = 0u;
+      s->hot.store(hot, std::memory_order_release);
+      s->in_use.store(1u, std::memory_order_release);
+      const uint32_t tid = idx + 1u;
+      hot->notify_topic_id.store(ChannelHotHeader::PackNotifyId(hub_id_, tid),
+                                 std::memory_order_release);
+      return tid;
+    }
+  }
+
+  const uint32_t next_chunk = cur_alloc / kChunkSlots;
+  if (next_chunk >= kMaxChunks) {
+    return 0u;
+  }
+  void *mem = pal::AllocAligned(
+      static_cast<size_t>(kChunkSlots) * sizeof(TopicNotifySlot),
+      alignof(TopicNotifySlot));
+  if (!mem) {
+    return 0u;
+  }
+  auto *chunk = static_cast<TopicNotifySlot *>(mem);
+  for (uint32_t i = 0u; i < kChunkSlots; ++i) {
+    ::new (&chunk[i]) TopicNotifySlot{};
+  }
+  chunks_[next_chunk].store(chunk, std::memory_order_release);
+  const uint32_t tid = cur_alloc + 1u;
+
+  chunk[0].watchers_head = nullptr;
+  chunk[0].dispatch_epoch.store(0u, std::memory_order_relaxed);
+  chunk[0].direct_target = nullptr;
+  chunk[0].direct_extra = 0u;
+  chunk[0].direct_kind = 0u;
+  chunk[0].hot.store(hot, std::memory_order_release);
+  chunk[0].in_use.store(1u, std::memory_order_release);
+  allocated_slots_.store(cur_alloc + kChunkSlots, std::memory_order_release);
+  hot->notify_topic_id.store(ChannelHotHeader::PackNotifyId(hub_id_, tid),
+                             std::memory_order_release);
+  return tid;
+}
+
+void NotifyHub::UnbindTopicSlot(ChannelHotHeader *hot) noexcept {
+  if (!hot) {
+    return;
+  }
+  const uint32_t packed = hot->notify_topic_id.load(std::memory_order_acquire);
+  const uint32_t tid = ChannelHotHeader::UnpackTopicId(packed);
+  if (tid == 0u) {
+    hot->notify_flags.store(0u, std::memory_order_seq_cst);
+    return;
+  }
+
+  pal::LockGuard<pal::Mutex> lk(ctrl_mu_);
+  hot->notify_flags.store(0u, std::memory_order_seq_cst);
+  hot->notify_topic_id.store(ChannelHotHeader::PackNotifyId(hub_id_, 0u),
+                             std::memory_order_release);
+  TopicNotifySlot *s = GetSlot(tid);
+  if (s && s->hot.load(std::memory_order_acquire) == hot) {
+    s->in_use.store(0u, std::memory_order_seq_cst);
+    s->hot.store(nullptr, std::memory_order_release);
+    s->watchers_head = nullptr;
+    s->ref_watchers.store(0u, std::memory_order_relaxed);
+    s->direct_state.store(0u, std::memory_order_relaxed);
+    s->direct_target = nullptr;
+    s->direct_extra = 0u;
+    s->direct_kind = 0u;
+  }
+}
+
+bool NotifyHub::IsOnDispatcherThread() const noexcept {
+  const uint64_t self = pal::CurrentThreadId();
+  const uint32_t lo = disp_tid_lo_.load(std::memory_order_acquire);
+  const uint32_t hi = disp_tid_hi_.load(std::memory_order_acquire);
+  const uint64_t d_tid =
+      (static_cast<uint64_t>(hi) << 32u) | static_cast<uint64_t>(lo);
+  return d_tid != 0u && d_tid == self;
+}
+
+void NotifyHub::InvokeDirectAdapter(uint8_t kind, void *target,
+                                    uint32_t extra) noexcept {
+  switch (kind) {
+    case UMX_WAKER_ADAPTER_WAKE_EVENT:
+      if (target) {
+        static_cast<pal::WakeEvent *>(target)->Signal();
+      }
+      break;
+    case UMX_WAKER_ADAPTER_POSIX_EVENTFD: {
+#if defined(__linux__)
+      const uint64_t one = 1u;
+      const ssize_t wr = ::write(static_cast<int>(extra), &one, sizeof(one));
+      (void)wr;
+#else
+      (void)extra;
+#endif
+      break;
+    }
+    case UMX_WAKER_ADAPTER_POSIX_SEM:
+#if !defined(__APPLE__) && !(defined(UMX_PAL_RTX5) && UMX_PAL_RTX5)
+      if (target) {
+        (void)sem_post(static_cast<sem_t *>(target));
+      }
+#endif
+      break;
+    case UMX_WAKER_ADAPTER_RTX5_SEM:
+#if defined(UMX_PAL_RTX5) && UMX_PAL_RTX5
+      if (target) {
+        (void)osSemaphoreRelease(static_cast<osSemaphoreId_t>(target));
+      }
+#endif
+      break;
+    case UMX_WAKER_ADAPTER_RTX5_EVFLAGS:
+#if defined(UMX_PAL_RTX5) && UMX_PAL_RTX5
+      if (target) {
+        (void)osEventFlagsSet(static_cast<osEventFlagsId_t>(target), extra);
+      }
+#endif
+      break;
+    case UMX_WAKER_ADAPTER_ZEPHYR_SEM:
+#if defined(__ZEPHYR__)
+      if (target) {
+        k_sem_give(static_cast<struct k_sem *>(target));
+      }
+#endif
+      break;
+    case UMX_WAKER_ADAPTER_ZEPHYR_POLL:
+#if defined(__ZEPHYR__)
+      if (target) {
+        (void)k_poll_signal_raise(static_cast<struct k_poll_signal *>(target),
+                                  static_cast<int>(extra));
+      }
+#endif
+      break;
+    default:
+      break;
+  }
+}
+
+void NotifyHub::LinkWatcher(TopicNotifySlot *slot, WatcherNode *node) noexcept {
+  if (!slot || !node || node->linked) {
+    return;
+  }
+  node->prev = nullptr;
+  node->next = slot->watchers_head;
+  if (slot->watchers_head != nullptr) {
+    slot->watchers_head->prev = node;
+  }
+  slot->watchers_head = node;
+  node->linked = true;
+}
+
+void NotifyHub::UnlinkWatcher(TopicNotifySlot *slot,
+                              WatcherNode *node) noexcept {
+  if (!slot || !node || !node->linked) {
+    return;
+  }
+  if (cur_iter_next_ == node) {
+    cur_iter_next_ = node->next;
+  }
+  if (node->prev != nullptr) {
+    node->prev->next = node->next;
+  } else if (slot->watchers_head == node) {
+    slot->watchers_head = node->next;
+  }
+  if (node->next != nullptr) {
+    node->next->prev = node->prev;
+  }
+  node->prev = nullptr;
+  node->next = nullptr;
+  node->linked = false;
+}
+
+void NotifyHub::ReleaseWatcherRef(TopicNotifySlot *slot) noexcept {
+  if (!slot) {
+    return;
+  }
+  const uint32_t prev =
+      slot->ref_watchers.fetch_sub(1u, std::memory_order_seq_cst);
+  ChannelHotHeader *h = slot->hot.load(std::memory_order_acquire);
+  if (prev == 1u && h != nullptr) {
+    h->notify_flags.fetch_and(
+        ~(ChannelHotHeader::kFlagHasWatchers | ChannelHotHeader::kFlagDirty),
+        std::memory_order_seq_cst);
+    if (slot->ref_watchers.load(std::memory_order_seq_cst) != 0u) {
+      h->notify_flags.fetch_or(ChannelHotHeader::kFlagHasWatchers,
+                               std::memory_order_seq_cst);
+      const uint32_t next_ep =
+          slot->dispatch_epoch.load(std::memory_order_relaxed) + 1u;
+      slot->dispatch_epoch.store(next_ep, std::memory_order_release);
+    }
+  }
+}
+
+bool NotifyHub::PopControlCmdLocked(ControlCmd *out) noexcept {
+  if (ctrl_count_ == 0u) {
+    return false;
+  }
+  *out = ctrl_ring_[ctrl_head_];
+  ctrl_head_ = (ctrl_head_ + 1u) % kCtrlRingCap;
+  --ctrl_count_;
+  ctrl_space_cv_.NotifyOne();
+  return true;
+}
+
+bool NotifyHub::PushControlCmdLocked(const ControlCmd &cmd) noexcept {
+  if (ctrl_count_ >= kCtrlRingCap) {
+    return false;
+  }
+  ctrl_ring_[ctrl_tail_] = cmd;
+  ctrl_tail_ = (ctrl_tail_ + 1u) % kCtrlRingCap;
+  ++ctrl_count_;
+  return true;
+}
+
+bool NotifyHub::RemovePendingAddLocked(WatcherNode *target) noexcept {
+  for (uint32_t i = 0u; i < ctrl_count_; ++i) {
+    const uint32_t idx = (ctrl_head_ + i) % kCtrlRingCap;
+    const ControlCmd &c = ctrl_ring_[idx];
+    if (c.kind == ControlCmd::kAdd && c.node == target) {
+      for (uint32_t j = i; j + 1u < ctrl_count_; ++j) {
+        const uint32_t dst = (ctrl_head_ + j) % kCtrlRingCap;
+        const uint32_t src = (ctrl_head_ + j + 1u) % kCtrlRingCap;
+        ctrl_ring_[dst] = ctrl_ring_[src];
+      }
+      --ctrl_count_;
+      ctrl_tail_ = (ctrl_head_ + ctrl_count_) % kCtrlRingCap;
+      ctrl_space_cv_.NotifyAll();
+      return true;
+    }
+  }
+  return false;
+}
+
+void NotifyHub::HandleStartFailureLocked() noexcept {
+  // First process any queued kRemove commands, canceling any earlier matching
+  // kAdd and signaling ack_ev so callers waiting in UnregisterWatcher unblock.
+  for (uint32_t i = 0u; i < ctrl_count_; ++i) {
+    const uint32_t idx = (ctrl_head_ + i) % kCtrlRingCap;
+    ControlCmd &c = ctrl_ring_[idx];
+    if (c.kind != ControlCmd::kRemove) {
+      continue;
+    }
+    bool matched_add = false;
+    for (uint32_t j = 0u; j < i; ++j) {
+      const uint32_t aidx = (ctrl_head_ + j) % kCtrlRingCap;
+      if (ctrl_ring_[aidx].kind == ControlCmd::kAdd &&
+          ctrl_ring_[aidx].node == c.node) {
+        ctrl_ring_[aidx].node = nullptr;
+        matched_add = true;
+        break;
+      }
+    }
+    TopicNotifySlot *slot = GetSlot(c.topic_id);
+    if (slot && (matched_add || (c.node && c.node->linked))) {
+      if (c.node && c.node->linked) {
+        UnlinkWatcher(slot, c.node);
+      }
+      ReleaseWatcherRef(slot);
+    }
+    if (c.ack_ev) {
+      c.ack_ev->Signal();
+    }
+    c.node = nullptr;
+    c.ack_ev = nullptr;
+  }
+
+  // Compact remaining valid kAdd commands toward ctrl_head_.
+  uint32_t write_off = 0u;
+  for (uint32_t i = 0u; i < ctrl_count_; ++i) {
+    const uint32_t src = (ctrl_head_ + i) % kCtrlRingCap;
+    if (ctrl_ring_[src].kind == ControlCmd::kAdd &&
+        ctrl_ring_[src].node != nullptr) {
+      const uint32_t dst = (ctrl_head_ + write_off) % kCtrlRingCap;
+      if (dst != src) {
+        ctrl_ring_[dst] = ctrl_ring_[src];
+      }
+      ++write_off;
+    }
+  }
+  ctrl_count_ = write_off;
+  ctrl_tail_ = (ctrl_head_ + ctrl_count_) % kCtrlRingCap;
+
+  // Wake any concurrent blocking waiters so they observe state_ == kNone and
+  // retry dispatcher startup (Plan A).
+  for (uint32_t i = 0u; i < ctrl_count_; ++i) {
+    const uint32_t idx = (ctrl_head_ + i) % kCtrlRingCap;
+    WatcherNode *n = ctrl_ring_[idx].node;
+    if (n && n->wake_on_add) {
+      if (n->waker.adapter_kind == UMX_WAKER_ADAPTER_CALLBACK) {
+        if (n->waker.on_ready) {
+          n->waker.on_ready(n->waker.ctx, n->waker.sub_token);
+        }
+      } else {
+        InvokeDirectAdapter(n->waker.adapter_kind, n->waker.ctx, n->waker.extra);
+      }
+    }
+  }
+  ctrl_space_cv_.NotifyAll();
+}
+
+umx_err NotifyHub::StartDispatcher(const DispatcherOptions *override_opts,
+                                   bool wait_if_starting) noexcept {
+  const bool is_explicit = (override_opts != nullptr);
+  if (mode_ == DispatcherMode::kExternal) {
+    return is_explicit ? UMX_ERR_UNSUPPORTED : UMX_OK;
+  }
+  if (!is_explicit && mode_ == DispatcherMode::kExplicitOnly &&
+      state_.load(std::memory_order_acquire) != kRunning) {
+    return UMX_ERR_STATE;
+  }
+
+  for (;;) {
+    const uint32_t st = state_.load(std::memory_order_acquire);
+    if (st == kRunning) {
+      return UMX_OK;
+    }
+    if (st == kStopped) {
+      return UMX_ERR_CANCELED;
+    }
+    if (st == kNone) {
+      uint32_t expected = kNone;
+      if (state_.compare_exchange_strong(expected, kStarting,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+        {
+          pal::LockGuard<pal::Mutex> lk(ctrl_mu_);
+          spawning_ = true;
+          disp_entered_ = false;
+        }
+
+        const DispatcherOptions &use_opts =
+            override_opts ? *override_opts : default_opts_;
+        pal::ThreadOptions topts{};
+        topts.stack_bytes = (use_opts.stack_bytes > 0u)
+                                ? use_opts.stack_bytes
+                                : UMX_DISPATCHER_STACK_BYTES_DEFAULT;
+        topts.stack_buf = use_opts.stack_buf;
+        topts.priority = use_opts.priority;
+        topts.name = use_opts.name ? use_opts.name : "umx_disp";
+        topts.explicit_sched = true;
+
+        bool started_ok = false;
+        if (AtomicDecIfPositive(g_disp_start_fail_count)) {
+          started_ok = false;
+        } else {
+          started_ok =
+              thread_.Start(&NotifyHub::DispatcherThreadEntry, this, topts);
+        }
+
+        if (!started_ok) {
+          pal::LockGuard<pal::Mutex> lk(ctrl_mu_);
+          spawning_ = false;
+          state_.store(kNone, std::memory_order_seq_cst);
+          HandleStartFailureLocked();
+          start_cv_.NotifyAll();
+          return UMX_ERR_NO_MEM;
+        }
+
+        {
+          pal::UniqueLock<pal::Mutex> lk(ctrl_mu_);
+          spawning_ = false;
+          if (disp_entered_ &&
+              state_.load(std::memory_order_acquire) == kStarting) {
+            state_.store(kRunning, std::memory_order_seq_cst);
+          }
+          start_cv_.NotifyAll();
+          if (wait_if_starting) {
+            while (state_.load(std::memory_order_acquire) == kStarting &&
+                   stop_requested_.load(std::memory_order_acquire) == 0u) {
+              dispatcher_wake_.Signal();
+              start_cv_.Wait(ctrl_mu_);
+            }
+          }
+        }
+        dispatcher_wake_.Signal();
+        return UMX_OK;
+      }
+      continue;
+    }
+
+    // st == kStarting: another caller is creating the dispatcher thread.
+    if (!wait_if_starting) {
+      return UMX_OK;
+    }
+    {
+      pal::UniqueLock<pal::Mutex> lk(ctrl_mu_);
+      while (state_.load(std::memory_order_acquire) == kStarting &&
+             stop_requested_.load(std::memory_order_acquire) == 0u) {
+        start_cv_.Wait(ctrl_mu_);
+      }
+      if (state_.load(std::memory_order_acquire) == kRunning) {
+        return UMX_OK;
+      }
+      if (state_.load(std::memory_order_acquire) == kStopped) {
+        return UMX_ERR_CANCELED;
+      }
+    }
+  }
+}
+
+void NotifyHub::StopDispatcher() noexcept {
+  bool need_join = false;
+  {
+    pal::UniqueLock<pal::Mutex> lk(ctrl_mu_);
+    while (spawning_ || state_.load(std::memory_order_acquire) == kStarting) {
+      dispatcher_wake_.Signal();
+      start_cv_.Wait(ctrl_mu_);
+    }
+    stop_requested_.store(1u, std::memory_order_seq_cst);
+    const uint32_t st = state_.load(std::memory_order_acquire);
+    if (st != kStopped) {
+      state_.store(kStopped, std::memory_order_seq_cst);
+      need_join = thread_.joinable();
+    }
+    start_cv_.NotifyAll();
+    ctrl_space_cv_.NotifyAll();
+  }
+  dispatcher_wake_.Signal();
+  if (need_join) {
+    thread_.Join();
+  }
+  DrainControlQueue();
+}
+
+void NotifyHub::Shutdown() noexcept {
+  if (shutdown_done_) {
+    return;
+  }
+  shutdown_done_ = true;
+  StopDispatcher();
+
+  for (uint32_t c = 1u; c < kMaxChunks; ++c) {
+    TopicNotifySlot *chunk =
+        chunks_[c].exchange(nullptr, std::memory_order_acq_rel);
+    if (chunk) {
+      for (uint32_t i = 0u; i < kChunkSlots; ++i) {
+        chunk[i].~TopicNotifySlot();
+      }
+      pal::FreeAligned(chunk);
+    }
+  }
+  allocated_slots_.store(kChunkSlots, std::memory_order_release);
+  if (hub_id_ > 0u) {
+    UnregisterDynamicHub(hub_id_);
+  }
+}
+
+umx_err NotifyHub::DrainExternal() noexcept {
+  if (mode_ != DispatcherMode::kExternal) {
+    return UMX_ERR_STATE;
+  }
+  uint32_t expected = 0u;
+  if (!external_draining_.compare_exchange_strong(expected, 1u,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_acquire)) {
+    return UMX_ERR_BUSY;
+  }
+  const uint64_t self = pal::CurrentThreadId();
+  disp_tid_lo_.store(static_cast<uint32_t>(self & 0xFFFFFFFFu),
+                     std::memory_order_release);
+  disp_tid_hi_.store(static_cast<uint32_t>(self >> 32u),
+                     std::memory_order_release);
+
+  DrainOnce();
+
+  disp_tid_lo_.store(0u, std::memory_order_release);
+  disp_tid_hi_.store(0u, std::memory_order_release);
+  external_draining_.store(0u, std::memory_order_release);
+  return UMX_OK;
+}
+
+umx_err NotifyHub::RegisterWatcher(ChannelHotHeader *hot, WatcherNode *node,
+                                   const umx_waker_t &waker,
+                                   bool wake_on_add) noexcept {
+  if (!hot || !node || node->registered) {
+    return UMX_ERR_INVALID;
+  }
+  if (waker.adapter_kind == UMX_WAKER_ADAPTER_CALLBACK) {
+    if (!waker.on_ready) {
+      return UMX_ERR_INVALID;
+    }
+  } else {
+    if (waker.adapter_kind == UMX_WAKER_ADAPTER_POSIX_EVENTFD) {
+      if (static_cast<int>(waker.extra) < 0) {
+        return UMX_ERR_INVALID;
+      }
+    } else if (!waker.ctx) {
+      return UMX_ERR_INVALID;
+    }
+  }
+
+  uint32_t tid = 0u;
+  {
+    pal::LockGuard<pal::Mutex> lk(ctrl_mu_);
+    if (state_.load(std::memory_order_acquire) == kStopped) {
+      return UMX_ERR_CANCELED;
+    }
+    tid = BindTopicSlotLocked(hot);
+  }
+  if (tid == 0u) {
+    return UMX_ERR_NO_MEM;
+  }
+
+  TopicNotifySlot *slot = GetSlot(tid);
+  if (!slot) {
+    return UMX_ERR_INVALID;
+  }
+
+  // Try vetted single-slot direct fast path first.
+  if (waker.adapter_kind != UMX_WAKER_ADAPTER_CALLBACK) {
+    pal::LockGuard<pal::Mutex> dlk(direct_mu_);
+    if (slot->direct_state.load(std::memory_order_acquire) == 0u) {
+      slot->direct_kind = waker.adapter_kind;
+      slot->direct_target = waker.ctx;
+      slot->direct_extra = waker.extra;
+      slot->direct_state.store(1u, std::memory_order_release);
+      hot->notify_flags.fetch_or(ChannelHotHeader::kFlagHasDirect,
+                                 std::memory_order_seq_cst);
+      node->prev = nullptr;
+      node->next = nullptr;
+      node->hub = this;
+      node->hot = hot;
+      node->topic_id = tid;
+      node->waker = waker;
+      node->add_epoch_snap = 0u;
+      node->wake_on_add = wake_on_add;
+      node->is_direct_slot = true;
+      node->linked = false;
+      node->registered = true;
+      return UMX_OK;
+    }
+    // 2+ direct adapters on the same topic overflow cleanly to dispatcher.
+  }
+
+  uint32_t epoch_snap = 0u;
+  {
+    pal::UniqueLock<pal::Mutex> lk(ctrl_mu_);
+    uint32_t st = state_.load(std::memory_order_acquire);
+    if (st == kStopped) {
+      return UMX_ERR_CANCELED;
+    }
+    if (mode_ == DispatcherMode::kExplicitOnly && st != kRunning) {
+      return UMX_ERR_STATE;
+    }
+    while (ctrl_count_ >= kCtrlRingCap) {
+      if (st == kNone || st == kStopped ||
+          stop_requested_.load(std::memory_order_acquire) != 0u) {
+        return (st == kStopped) ? UMX_ERR_CANCELED : UMX_ERR_FULL;
+      }
+      dispatcher_wake_.Signal();
+      ctrl_space_cv_.Wait(ctrl_mu_);
+      st = state_.load(std::memory_order_acquire);
+    }
+
+    slot->ref_watchers.fetch_add(1u, std::memory_order_seq_cst);
+    hot->notify_flags.fetch_or(ChannelHotHeader::kFlagHasWatchers,
+                               std::memory_order_seq_cst);
+    epoch_snap = slot->dispatch_epoch.load(std::memory_order_seq_cst);
+
+    node->prev = nullptr;
+    node->next = nullptr;
+    node->hub = this;
+    node->hot = hot;
+    node->topic_id = tid;
+    node->waker = waker;
+    node->add_epoch_snap = epoch_snap;
+    node->wake_on_add = wake_on_add;
+    node->is_direct_slot = false;
+    node->linked = false;
+    node->registered = true;
+
+    ControlCmd cmd{};
+    cmd.kind = ControlCmd::kAdd;
+    cmd.topic_id = tid;
+    cmd.node = node;
+    cmd.epoch_snap = epoch_snap;
+    cmd.ack_ev = nullptr;
+    (void)PushControlCmdLocked(cmd);
+  }
+
+  const umx_err drc = StartDispatcher(nullptr, /*wait_if_starting=*/false);
+  if (drc != UMX_OK) {
+    UnregisterWatcher(node);
+    return drc;
+  }
+
+  dispatcher_wake_.Signal();
+  return UMX_OK;
+}
+
+void NotifyHub::UnregisterWatcher(WatcherNode *node) noexcept {
+  if (!node || !node->registered) {
+    return;
+  }
+  ChannelHotHeader *hot = node->hot;
+  TopicNotifySlot *slot = GetSlot(node->topic_id);
+
+  if (node->is_direct_slot) {
+    if (slot) {
+      pal::LockGuard<pal::Mutex> dlk(direct_mu_);
+      if (hot && slot->hot.load(std::memory_order_acquire) == hot) {
+        hot->notify_flags.fetch_and(~ChannelHotHeader::kFlagHasDirect,
+                                    std::memory_order_seq_cst);
+      }
+      (void)direct_drain_ev_.TryWait();
+      uint32_t st = slot->direct_state.load(std::memory_order_acquire);
+      while (st != 0u) {
+        const uint32_t next = ((st & ~TopicNotifySlot::kDirectClosing) - 1u) |
+                              TopicNotifySlot::kDirectClosing;
+        if (slot->direct_state.compare_exchange_weak(
+                st, next, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+          break;
+        }
+      }
+      while ((slot->direct_state.load(std::memory_order_acquire) &
+              ~TopicNotifySlot::kDirectClosing) != 0u) {
+        direct_drain_ev_.Wait();
+      }
+      slot->direct_kind = 0u;
+      slot->direct_target = nullptr;
+      slot->direct_extra = 0u;
+      slot->direct_state.store(0u, std::memory_order_release);
+    }
+    node->is_direct_slot = false;
+    node->registered = false;
+    node->hub = nullptr;
+    node->hot = nullptr;
+    node->topic_id = 0u;
+    return;
+  }
+
+  if (IsOnDispatcherThread()) {
+    if (node->linked) {
+      UnlinkWatcher(slot, node);
+      ReleaseWatcherRef(slot);
+    } else {
+      pal::LockGuard<pal::Mutex> lk(ctrl_mu_);
+      if (RemovePendingAddLocked(node)) {
+        ReleaseWatcherRef(slot);
+      }
+    }
+    node->registered = false;
+    node->hub = nullptr;
+    node->hot = nullptr;
+    node->topic_id = 0u;
+    return;
+  }
+
+  pal::WakeEvent ack_ev;
+  bool wait_ack = false;
+  {
+    pal::UniqueLock<pal::Mutex> lk(ctrl_mu_);
+    uint32_t st = state_.load(std::memory_order_acquire);
+    if (st == kNone || st == kStopped || mode_ == DispatcherMode::kExternal) {
+      bool was_pending = RemovePendingAddLocked(node);
+      if (node->linked) {
+        UnlinkWatcher(slot, node);
+        was_pending = true;
+      }
+      if (was_pending) {
+        ReleaseWatcherRef(slot);
+      }
+    } else {
+      while (ctrl_count_ >= kCtrlRingCap &&
+             (st == kStarting || st == kRunning)) {
+        dispatcher_wake_.Signal();
+        ctrl_space_cv_.Wait(ctrl_mu_);
+        st = state_.load(std::memory_order_acquire);
+      }
+      if (st == kNone || st == kStopped) {
+        bool was_pending = RemovePendingAddLocked(node);
+        if (node->linked) {
+          UnlinkWatcher(slot, node);
+          was_pending = true;
+        }
+        if (was_pending) {
+          ReleaseWatcherRef(slot);
+        }
+      } else {
+        ControlCmd cmd{};
+        cmd.kind = ControlCmd::kRemove;
+        cmd.topic_id = node->topic_id;
+        cmd.node = node;
+        cmd.epoch_snap = 0u;
+        cmd.ack_ev = &ack_ev;
+        wait_ack = PushControlCmdLocked(cmd);
+      }
+    }
+  }
+
+  if (wait_ack) {
+    dispatcher_wake_.Signal();
+    ack_ev.Wait();
+  }
+
+  node->registered = false;
+  node->linked = false;
+  node->hub = nullptr;
+  node->hot = nullptr;
+  node->topic_id = 0u;
+}
+
+void NotifyHub::DrainControlQueue() noexcept {
+  for (;;) {
+    ControlCmd cmd{};
+    {
+      pal::LockGuard<pal::Mutex> lk(ctrl_mu_);
+      if (!PopControlCmdLocked(&cmd)) {
+        break;
+      }
+    }
+
+    TopicNotifySlot *slot = GetSlot(cmd.topic_id);
+    if (cmd.kind == ControlCmd::kAdd) {
+      WatcherNode *n = cmd.node;
+      if (!n) {
+        if (slot) ReleaseWatcherRef(slot);
+        continue;
+      }
+      ChannelHotHeader *h =
+          slot ? slot->hot.load(std::memory_order_acquire) : nullptr;
+      if (!slot || slot->in_use.load(std::memory_order_acquire) == 0u ||
+          h == nullptr) {
+        ReleaseWatcherRef(slot);
+        continue;
+      }
+      LinkWatcher(slot, n);
+      h->notify_flags.fetch_or(ChannelHotHeader::kFlagHasWatchers,
+                               std::memory_order_seq_cst);
+      const uint32_t cur_ep =
+          slot->dispatch_epoch.load(std::memory_order_acquire);
+      if (n->wake_on_add || cur_ep != cmd.epoch_snap) {
+        if (n->waker.adapter_kind == UMX_WAKER_ADAPTER_CALLBACK) {
+          if (n->waker.on_ready) {
+            n->waker.on_ready(n->waker.ctx, n->waker.sub_token);
+          }
+        } else {
+          InvokeDirectAdapter(n->waker.adapter_kind, n->waker.ctx,
+                              n->waker.extra);
+        }
+      }
+    } else if (cmd.kind == ControlCmd::kRemove) {
+      if (cmd.node && slot && cmd.node->linked) {
+        UnlinkWatcher(slot, cmd.node);
+        ReleaseWatcherRef(slot);
+      } else if (slot && cmd.node && cmd.node->registered) {
+        // Handle edge case where node wasn't linked yet; keep ref balanced.
+        ReleaseWatcherRef(slot);
+      }
+      if (cmd.ack_ev) {
+        cmd.ack_ev->Signal();
+      }
+    }
+  }
+}
+
+void NotifyHub::DispatchTopic(uint32_t topic_id) noexcept {
+  TopicNotifySlot *slot = GetSlot(topic_id);
+  ChannelHotHeader *h =
+      slot ? slot->hot.load(std::memory_order_acquire) : nullptr;
+  if (!slot || slot->in_use.load(std::memory_order_acquire) == 0u ||
+      h == nullptr) {
+    return;
+  }
+
+  // Clear dirty BEFORE invoking callbacks so concurrent publishes re-trigger.
+  h->notify_flags.fetch_and(~ChannelHotHeader::kFlagDirty,
+                            std::memory_order_seq_cst);
+  const uint32_t next_ep =
+      slot->dispatch_epoch.load(std::memory_order_relaxed) + 1u;
+  slot->dispatch_epoch.store(next_ep, std::memory_order_release);
+  dispatched_events_.fetch_add(1u, std::memory_order_relaxed);
+
+  WatcherNode *w = slot->watchers_head;
+  while (w != nullptr) {
+    cur_iter_next_ = w->next;
+    const umx_waker_t waker = w->waker;
+    if (waker.adapter_kind == UMX_WAKER_ADAPTER_CALLBACK) {
+      if (waker.on_ready) {
+        waker.on_ready(waker.ctx, waker.sub_token);
+      }
+    } else {
+      InvokeDirectAdapter(waker.adapter_kind, waker.ctx, waker.extra);
+    }
+    w = cur_iter_next_;
+    cur_iter_next_ = nullptr;
+  }
+}
+
+void NotifyHub::RescanAllTopics(bool count_as_overflow) noexcept {
+  if (count_as_overflow) {
+    rescan_all_count_.fetch_add(1u, std::memory_order_relaxed);
+  }
+  const uint32_t total = allocated_slots_.load(std::memory_order_acquire);
+  for (uint32_t tid = 1u; tid <= total; ++tid) {
+    TopicNotifySlot *slot = GetSlot(tid);
+    if (!slot || slot->in_use.load(std::memory_order_acquire) == 0u ||
+        slot->watchers_head == nullptr) {
+      continue;
+    }
+    ChannelHotHeader *h = slot->hot.load(std::memory_order_acquire);
+    if (h != nullptr &&
+        (h->notify_flags.load(std::memory_order_acquire) &
+         ChannelHotHeader::kFlagDirty) != 0u) {
+      DispatchTopic(tid);
+    }
+  }
+}
+
+void NotifyHub::DrainOnce() noexcept {
+  DrainControlQueue();
+  if (event_ring_.ConsumeRescanAll()) {
+    RescanAllTopics(/*count_as_overflow=*/true);
+  }
+  uint32_t tid = 0u;
+  while (event_ring_.TryPop(&tid)) {
+    DrainControlQueue();
+    DispatchTopic(tid);
+  }
+  DrainControlQueue();
+}
+
+void NotifyHub::DispatcherThreadEntry(void *raw) noexcept {
+  static_cast<NotifyHub *>(raw)->DispatcherMain();
+}
+
+void NotifyHub::DispatcherMain() noexcept {
+  const uint64_t tid = pal::CurrentThreadId();
+  disp_tid_lo_.store(static_cast<uint32_t>(tid & 0xFFFFFFFFu),
+                     std::memory_order_release);
+  disp_tid_hi_.store(static_cast<uint32_t>(tid >> 32u),
+                     std::memory_order_release);
+  {
+    pal::LockGuard<pal::Mutex> lk(ctrl_mu_);
+    disp_entered_ = true;
+    if (!spawning_ && state_.load(std::memory_order_acquire) == kStarting) {
+      state_.store(kRunning, std::memory_order_seq_cst);
+      start_cv_.NotifyAll();
+    }
+  }
+
+  // Drain any control commands queued before thread startup, then scan once
+  // for pre-existing events without charging an overflow rescan.
+  DrainControlQueue();
+  RescanAllTopics(/*count_as_overflow=*/false);
+
+  while (stop_requested_.load(std::memory_order_acquire) == 0u) {
+    DrainOnce();
+    if (stop_requested_.load(std::memory_order_acquire) != 0u) {
+      break;
+    }
+    dispatcher_wake_.Wait();
+  }
+
+  DrainControlQueue();
+  disp_tid_lo_.store(0u, std::memory_order_release);
+  disp_tid_hi_.store(0u, std::memory_order_release);
+}
+
+NotifyStats NotifyHub::stats() const noexcept {
+  NotifyStats s{};
+  s.dispatched_events = dispatched_events_.load(std::memory_order_acquire);
+  s.rescan_all_count = rescan_all_count_.load(std::memory_order_acquire);
+  s.event_overflow_count = event_ring_.overflow_count();
+  return s;
+}
+
+void NotifyHotHeader(ChannelHotHeader *hot) noexcept {
+  if (!hot) {
+    return;
+  }
+#if !defined(UMX_TSAN_ACTIVE)
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+  const uint32_t flags = hot->notify_flags.load(std::memory_order_seq_cst);
+  if (UMX_LIKELY((flags & ChannelHotHeader::kFlagAnyActive) == 0u)) {
+    return;
+  }
+
+  const uint32_t packed = hot->notify_topic_id.load(std::memory_order_acquire);
+  const uint32_t hub_id = ChannelHotHeader::UnpackHubId(packed);
+  const uint32_t tid = ChannelHotHeader::UnpackTopicId(packed);
+  if (tid == 0u || hub_id >= kMaxNotifyHubs) {
+    return;
+  }
+  NotifyHub *hub = g_hubs[hub_id].load(std::memory_order_acquire);
+  if (!hub) {
+    return;
+  }
+  NotifyHub::TopicNotifySlot *slot = hub->GetSlot(tid);
+  if (!slot) {
+    return;
+  }
+
+  if ((flags & ChannelHotHeader::kFlagHasDirect) != 0u) {
+    uint32_t st = slot->direct_state.load(std::memory_order_acquire);
+    while (st != 0u && (st & NotifyHub::TopicNotifySlot::kDirectClosing) == 0u) {
+      if (slot->direct_state.compare_exchange_weak(
+              st, st + 1u, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        NotifyHub::InvokeDirectAdapter(slot->direct_kind, slot->direct_target,
+                                       slot->direct_extra);
+        const uint32_t prev =
+            slot->direct_state.fetch_sub(1u, std::memory_order_acq_rel);
+        if (UMX_UNLIKELY(prev ==
+                         (NotifyHub::TopicNotifySlot::kDirectClosing | 1u))) {
+          hub->direct_drain_ev_.Signal();
+        }
+        break;
+      }
+    }
+  }
+
+  if ((flags & ChannelHotHeader::kFlagHasWatchers) != 0u) {
+    const uint32_t prev = hot->notify_flags.fetch_or(
+        ChannelHotHeader::kFlagDirty, std::memory_order_acq_rel);
+    if ((prev & ChannelHotHeader::kFlagDirty) == 0u) {
+      (void)hub->event_ring_.TryPush(tid);
+      hub->dispatcher_wake_.Signal();
+    }
+  }
+}
+
+void UnbindHotHeader(ChannelHotHeader *hot) noexcept {
+  NotifyHub *hub = ResolveHubForHot(hot);
+  if (hub) {
+    hub->UnbindTopicSlot(hot);
+  }
+}
+
+}  // namespace detail
+}  // namespace umx

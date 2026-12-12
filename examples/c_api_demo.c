@@ -24,20 +24,18 @@ int main(void) {
     return 1;
   }
 
-  umx_topic_qos_t qos;
-  umx_topic_qos_default(&qos);
-  qos.type_hash = umx_type_hash("temp_sample_t", (uint32_t)sizeof(temp_sample_t),
+  umx_topic_config_t cfg;
+  umx_topic_config_default(&cfg);
+  cfg.type_hash = umx_type_hash("temp_sample_t", (uint32_t)sizeof(temp_sample_t),
                                 (uint32_t)alignof(temp_sample_t), 1u);
-  qos.payload_size = (uint32_t)sizeof(temp_sample_t);
-  qos.payload_align = (uint32_t)alignof(temp_sample_t);
-  qos.scope = UMX_SCOPE_PROCESS;
-  qos.enable_meta = true;
+  cfg.payload_size = (uint32_t)sizeof(temp_sample_t);
+  cfg.payload_align = (uint32_t)alignof(temp_sample_t);
+  cfg.enable_meta = true;
 
   umx_pub_t *pub = NULL;
   umx_sub_t *sub = NULL;
-  if (umx_pub_create(node, "/sensor/temp", &qos, &pub) != UMX_OK ||
-      umx_sub_create(node, "/sensor/temp", &qos, UMX_CONSUME_SEQUENTIAL,
-                     &sub) != UMX_OK) {
+  if (umx_pub_create(node, "/sensor/temp", &cfg, &pub) != UMX_OK ||
+      umx_sub_create(node, "/sensor/temp", &cfg, NULL, &sub) != UMX_OK) {
     return 1;
   }
 
@@ -46,7 +44,7 @@ int main(void) {
 
   temp_sample_t out;
   umx_sample_meta_t meta;
-  if (umx_sub_try_take(sub, &out, (uint32_t)sizeof(out), &meta) == UMX_OK) {
+  if (umx_sub_try_recv(sub, &out, (uint32_t)sizeof(out), &meta) == UMX_OK) {
     printf("[C11] tick=%u temp=%.1f C (source=%u)\n", out.tick,
            (double)out.temp_c, meta.source_id);
   }

@@ -215,29 +215,28 @@ TEST(UmxSerializationTest, DirectStlContainersZeroMacroRoundTrip) {
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  umx::BytesTopicQos qos = umx::EncodedTopic<std::string>::DefaultQos();
-  qos.scope = umx::Scope::kProcess;
-  auto pub_str = umx::AdvertiseEncoded<std::string>(node, "/stl/str", qos);
-  auto sub_str = umx::SubscribeEncoded<std::string>(node, "/stl/str", qos);
+  const umx::BytesTopicConfig cfg = umx::BytesTopicConfig::Broadcast(65536u);
+  auto pub_str = umx::AdvertiseEncoded<std::string>(node, "/stl/str", cfg);
+  auto sub_str = umx::SubscribeEncoded<std::string>(node, "/stl/str", cfg);
   ASSERT_TRUE(pub_str.valid() && sub_str.valid());
 
   ASSERT_EQ(pub_str.Publish("hello zero-macro UMX!"), UMX_OK);
   std::string got_s;
-  ASSERT_EQ(sub_str.TryTake(&got_s), UMX_OK);
-  EXPECT_EQ(got_s, "hello zero-macro UMX!");
+  ASSERT_EQ(sub_str.TryRecv(&got_s), UMX_OK);
+  ASSERT_EQ(got_s, "hello zero-macro UMX!");
 
   // std::vector<std::string>
   auto pub_vec =
-      umx::AdvertiseEncoded<std::vector<std::string>>(node, "/stl/vec", qos);
+      umx::AdvertiseEncoded<std::vector<std::string>>(node, "/stl/vec", cfg);
   auto sub_vec =
-      umx::SubscribeEncoded<std::vector<std::string>>(node, "/stl/vec", qos);
+      umx::SubscribeEncoded<std::vector<std::string>>(node, "/stl/vec", cfg);
   ASSERT_TRUE(pub_vec.valid() && sub_vec.valid());
 
   std::vector<std::string> in_vec{"alpha", "", "gamma-123"};
   ASSERT_EQ(pub_vec.Publish(in_vec), UMX_OK);
   std::vector<std::string> out_vec;
-  ASSERT_EQ(sub_vec.TryTake(&out_vec), UMX_OK);
-  EXPECT_EQ(out_vec, in_vec);
+  ASSERT_EQ(sub_vec.TryRecv(&out_vec), UMX_OK);
+  ASSERT_EQ(out_vec, in_vec);
 }
 
 #if __cplusplus >= 201703L
@@ -248,11 +247,9 @@ TEST(UmxSerializationTest, Cxx17ZeroMacroNestedAggregateRoundTripAndCorruption) 
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  auto qos = umx::EncodedTopic<MissionPlan>::DefaultQos();
-  qos.scope = umx::Scope::kProcess;
-  qos.arena_bytes = 16384u;
-  qos.enable_meta = true;
-  const umx::EncodedTopic<MissionPlan> kMission("/nav/mission", qos);
+  umx::BytesTopicConfig cfg = umx::BytesTopicConfig::Broadcast(16384u);
+  cfg.enable_meta = true;
+  const umx::EncodedTopic<MissionPlan> kMission("/nav/mission", cfg);
 
   auto pub = umx::AdvertiseEncoded(node, kMission);
   auto sub = umx::SubscribeEncoded(node, kMission);
@@ -283,47 +280,47 @@ TEST(UmxSerializationTest, Cxx17ZeroMacroNestedAggregateRoundTripAndCorruption) 
 
   MissionPlan out{};
   umx::SampleMeta meta{};
-  ASSERT_EQ(sub.TryTake(&out, &meta), UMX_OK);
-  EXPECT_EQ(meta.stamp_ns, 5555ULL);
-  EXPECT_EQ(meta.flags, UMX_FLAG_KEYFRAME);
+  ASSERT_EQ(sub.TryRecv(&out, &meta), UMX_OK);
+  ASSERT_EQ(meta.stamp_ns, 5555ULL);
+  ASSERT_EQ(meta.flags, UMX_FLAG_KEYFRAME);
 
-  EXPECT_EQ(out.mission_id, in.mission_id);
-  EXPECT_EQ(out.active, in.active);
-  EXPECT_EQ(out.name, in.name);
+  ASSERT_EQ(out.mission_id, in.mission_id);
+  ASSERT_EQ(out.active, in.active);
+  ASSERT_EQ(out.name, in.name);
   ASSERT_EQ(out.waypoints.size(), 2u);
-  EXPECT_DOUBLE_EQ(out.waypoints[0].x, 1.25);
-  EXPECT_EQ(out.waypoints[1].kind, SensorKind::kCam);
-  EXPECT_EQ(out.raw_blob, in.raw_blob);
-  EXPECT_EQ(out.home_xyz, in.home_xyz);
-  EXPECT_EQ(out.flags_arr[0], -7);
-  EXPECT_EQ(out.flags_arr[1], 1024);
-  EXPECT_EQ(out.owner, in.owner);
-  EXPECT_EQ(out.meta_tuple, in.meta_tuple);
-  EXPECT_EQ(out.params, in.params);
-  EXPECT_EQ(out.labels, in.labels);
-  EXPECT_EQ(out.allowed_zones, in.allowed_zones);
+  ASSERT_DOUBLE_EQ(out.waypoints[0].x, 1.25);
+  ASSERT_EQ(out.waypoints[1].kind, SensorKind::kCam);
+  ASSERT_EQ(out.raw_blob, in.raw_blob);
+  ASSERT_EQ(out.home_xyz, in.home_xyz);
+  ASSERT_EQ(out.flags_arr[0], -7);
+  ASSERT_EQ(out.flags_arr[1], 1024);
+  ASSERT_EQ(out.owner, in.owner);
+  ASSERT_EQ(out.meta_tuple, in.meta_tuple);
+  ASSERT_EQ(out.params, in.params);
+  ASSERT_EQ(out.labels, in.labels);
+  ASSERT_EQ(out.allowed_zones, in.allowed_zones);
   ASSERT_TRUE(out.note.has_value());
-  EXPECT_EQ(*out.note, "zero-macro optional present");
-  EXPECT_FALSE(out.timeout_s.has_value());
+  ASSERT_EQ(*out.note, "zero-macro optional present");
+  ASSERT_FALSE(out.timeout_s.has_value());
 
   // Zero-trust decode protection against malicious/corrupted buffers:
   // 1) Bogus 0xFFFFFFFF string length -> must NOT OOM; returns false!
   uint8_t evil[8] = {0xFFu, 0xFFu, 0xFFu, 0xFFu, 'a', 'b', 'c', 'd'};
   std::string decoded_evil;
-  EXPECT_FALSE(umx::Codec<std::string>::Decode(evil, sizeof(evil), &decoded_evil));
+  ASSERT_FALSE(umx::Codec<std::string>::Decode(evil, sizeof(evil), &decoded_evil));
   // 2) Truncated MissionPlan buffer -> returns false!
   uint8_t trunc[12]{};
   MissionPlan decoded_trunc{};
-  EXPECT_FALSE(umx::Codec<MissionPlan>::Decode(trunc, sizeof(trunc), &decoded_trunc));
+  ASSERT_FALSE(umx::Codec<MissionPlan>::Decode(trunc, sizeof(trunc), &decoded_trunc));
   // 3) Trailing garbage byte -> rejected!
   uint8_t extra[8]{};
   uint32_t enc_len = 0u;
   ASSERT_TRUE(umx::Codec<uint32_t>::Encode(123u, extra, sizeof(extra), &enc_len));
   ASSERT_EQ(enc_len, 4u);
   uint32_t out_u32 = 0u;
-  EXPECT_FALSE(umx::Codec<uint32_t>::Decode(extra, 5u, &out_u32));
-  EXPECT_TRUE(umx::Codec<uint32_t>::Decode(extra, 4u, &out_u32));
-  EXPECT_EQ(out_u32, 123u);
+  ASSERT_FALSE(umx::Codec<uint32_t>::Decode(extra, 5u, &out_u32));
+  ASSERT_TRUE(umx::Codec<uint32_t>::Decode(extra, 4u, &out_u32));
+  ASSERT_EQ(out_u32, 123u);
 }
 
 #endif  // __cplusplus >= 201703L
@@ -367,11 +364,9 @@ TEST(UmxSerializationTest, FlatBuffersZeroCopyTypedBytesViewAndVerifier) {
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  auto qos = umx::FlatBufferTopic<MockFbsLidarTable>::DefaultQos();
-  qos.scope = umx::Scope::kProcess;
-  qos.policy = umx::QueuePolicy::kReliable;
-  qos.enable_meta = true;
-  const umx::FlatBufferTopic<MockFbsLidarTable> kLidar("/sensor/lidar_fbs", qos);
+  umx::BytesTopicConfig cfg = umx::BytesTopicConfig::Stream(65536u);
+  cfg.enable_meta = true;
+  const umx::FlatBufferTopic<MockFbsLidarTable> kLidar("/sensor/lidar_fbs", cfg);
 
   auto pub = umx::AdvertiseFlatBuffer(node, kLidar);
   auto sub1 = umx::SubscribeFlatBuffer(node, kLidar);
@@ -385,12 +380,12 @@ TEST(UmxSerializationTest, FlatBuffersZeroCopyTypedBytesViewAndVerifier) {
 
   // Zero-copy read by both subscribers: exact same shared memory pointer, 0 malloc!
   umx::TypedBytesView<MockFbsLidarTable> v1, v2;
-  ASSERT_EQ(sub1.TryTakeView(&v1), UMX_OK);
-  ASSERT_EQ(sub2.TryTakeView(&v2), UMX_OK);
-  EXPECT_EQ(v1.bytes(), v2.bytes());
-  EXPECT_EQ(v1->point_count, 1024u);
-  EXPECT_FLOAT_EQ(v1->range_m, 45.5f);
-  EXPECT_EQ(v1.meta().stamp_ns, 9001ULL);
+  ASSERT_EQ(sub1.TryRecv(&v1), UMX_OK);
+  ASSERT_EQ(sub2.TryRecv(&v2), UMX_OK);
+  ASSERT_EQ(v1.bytes(), v2.bytes());
+  ASSERT_EQ(v1->point_count, 1024u);
+  ASSERT_FLOAT_EQ(v1->range_m, 45.5f);
+  ASSERT_EQ(v1.meta().stamp_ns, 9001ULL);
   v1.Release();
   v2.Release();
 
@@ -399,8 +394,8 @@ TEST(UmxSerializationTest, FlatBuffersZeroCopyTypedBytesViewAndVerifier) {
   ASSERT_EQ(pub.PublishBuffer(reinterpret_cast<const uint8_t *>(&bad_tbl),
                               sizeof(bad_tbl)),
             UMX_OK);
-  EXPECT_EQ(sub1.TryTakeView(&v1), UMX_ERR_CORRUPTED);
-  EXPECT_FALSE(v1.valid());
+  ASSERT_EQ(sub1.TryRecv(&v1), UMX_ERR_CORRUPTED);
+  ASSERT_FALSE(v1.valid());
 }
 
 // ============================================================================
@@ -446,27 +441,26 @@ TEST(UmxSerializationTest, LocalObjectRingFunctionPointersLifecycleAndGroups) {
   {
     umx::LocalChannelConfig cfg{};
     cfg.queue_depth = 4u;
-    cfg.overflow = umx::OverflowPolicy::kOverwriteOldest;
-    cfg.durability = umx::Durability::kVolatile;
-    cfg.retention = umx::RetentionPolicy::kAtLeastOneConsumed;
+    cfg.mode = umx::TopicMode::kStream;
+    cfg.history = umx::History::kNone;
 
     umx::ObjectRing<TrackedCallbackTask> ring(cfg);
     ASSERT_TRUE(ring.valid());
 
-    // Competing strict group (2 workers) + best-effort stalled observer on same ring!
+    // Competing backpressured group (2 workers) + lossy stalled observer on same ring!
     umx::SubscribeOptions g_opts{};
-    g_opts.delivery = umx::DeliveryMode::kStrict;
+    g_opts.overflow = umx::OverflowMode::kBackpressure;
     g_opts.group_id = 10u;
 
     umx::SubscribeOptions be_opts{};
-    be_opts.delivery = umx::DeliveryMode::kBestEffort;
+    be_opts.overflow = umx::OverflowMode::kOverwrite;
 
     umx::ObjectReader<TrackedCallbackTask> w1, w2, obs;
     ASSERT_EQ(w1.Bind(ring, g_opts), UMX_OK);
     ASSERT_EQ(w2.Bind(ring, g_opts), UMX_OK);
     ASSERT_EQ(obs.Bind(ring, be_opts), UMX_OK);
 
-    // Fill queue_depth=4 -> 5th returns UMX_ERR_FULL due to strict group!
+    // Fill queue_depth=4 -> 5th returns UMX_ERR_FULL due to backpressured group!
     for (uint32_t i = 0; i < 4u; ++i) {
       int bias = static_cast<int>(i * 10u);
       ASSERT_EQ(ring.Publish(TrackedCallbackTask(
@@ -474,7 +468,7 @@ TEST(UmxSerializationTest, LocalObjectRingFunctionPointersLifecycleAndGroups) {
                     [bias](int v) { return v + bias; })),
                 UMX_OK);
     }
-    EXPECT_EQ(ring.Publish(TrackedCallbackTask(99u, "overflow", &DoubleIt,
+    ASSERT_EQ(ring.Publish(TrackedCallbackTask(99u, "overflow", &DoubleIt,
                                                [](int v) { return v; })),
               UMX_ERR_FULL);
 
@@ -482,38 +476,37 @@ TEST(UmxSerializationTest, LocalObjectRingFunctionPointersLifecycleAndGroups) {
     for (uint32_t i = 0; i < 4u; ++i) {
       TrackedCallbackTask got;
       auto &worker = (i % 2u == 0u) ? w1 : w2;
-      ASSERT_EQ(worker.TryTake(&got), UMX_OK);
-      EXPECT_EQ(got.task_id, i);
-      EXPECT_EQ(got.label, "job_" + std::to_string(i));
+      ASSERT_EQ(worker.TryRecv(&got), UMX_OK);
+      ASSERT_EQ(got.task_id, i);
+      ASSERT_EQ(got.label, "job_" + std::to_string(i));
       ASSERT_NE(got.raw_fn, nullptr);
-      EXPECT_EQ(got.raw_fn(5), 10);
-      EXPECT_EQ(got.closure(5), 5 + static_cast<int>(i * 10u));
+      ASSERT_EQ(got.raw_fn(5), 10);
+      ASSERT_EQ(got.closure(5), 5 + static_cast<int>(i * 10u));
     }
 
-    // Ring drained by strict group while best-effort obs stayed stalled -> pub flows!
+    // Ring drained by group while lossy obs stayed stalled -> pub flows!
     for (uint32_t i = 4u; i < 12u; ++i) {
       ASSERT_EQ(ring.Publish(TrackedCallbackTask(i, "next", &DoubleIt,
                                                  [](int v) { return v; })),
                 UMX_OK);
       TrackedCallbackTask got;
-      ASSERT_EQ(w1.TryTake(&got), UMX_OK);
-      EXPECT_EQ(got.task_id, i);
+      ASSERT_EQ(w1.TryRecv(&got), UMX_OK);
+      ASSERT_EQ(got.task_id, i);
     }
 
-    // Stalled best-effort observer dropped old items without stalling publisher.
+    // Stalled lossy observer dropped old items without stalling publisher.
     TrackedCallbackTask obs_got;
-    ASSERT_EQ(obs.TryTake(&obs_got), UMX_OK);
-    EXPECT_GT(obs.dropped_count(), 0u);
+    ASSERT_EQ(obs.TryRecv(&obs_got), UMX_OK);
+    ASSERT_GT(obs.dropped_count(), 0u);
   }
   // Exact 0 leaked C++ objects after ring teardown!
-  EXPECT_EQ(TrackedCallbackTask::live_instances.load(), 0);
+  ASSERT_EQ(TrackedCallbackTask::live_instances.load(), 0);
 }
 
 TEST(UmxSerializationTest, LocalObjectRingMoveOnlyUniquePtr) {
   umx::LocalChannelConfig cfg{};
   cfg.queue_depth = 4u;
-  cfg.overflow = umx::OverflowPolicy::kRejectNew;
-  cfg.durability = umx::Durability::kVolatile;
+  cfg.mode = umx::TopicMode::kQueue;
 
   umx::ObjectRing<std::unique_ptr<int>> ring(cfg);
   ASSERT_TRUE(ring.valid());
@@ -525,14 +518,14 @@ TEST(UmxSerializationTest, LocalObjectRingMoveOnlyUniquePtr) {
   ASSERT_EQ(ring.Publish(std::unique_ptr<int>(new int(5678))), UMX_OK);
 
   std::unique_ptr<int> out;
-  ASSERT_EQ(reader.TryTakeMove(&out), UMX_OK);
+  ASSERT_EQ(reader.TryRecvMove(&out), UMX_OK);
   ASSERT_NE(out, nullptr);
-  EXPECT_EQ(*out, 1234);
+  ASSERT_EQ(*out, 1234);
 
-  ASSERT_EQ(reader.TryTakeMove(&out), UMX_OK);
+  ASSERT_EQ(reader.TryRecvMove(&out), UMX_OK);
   ASSERT_NE(out, nullptr);
-  EXPECT_EQ(*out, 5678);
-  EXPECT_EQ(reader.TryTakeMove(&out), UMX_ERR_EMPTY);
+  ASSERT_EQ(*out, 5678);
+  ASSERT_EQ(reader.TryRecvMove(&out), UMX_ERR_EMPTY);
 }
 
 }  // namespace

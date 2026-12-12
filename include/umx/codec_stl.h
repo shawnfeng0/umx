@@ -890,19 +890,13 @@ struct EncodedTopic {
   using MessageType = T;
 
   const char *path;
-  BytesTopicQos qos;
+  BytesTopicConfig config;
   uint32_t type_hash;
 
   constexpr explicit EncodedTopic(const char *p,
-                                  BytesTopicQos q = DefaultQos(),
+                                  BytesTopicConfig cfg = BytesTopicConfig{},
                                   uint32_t hash = Codec<T>::kTypeHash) noexcept
-      : path(p), qos(q), type_hash(hash) {}
-
-  static constexpr BytesTopicQos DefaultQos() noexcept {
-    BytesTopicQos q{};
-    q.encoding = Codec<T>::kEncoding;
-    return q;
-  }
+      : path(p), config(cfg), type_hash(hash) {}
 };
 
 template <typename T>
@@ -957,7 +951,7 @@ class EncodedSubscriber {
   uint64_t expired_count() const noexcept { return sub_.expired_count(); }
   uint64_t dropped_count() const noexcept { return sub_.dropped_count(); }
   uint32_t group_id() const noexcept { return sub_.group_id(); }
-  bool is_strict() const noexcept { return sub_.is_strict(); }
+  bool has_backpressure() const noexcept { return sub_.has_backpressure(); }
 
   bool HasData() const noexcept { return sub_.HasData(); }
   umx_err WaitForData(int64_t timeout_ns,
@@ -965,11 +959,15 @@ class EncodedSubscriber {
     return sub_.WaitForData(timeout_ns, cancel);
   }
 
-  umx_err TryTake(T *out_msg, SampleMeta *meta_out = nullptr) noexcept {
-    return sub_.TryTakeDecoded<T>(out_msg, meta_out);
+  umx_err TryRecv(T *out_msg, SampleMeta *meta_out = nullptr) noexcept {
+    return sub_.TryRecvDecoded<T>(out_msg, meta_out);
   }
 
-  umx_err Take(T *out_msg, int64_t timeout_ns = -1,
+  umx_err TryRecvLatest(T *out_msg, SampleMeta *meta_out = nullptr) noexcept {
+    return sub_.TryRecvLatestDecoded<T>(out_msg, meta_out);
+  }
+
+  umx_err Recv(T *out_msg, int64_t timeout_ns = -1,
                SampleMeta *meta_out = nullptr,
                const std::atomic<bool> *cancel = nullptr) noexcept {
     if (!out_msg) return UMX_ERR_INVALID;
@@ -979,7 +977,7 @@ class EncodedSubscriber {
             ? (pal::MonotonicTimeNs() + static_cast<uint64_t>(timeout_ns))
             : 0u;
     for (;;) {
-      const umx_err rc = TryTake(out_msg, meta_out);
+      const umx_err rc = TryRecv(out_msg, meta_out);
       if (rc != UMX_ERR_EMPTY) return rc;
       if (timeout_ns == 0) return UMX_ERR_TIMEOUT;
       int64_t rem = -1;
@@ -993,26 +991,27 @@ class EncodedSubscriber {
     }
   }
 
-  WaitChannelItem MakeWaitItem() const noexcept { return sub_.MakeWaitItem(); }
+  detail::WaitChannelItem MakeWaitItem() const noexcept {
+    return sub_.MakeWaitItem();
+  }
 
  private:
   BytesSubscriber sub_{};
 };
 
 template <typename T>
-inline EncodedPublisher<T> AdvertiseEncoded(Node &node,
-                                            const EncodedTopic<T> &topic) noexcept {
-  return EncodedPublisher<T>(
-      node.AdvertiseBytes(topic.path, topic.qos, topic.type_hash));
+inline EncodedPublisher<T> AdvertiseEncoded(
+    Node &node, const EncodedTopic<T> &topic) noexcept {
+  return EncodedPublisher<T>(node.AdvertiseBytesWithEncoding(
+      topic.path, topic.config, Codec<T>::kEncoding, topic.type_hash));
 }
 
 template <typename T>
 inline EncodedPublisher<T> AdvertiseEncoded(
     Node &node, const char *path,
-    BytesTopicQos qos = EncodedTopic<T>::DefaultQos()) noexcept {
-  qos.encoding = Codec<T>::kEncoding;
-  return EncodedPublisher<T>(
-      node.AdvertiseBytes(path, qos, Codec<T>::kTypeHash));
+    BytesTopicConfig cfg = BytesTopicConfig{}) noexcept {
+  return EncodedPublisher<T>(node.AdvertiseBytesWithEncoding(
+      path, cfg, Codec<T>::kEncoding, Codec<T>::kTypeHash));
 }
 
 template <typename T>
@@ -1020,17 +1019,15 @@ inline EncodedSubscriber<T> SubscribeEncoded(
     Node &node, const EncodedTopic<T> &topic,
     const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
   return EncodedSubscriber<T>(
-      node.SubscribeBytes(topic.path, topic.qos, topic.type_hash, opts));
+      node.SubscribeBytes(topic.path, topic.config, topic.type_hash, opts));
 }
 
 template <typename T>
 inline EncodedSubscriber<T> SubscribeEncoded(
-    Node &node, const char *path,
-    BytesTopicQos qos = EncodedTopic<T>::DefaultQos(),
+    Node &node, const char *path, BytesTopicConfig cfg = BytesTopicConfig{},
     const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
-  qos.encoding = Codec<T>::kEncoding;
   return EncodedSubscriber<T>(
-      node.SubscribeBytes(path, qos, Codec<T>::kTypeHash, opts));
+      node.SubscribeBytes(path, cfg, Codec<T>::kTypeHash, opts));
 }
 
 }  // namespace umx

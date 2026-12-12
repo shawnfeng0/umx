@@ -64,25 +64,18 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  umx::TopicQos iqos{};
-  iqos.scope = umx::Scope::kProcess;
-  iqos.queue_depth = 8u;
-  iqos.durability = umx::Durability::kVolatile;
+  const auto icfg = umx::TopicConfig::Broadcast(8u, umx::History::kNone);
+  const auto bcfg =
+      umx::BytesTopicConfig::Broadcast(2048u, 64u, umx::History::kNone);
 
-  umx::BytesTopicQos bqos{};
-  bqos.scope = umx::Scope::kProcess;
-  bqos.queue_depth = 4u;
-  bqos.arena_bytes = 2048u;
-  bqos.durability = umx::Durability::kVolatile;
+  auto imu_pub = node.Advertise<ImuMsg>("/el/imu", icfg);
+  auto imu_sub = node.Subscribe<ImuMsg>("/el/imu", icfg);
 
-  auto imu_pub = node.Advertise<ImuMsg>("/el/imu", iqos);
-  auto imu_sub = node.Subscribe<ImuMsg>("/el/imu", iqos);
+  auto cmd_pub = node.Advertise<CmdMsg>("/el/cmd", icfg);
+  auto cmd_sub = node.Subscribe<CmdMsg>("/el/cmd", icfg);
 
-  auto cmd_pub = node.Advertise<CmdMsg>("/el/cmd", iqos);
-  auto cmd_sub = node.Subscribe<CmdMsg>("/el/cmd", iqos);
-
-  auto blob_pub = node.AdvertiseBytes("/el/blob", bqos);
-  auto blob_sub = node.SubscribeBytes("/el/blob", bqos);
+  auto blob_pub = node.AdvertiseBytes("/el/blob", bcfg);
+  auto blob_sub = node.SubscribeBytes("/el/blob", bcfg);
 
   auto raw_sub = node.SubscribeRaw("/el/cmd");
   ASSERT_TRUE(imu_pub && imu_sub && cmd_pub && cmd_sub && blob_pub &&
@@ -97,11 +90,11 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
   // 2-arg callback (msg, meta)
   auto h1 = loop.OnData(imu_sub, [&](const ImuMsg &m, const umx::SampleMeta &meta) {
     imu_sum.fetch_add(m.seq, std::memory_order_relaxed);
-    EXPECT_EQ(meta.payload_len, sizeof(ImuMsg));
+    ASSERT_EQ(meta.payload_len, sizeof(ImuMsg));
   });
   // 1-arg convenience callback (msg)
   auto h2 = loop.OnData(cmd_sub, [&](const CmdMsg &c) {
-    EXPECT_EQ(c.target, -7);
+    ASSERT_EQ(c.target, -7);
     cmd_count.fetch_add(1u, std::memory_order_relaxed);
   });
   // BytesSubscriber zero-copy view callback
@@ -111,7 +104,7 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
   // RawSubscriber callback
   auto h4 = loop.OnData(raw_sub, [&](umx::RawSubscriber &rs) {
     CmdMsg raw_c{};
-    if (rs.TryTake(&raw_c, sizeof(raw_c)) == UMX_OK) {
+    if (rs.TryRecv(&raw_c, sizeof(raw_c)) == UMX_OK) {
       raw_count.fetch_add(1u, std::memory_order_relaxed);
     }
   });
@@ -119,8 +112,8 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
 
   // Non-blocking poll when idle returns UMX_ERR_TIMEOUT.
   size_t dispatched = 99u;
-  EXPECT_EQ(loop.RunOnce(0, &dispatched), UMX_ERR_TIMEOUT);
-  EXPECT_EQ(dispatched, 0u);
+  ASSERT_EQ(loop.RunOnce(0, &dispatched), UMX_ERR_TIMEOUT);
+  ASSERT_EQ(dispatched, 0u);
 
   // Publish from background thread while main thread blocks inside RunOnce().
   std::thread prod([&]() {
@@ -147,10 +140,31 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
   }
   prod.join();
 
-  EXPECT_EQ(imu_sum.load(), 30u);
-  EXPECT_EQ(cmd_count.load(), 1u);
-  EXPECT_EQ(raw_count.load(), 1u);
-  EXPECT_EQ(last_blob, "frame_ok");
+  ASSERT_EQ(imu_sum.load(), 30u);
+  ASSERT_EQ(cmd_count.load(), 1u);
+  ASSERT_EQ(raw_count.load(), 1u);
+  ASSERT_EQ(last_blob, "frame_ok");
+
+  // Verify OnData(..., /*latest_only=*/true) collapses backlog to newest sample.
+  auto latest_sub = node.Subscribe<ImuMsg>("/el/imu_latest", icfg);
+  auto latest_pub = node.Advertise<ImuMsg>("/el/imu_latest", icfg);
+  ASSERT_TRUE(latest_sub && latest_pub);
+  uint32_t latest_calls = 0u;
+  uint32_t latest_seq = 0u;
+  auto hl = loop.OnData(
+      latest_sub,
+      [&](const ImuMsg &m) {
+        ++latest_calls;
+        latest_seq = m.seq;
+      },
+      /*latest_only=*/true);
+  ASSERT_TRUE(hl);
+  ASSERT_EQ(latest_pub.Publish(ImuMsg{1u, 0, 0, 0}), UMX_OK);
+  ASSERT_EQ(latest_pub.Publish(ImuMsg{2u, 0, 0, 0}), UMX_OK);
+  ASSERT_EQ(latest_pub.Publish(ImuMsg{3u, 0, 0, 0}), UMX_OK);
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(latest_calls, 1u);
+  ASSERT_EQ(latest_seq, 3u);
 }
 
 // ============================================================================
@@ -168,11 +182,9 @@ TEST(UmxEventLoopTest, DeadlineWatchdogAndPhaseAlignedPeriodicWithSimClock) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.durability = umx::Durability::kVolatile;
-  auto pub = node.Advertise<ImuMsg>("/sim/imu", qos);
-  auto sub = node.Subscribe<ImuMsg>("/sim/imu", qos);
+  const auto cfg = umx::TopicConfig::Broadcast(8u, umx::History::kNone);
+  auto pub = node.Advertise<ImuMsg>("/sim/imu", cfg);
+  auto sub = node.Subscribe<ImuMsg>("/sim/imu", cfg);
   ASSERT_TRUE(pub && sub);
 
   umx::EventLoop loop;
@@ -191,30 +203,30 @@ TEST(UmxEventLoopTest, DeadlineWatchdogAndPhaseAlignedPeriodicWithSimClock) {
 
   // Advance to +20 ms: periodic fires (1), watchdog does NOT fire yet.
   g_sim_clock_ns.store(1020ULL * umx::pal::kNsPerMs, std::memory_order_release);
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-  EXPECT_EQ(periodic_hits, 1);
-  EXPECT_EQ(watchdog_hits, 0);
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(periodic_hits, 1);
+  ASSERT_EQ(watchdog_hits, 0);
 
   // Advance to +40 ms and publish data: both data & periodic fire; watchdog resets to 1040+50=1090 ms!
   g_sim_clock_ns.store(1040ULL * umx::pal::kNsPerMs, std::memory_order_release);
   ASSERT_EQ(pub.Publish(ImuMsg{1u, 0, 0, 0}), UMX_OK);
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-  EXPECT_EQ(data_hits, 1);
-  EXPECT_EQ(periodic_hits, 2);
-  EXPECT_EQ(watchdog_hits, 0);
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(data_hits, 1);
+  ASSERT_EQ(periodic_hits, 2);
+  ASSERT_EQ(watchdog_hits, 0);
 
   // Advance to +65 ms (past original 1050 ms deadline, but before reset 1090 ms deadline):
   // periodic fires (3, phase-aligned to 1060 -> next 1080), watchdog still 0!
   g_sim_clock_ns.store(1065ULL * umx::pal::kNsPerMs, std::memory_order_release);
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-  EXPECT_EQ(periodic_hits, 3);
-  EXPECT_EQ(watchdog_hits, 0);
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(periodic_hits, 3);
+  ASSERT_EQ(watchdog_hits, 0);
 
   // Advance to +95 ms (past 1080 ms periodic & 1090 ms watchdog): both fire!
   g_sim_clock_ns.store(1095ULL * umx::pal::kNsPerMs, std::memory_order_release);
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
-  EXPECT_EQ(periodic_hits, 4);
-  EXPECT_EQ(watchdog_hits, 1);
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(periodic_hits, 4);
+  ASSERT_EQ(watchdog_hits, 1);
 }
 
 // ============================================================================
@@ -228,11 +240,9 @@ TEST(UmxEventLoopTest, StopWakesBlockedRunAndReentrantRemoveIsSafe) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.durability = umx::Durability::kVolatile;
-  auto pub = node.Advertise<CmdMsg>("/stop/cmd", qos);
-  auto sub = node.Subscribe<CmdMsg>("/stop/cmd", qos);
+  const auto cfg = umx::TopicConfig::Broadcast(8u, umx::History::kNone);
+  auto pub = node.Advertise<CmdMsg>("/stop/cmd", cfg);
+  auto sub = node.Subscribe<CmdMsg>("/stop/cmd", cfg);
   ASSERT_TRUE(pub && sub);
 
   umx::EventLoop loop;
@@ -242,22 +252,22 @@ TEST(UmxEventLoopTest, StopWakesBlockedRunAndReentrantRemoveIsSafe) {
   // Callback removes ITSELF re-entrantly on first message!
   self_handle = loop.OnData(sub, [&](const CmdMsg & /*c*/) {
     ++cb_count;
-    EXPECT_TRUE(loop.Remove(self_handle));
+    ASSERT_TRUE(loop.Remove(self_handle));
   });
   ASSERT_TRUE(self_handle);
 
   ASSERT_EQ(pub.Publish(CmdMsg{1u, 1}), UMX_OK);
   ASSERT_EQ(pub.Publish(CmdMsg{2u, 2}), UMX_OK);
-  EXPECT_EQ(loop.RunOnce(0), UMX_OK);
+  ASSERT_EQ(loop.RunOnce(0), UMX_OK);
   // Must have fired exactly once because it removed itself on message 1!
-  EXPECT_EQ(cb_count, 1);
+  ASSERT_EQ(cb_count, 1);
 
   // Now block indefinitely inside Run() and verify Stop() from another thread
   // unblocks in well under 100 ms.
   std::atomic<bool> entered{false};
   std::thread runner([&]() {
     entered.store(true, std::memory_order_release);
-    EXPECT_EQ(loop.Run(), UMX_OK);
+    ASSERT_EQ(loop.Run(), UMX_OK);
   });
 
   while (!entered.load(std::memory_order_acquire)) {
@@ -271,7 +281,7 @@ TEST(UmxEventLoopTest, StopWakesBlockedRunAndReentrantRemoveIsSafe) {
   const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - t0)
                          .count();
-  EXPECT_LT(dt_ms, 100);
+  ASSERT_LT(dt_ms, 100);
 }
 
 // ============================================================================
@@ -285,11 +295,9 @@ TEST(UmxEventLoopTest, AsyncDispatcherRemoveWaitsForInFlightCallback) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.durability = umx::Durability::kVolatile;
-  auto pub = node.Advertise<CmdMsg>("/async/cmd", qos);
-  auto sub = node.Subscribe<CmdMsg>("/async/cmd", qos);
+  const auto cfg = umx::TopicConfig::Broadcast(8u, umx::History::kNone);
+  auto pub = node.Advertise<CmdMsg>("/async/cmd", cfg);
+  auto sub = node.Subscribe<CmdMsg>("/async/cmd", cfg);
   ASSERT_TRUE(pub && sub);
 
   umx::AsyncDispatcher disp;
@@ -297,7 +305,7 @@ TEST(UmxEventLoopTest, AsyncDispatcherRemoveWaitsForInFlightCallback) {
   ASSERT_EQ(disp.Start(), UMX_OK);
   ASSERT_TRUE(disp.running());
   // Double Start returns UMX_ERR_BUSY.
-  EXPECT_EQ(disp.Start(), UMX_ERR_BUSY);
+  ASSERT_EQ(disp.Start(), UMX_ERR_BUSY);
 
   std::atomic<bool> in_cb{false};
   std::atomic<bool> cb_finished{false};
@@ -320,21 +328,21 @@ TEST(UmxEventLoopTest, AsyncDispatcherRemoveWaitsForInFlightCallback) {
     }
 
     // Remove while callback is sleeping inside the dispatcher thread.
-    EXPECT_TRUE(disp.Remove(h));
+    ASSERT_TRUE(disp.Remove(h));
     // By the time Remove() returns, callback MUST have completed!
-    EXPECT_TRUE(cb_finished.load(std::memory_order_acquire));
-    EXPECT_EQ(local_val, 99);
+    ASSERT_TRUE(cb_finished.load(std::memory_order_acquire));
+    ASSERT_EQ(local_val, 99);
   }
 
   disp.Stop();
-  EXPECT_FALSE(disp.running());
+  ASSERT_FALSE(disp.running());
 }
 
 // ============================================================================
-// 5. L3+ Lazy One-Line easy.h (Publish / Read / WaitRead / Subscribe + Guard)
+// 5. L3+ Lazy One-Line easy.h (Publish / TryRecv / TryRecvLatest / Recv / Subscribe)
 // ============================================================================
 
-TEST(UmxEventLoopTest, EasyFacadeOneLinePublishReadAndSubscriptionGuard) {
+TEST(UmxEventLoopTest, EasyFacadeOneLinePublishRecvAndSubscriptionGuard) {
   ScopedEasyCleanup cleanup;
   umx::easy::Shutdown();
 
@@ -344,28 +352,27 @@ TEST(UmxEventLoopTest, EasyFacadeOneLinePublishReadAndSubscriptionGuard) {
   nopts.source_id = 55u;
   ASSERT_EQ(umx::easy::Configure(nopts), UMX_OK);
 
-  umx::TopicQos qos{};
-  qos.scope = umx::Scope::kProcess;
-  qos.queue_depth = 4u;
-  qos.enable_meta = true;
-  const umx::Topic<ImuMsg> kImu("/easy/imu", qos);
+  umx::TopicConfig cfg = umx::TopicConfig::Broadcast(4u);
+  cfg.enable_meta = true;
+  const umx::Topic<ImuMsg> kImu("/easy/imu", cfg);
 
-  // 1. One-line Publish & Read (zero background threads started yet!)
+  // 1. One-line Publish & TryRecv / TryRecvLatest (zero background threads started yet!)
   ASSERT_EQ(umx::Publish(kImu, ImuMsg{101u, 1.0f, 2.0f, 3.0f}, 8888u), UMX_OK);
 
   ImuMsg out{};
   umx::SampleMeta meta{};
-  ASSERT_EQ(umx::Read(kImu, &out, &meta), UMX_OK);
-  EXPECT_EQ(out.seq, 101u);
-  EXPECT_EQ(meta.stamp_ns, 8888u);
-  EXPECT_EQ(meta.source_id, 55u);
+  ASSERT_EQ(umx::TryRecv(kImu, &out, &meta), UMX_OK);
+  ASSERT_EQ(out.seq, 101u);
+  ASSERT_EQ(meta.stamp_ns, 8888u);
+  ASSERT_EQ(meta.source_id, 55u);
   // No new sample yet -> UMX_ERR_EMPTY.
-  EXPECT_EQ(umx::Read(kImu, &out), UMX_ERR_EMPTY);
+  ASSERT_EQ(umx::TryRecv(kImu, &out), UMX_ERR_EMPTY);
 
-  // Publish again -> Read returns latest.
+  // Publish two samples -> TryRecvLatest skips 102 and returns 103.
   ASSERT_EQ(umx::Publish(kImu, ImuMsg{102u, 4.0f, 5.0f, 6.0f}), UMX_OK);
-  ASSERT_EQ(umx::Read(kImu, &out), UMX_OK);
-  EXPECT_EQ(out.seq, 102u);
+  ASSERT_EQ(umx::Publish(kImu, ImuMsg{103u, 7.0f, 8.0f, 9.0f}), UMX_OK);
+  ASSERT_EQ(umx::TryRecvLatest(kImu, &out), UMX_OK);
+  ASSERT_EQ(out.seq, 103u);
 
   // 2. One-line Subscribe returning RAII SubscriptionGuard (lazily starts AsyncDispatcher)
   std::atomic<uint32_t> received_sum{0u};
@@ -377,7 +384,7 @@ TEST(UmxEventLoopTest, EasyFacadeOneLinePublishReadAndSubscriptionGuard) {
     });
     ASSERT_TRUE(guard.valid());
 
-    // Wait for initial TransientLocal sample (seq=102) + 2 newly published samples!
+    // Wait for initial History::kLatest sample (seq=103) + 2 newly published samples!
     ASSERT_EQ(umx::Publish(kImu, ImuMsg{200u, 0, 0, 0}), UMX_OK);
     ASSERT_EQ(umx::Publish(kImu, ImuMsg{300u, 0, 0, 0}), UMX_OK);
 
@@ -387,24 +394,20 @@ TEST(UmxEventLoopTest, EasyFacadeOneLinePublishReadAndSubscriptionGuard) {
                std::chrono::milliseconds(500)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    EXPECT_EQ(received_cnt.load(), 3u);
-    EXPECT_EQ(received_sum.load(), 102u + 200u + 300u);
+    ASSERT_EQ(received_cnt.load(), 3u);
+    ASSERT_EQ(received_sum.load(), 103u + 200u + 300u);
   }
   // After guard leaves scope, publishing must NOT invoke the destroyed lambda!
   ASSERT_EQ(umx::Publish(kImu, ImuMsg{999u, 0, 0, 0}), UMX_OK);
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  EXPECT_EQ(received_cnt.load(), 3u);
+  ASSERT_EQ(received_cnt.load(), 3u);
 
-  // 3. WaitRead blocking helper
-  ASSERT_EQ(umx::WaitRead(kImu, &out,
-                          200LL * static_cast<int64_t>(umx::pal::kNsPerMs)),
+  // 3. Recv blocking helper
+  ASSERT_EQ(umx::Recv(kImu, &out,
+                      200LL * static_cast<int64_t>(umx::pal::kNsPerMs)),
             UMX_OK);
-  EXPECT_EQ(out.seq, 999u);
+  ASSERT_EQ(out.seq, 999u);
 }
-
-// ============================================================================
-// 6. Cross-Process EventLoop Multi-Channel SHM Wakeup (futex_waitv on Linux)
-// ============================================================================
 
 
 }  // namespace

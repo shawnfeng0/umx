@@ -3,7 +3,7 @@
  * Scenario 4 (REQ-SCENARIO-04): Variable-length H.264/H.265 video stream.
  *
  * Demonstrates:
- *  - ZeroCopyRing `LoanBytes(max_idr)` + `Send(actual_len, pts_ns, flags)` Shrink-on-Send
+ *  - ZeroCopyRing `Loan(max_idr)` + `Send(actual_len, pts_ns, flags)` Shrink-on-Send
  *  - Large IDR keyframes (`UMX_FLAG_KEYFRAME`) + small P-frames + `UMX_FLAG_EOS`
  *  - Multi-subscriber zero-copy pointer sharing & late-joiner keyframe resync.
  */
@@ -21,23 +21,18 @@ int main() {
   umx::Node node(opts);
   if (!node) return 1;
 
-  umx::BytesTopicQos qos{};
-  qos.arena_bytes = 64u * 1024u;
-  qos.queue_depth = 32u;
-  qos.policy = umx::QueuePolicy::kReliable;
-  qos.overflow = umx::OverflowPolicy::kOverwriteOldest;
-  qos.scope = umx::Scope::kProcess;
-  qos.enable_meta = true;
+  umx::BytesTopicConfig cfg = umx::BytesTopicConfig::Stream(64u * 1024u);
+  cfg.enable_meta = true;
 
-  umx::BytesTopic stream("/example/video/h264", qos);
+  umx::BytesTopic stream("/example/video/h264", cfg);
   auto pub = node.AdvertiseBytes(stream);
-  auto sub_rec = node.SubscribeBytes(stream, umx::ConsumePolicy::kSequential);
-  auto sub_live = node.SubscribeBytes(stream, umx::ConsumePolicy::kSequential);
+  auto sub_rec = node.SubscribeBytes(stream);
+  auto sub_live = node.SubscribeBytes(stream);
   if (!pub || !sub_rec || !sub_live) return 1;
 
   auto publish_nal = [&](uint32_t frame_id, uint32_t len, uint16_t flags) {
     // Always loan worst-case IDR capacity (24 KB), shrink on Send(len)!
-    auto loan = pub.LoanBytes(24u * 1024u);
+    auto loan = pub.Loan(24u * 1024u);
     if (!loan) return false;
     std::memcpy(loan.bytes(), &frame_id, sizeof(frame_id));
     std::memset(loan.bytes() + sizeof(frame_id), static_cast<int>(frame_id),
@@ -52,15 +47,15 @@ int main() {
   }
 
   // Late joiner attaches mid-GOP
-  auto sub_late = node.SubscribeBytes(stream, umx::ConsumePolicy::kSequential);
+  auto sub_late = node.SubscribeBytes(stream);
   if (!sub_late) return 3;
 
   // Verify rec & live receive identical zero-copy pointers
   uint32_t shared_matches = 0u;
   for (uint32_t i = 0u; i <= 8u; ++i) {
     umx::BytesView v1, v2;
-    if (sub_rec.TryTakeView(&v1) != UMX_OK ||
-        sub_live.TryTakeView(&v2) != UMX_OK) {
+    if (sub_rec.TryRecv(&v1) != UMX_OK ||
+        sub_live.TryRecv(&v2) != UMX_OK) {
       return 4;
     }
     if (v1.data() == v2.data()) ++shared_matches;
@@ -76,7 +71,7 @@ int main() {
   uint32_t late_decoded = 0u;
   bool saw_eos = false;
   umx::BytesView vl;
-  while (sub_late.TryTakeView(&vl) == UMX_OK) {
+  while (sub_late.TryRecv(&vl) == UMX_OK) {
     if (!synced) {
       if ((vl.meta().flags & UMX_FLAG_KEYFRAME) == 0u) continue;
       synced = true;

@@ -30,6 +30,7 @@ Critical constraints, invariants, and verification workflows for the `next` bran
   - GCC 13 Release (`~/build/v01-release`): run `umx_bench`
 - **QEMU ARM Cortex-M3 (64 KB SRAM)**:
   - Run `bash tests/rtos/run_rtos_qemu.sh` inside `linux-dev` to build & execute the 11/11 smoke suite on both **Zephyr v3.7.0** and **Apache NuttX**.
+  - Run `bash tests/rtos/run_rtx5_qemu.sh` to build & run the `umx_pal` RTX5 (CMSIS-RTOS2) suite on QEMU mps2-an385 (needs `$RTOS_ROOT/CMSIS_5`); includes `WakeEvent::Signal()` from a real NVIC interrupt. Build RTX5 targets with `-DUMX_PAL_RTX5=1` and `components/umx_pal/src/pal_rtx5.cc` instead of `pal_posix.cc`.
   - Never modify `~/rtos/nuttxspace` in `linux-dev` (shared across projects; NuttX builds link out-of-tree).
 - **macOS**:
   - For pure cross-platform software changes, run compile-only checks on macOS (`cmake --build build-umx-asan -j6`).

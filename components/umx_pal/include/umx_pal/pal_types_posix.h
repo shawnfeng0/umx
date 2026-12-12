@@ -9,6 +9,11 @@
 #pragma once
 
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#else
+#include <semaphore.h>
+#endif
 
 namespace umx {
 namespace pal {
@@ -20,6 +25,14 @@ struct NativeMutexStorage {
 
 struct NativeCondVarStorage {
   pthread_cond_t handle;
+};
+
+struct NativeWakeStorage {
+#if defined(__APPLE__)
+  dispatch_semaphore_t handle;
+#else
+  sem_t handle;
+#endif
 };
 
 struct NativeThreadStorage {

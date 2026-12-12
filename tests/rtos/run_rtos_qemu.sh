@@ -69,6 +69,7 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_wq/src/work_queue.cc" -o "${BDIR}/umx_wq.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/types.cc" -o "${BDIR}/types.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/region.cc" -o "${BDIR}/region.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/dispatcher.cc" -o "${BDIR}/dispatcher.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/wake.cc" -o "${BDIR}/wake.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/node.cc" -o "${BDIR}/node.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/event_loop.cc" -o "${BDIR}/event_loop.o"
@@ -82,7 +83,7 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   fi
   echo "[PASS] ARM Cortex-M3 0 __atomic_*_8 symbol gate passed!"
   arm-none-eabi-size "${BDIR}/pal_posix.o" "${BDIR}/types.o" "${BDIR}/region.o" \
-    "${BDIR}/wake.o" "${BDIR}/node.o" "${BDIR}/event_loop.o"
+    "${BDIR}/dispatcher.o" "${BDIR}/wake.o" "${BDIR}/node.o" "${BDIR}/event_loop.o"
 
   BOARD_LIB="$(find "${NUTTX}" -name "libboard.a" | head -n 1)"
   HEAD_OBJ="$(find "${NUTTX}/arch/arm/src" -maxdepth 1 -name "*vector*.o" | head -n 1)"
@@ -96,7 +97,7 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
     "${HEAD_OBJ}" \
     "${BDIR}/pal_posix.o" "${BDIR}/umx_ev.o" "${BDIR}/umx_ev_source.o" \
     "${BDIR}/umx_link_codec.o" "${BDIR}/umx_link_bridge.o" "${BDIR}/umx_wq.o" \
-    "${BDIR}/types.o" "${BDIR}/region.o" "${BDIR}/wake.o" \
+    "${BDIR}/types.o" "${BDIR}/region.o" "${BDIR}/dispatcher.o" "${BDIR}/wake.o" \
     "${BDIR}/node.o" "${BDIR}/event_loop.o" "${BDIR}/umx_c.o" \
     "${BDIR}/umx_rtos_smoke.o" \
     --start-group \

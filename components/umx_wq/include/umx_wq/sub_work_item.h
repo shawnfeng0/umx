@@ -55,7 +55,7 @@ class TypedSubWorkItem {
     T msg{};
     SampleMeta meta{};
     for (uint32_t i = 0u; i < kMaxBurst; ++i) {
-      if (self->sub_->TryTake(&msg, &meta) != UMX_OK) {
+      if (self->sub_->TryRecv(&msg, &meta) != UMX_OK) {
         return;
       }
       self->cb_(msg, meta, self->ctx_);
@@ -103,7 +103,7 @@ class BytesSubWorkItem {
     if (!self || !self->sub_ || !self->cb_) return;
     for (uint32_t i = 0u; i < kMaxBurst; ++i) {
       BytesView view;
-      if (self->sub_->TryTakeView(&view) != UMX_OK) {
+      if (self->sub_->TryRecv(&view) != UMX_OK) {
         return;
       }
       self->cb_(view, self->ctx_);
