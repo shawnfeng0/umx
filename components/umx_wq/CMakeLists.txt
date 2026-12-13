@@ -6,6 +6,7 @@ target_include_directories(umx_wq
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+target_compile_features(umx_wq PUBLIC cxx_std_14)
 target_compile_options(umx_wq
     PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>

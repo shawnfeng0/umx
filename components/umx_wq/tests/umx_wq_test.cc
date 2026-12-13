@@ -23,6 +23,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -73,36 +75,36 @@ TEST(UmxWqTest, ZeroHeapCoalescingDelayedOrderingAndCancelSafety) {
   for (int i = 0; i < 5; ++i) {
     ASSERT_TRUE(wq.ScheduleNow(w1));
   }
-  EXPECT_EQ(wq.pending_ready(), 1u);
+  ASSERT_EQ(wq.pending_ready(), 1u);
   ASSERT_TRUE(wq.RunOnce(0));
-  EXPECT_EQ(order.size(), 1u);
-  EXPECT_EQ(order[0], 1);
-  EXPECT_FALSE(wq.RunOnce(0));
+  ASSERT_EQ(order.size(), 1u);
+  ASSERT_EQ(order[0], 1);
+  ASSERT_FALSE(wq.RunOnce(0));
 
   // Delayed scheduling order: w3 (+30ms), w2 (+10ms), w1 (+20ms) -> 2, 1, 3
   ASSERT_TRUE(wq.ScheduleDelayed(w3, 30ULL * umx::pal::kNsPerMs));
   ASSERT_TRUE(wq.ScheduleDelayed(w2, 10ULL * umx::pal::kNsPerMs));
   ASSERT_TRUE(wq.ScheduleDelayed(w1, 20ULL * umx::pal::kNsPerMs));
-  EXPECT_EQ(wq.pending_delayed(), 3u);
-  EXPECT_FALSE(wq.RunOnce(0));
+  ASSERT_EQ(wq.pending_delayed(), 3u);
+  ASSERT_FALSE(wq.RunOnce(0));
 
   // Cancel w1 before it fires
-  EXPECT_TRUE(wq.Cancel(w1));
-  EXPECT_EQ(wq.pending_delayed(), 2u);
+  ASSERT_TRUE(wq.Cancel(w1));
+  ASSERT_EQ(wq.pending_delayed(), 2u);
 
   // Advance +15ms -> w2 fires, w3 still pending
   g_wq_sim_ns.fetch_add(15ULL * umx::pal::kNsPerMs);
   ASSERT_TRUE(wq.RunOnce(0));
-  EXPECT_FALSE(wq.RunOnce(0));
+  ASSERT_FALSE(wq.RunOnce(0));
   ASSERT_EQ(order.size(), 2u);
-  EXPECT_EQ(order[1], 2);
+  ASSERT_EQ(order[1], 2);
 
   // Promote delayed w3 via ScheduleNow() -> runs immediately without waiting!
   ASSERT_TRUE(wq.ScheduleNow(w3));
   ASSERT_TRUE(wq.RunOnce(0));
   ASSERT_EQ(order.size(), 3u);
-  EXPECT_EQ(order[2], 3);
-  EXPECT_EQ(wq.executed_count(), 3u);
+  ASSERT_EQ(order[2], 3);
+  ASSERT_EQ(wq.executed_count(), 3u);
 
   umx::pal::SetClockHook(nullptr);
 }
@@ -178,13 +180,13 @@ TEST(UmxWqTest, SharedWorkQueueDrainsMultipleUmxSubscriptionsOffPublisherStack) 
   umx::Node node(nopts);
   ASSERT_TRUE(node);
 
-  umx::Topic<FastPod> t_imu("/wq/imu", umx::TopicConfig::Broadcast(32u));
+  umx::Topic<FastPod> t_imu("/wq/imu", umx::TopicConfig{32u});
   umx::BytesTopic t_bytes("/wq/bytes",
-                          umx::BytesTopicConfig::Broadcast(32u * 1024u));
+                          umx::BytesTopicConfig{32u * 1024u});
   auto pub_imu = node.Advertise(t_imu);
   auto sub_imu = node.Subscribe(t_imu);
-  auto pub_bytes = node.AdvertiseBytes(t_bytes);
-  auto sub_bytes = node.SubscribeBytes(t_bytes);
+  auto pub_bytes = node.Advertise(t_bytes);
+  auto sub_bytes = node.Subscribe(t_bytes);
   ASSERT_TRUE(pub_imu && sub_imu && pub_bytes && sub_bytes);
 
   umx::wq::WorkQueue shared_wq;
@@ -262,7 +264,7 @@ TEST(UmxWqTest, TieredAsyncDispatchersAndTargetedMultiEventLoopWakeup) {
   umx::Node node(nopts);
   ASSERT_TRUE(node);
 
-  const auto cfg = umx::TopicConfig::Broadcast(256u);
+  const auto cfg = umx::TopicConfig{256u};
   umx::Topic<FastPod> t_fast("/tier/fast", cfg);
   umx::Topic<FastPod> t_slow("/tier/slow", cfg);
   auto pub_fast = node.Advertise(t_fast);
@@ -273,7 +275,7 @@ TEST(UmxWqTest, TieredAsyncDispatchersAndTargetedMultiEventLoopWakeup) {
 
   // Two tiered AsyncDispatchers (High & Low) with names + priorities!
   umx::AsyncDispatcher disp_hi;
-  umx::AsyncDispatcherOptions opts_hi{};
+  umx::DispatcherOptions opts_hi{};
   opts_hi.name = "umx_disp_hi";
   opts_hi.priority = 20;
   ASSERT_EQ(disp_hi.Start(opts_hi), UMX_OK);
@@ -331,6 +333,194 @@ TEST(UmxWqTest, TieredAsyncDispatchersAndTargetedMultiEventLoopWakeup) {
   ASSERT_EQ(slow_rx.load(), 1u);
 
   disp_hi.Stop();
+}
+
+TEST(UmxWqTest, AutoWakerDrivesWorkQueueForTypedNonTrivialAndBytesWithoutManualNotify) {
+  const std::string dom = UniqueWqDomain("autowaker");
+  umx::NodeOptions nopts{};
+  nopts.domain = dom.c_str();
+  umx::Node node(nopts);
+  ASSERT_TRUE(node.valid());
+
+  const umx::Topic<std::shared_ptr<const int>> kObjTopic(
+      "/wq/auto/obj", umx::TopicConfig{8u, UMX_BACKPRESSURE});
+  const umx::BytesTopic kBytesTopic(
+      "/wq/auto/bytes", umx::BytesTopicConfig{8192u, UMX_BACKPRESSURE});
+
+  const umx::SubscribeOptions bp_opts{/*backpressure=*/true,
+                                      umx::History::kAll};
+  auto obj_pub = node.Advertise(kObjTopic);
+  auto obj_sub = node.Subscribe(kObjTopic, bp_opts);
+  auto bytes_pub = node.Advertise(kBytesTopic);
+  auto bytes_sub = node.Subscribe(kBytesTopic, bp_opts);
+  ASSERT_TRUE(obj_pub.valid() && obj_sub.valid() && bytes_pub.valid() &&
+              bytes_sub.valid());
+
+  umx::wq::WorkQueue wq;
+  umx::wq::WorkQueueOptions wopts{};
+  wopts.name = "umx_wq_auto";
+  ASSERT_TRUE(wq.Start(wopts));
+
+  const uint64_t pub_tid = umx::pal::CurrentThreadId();
+  struct AutoCtx {
+    uint64_t pub_tid;
+    std::atomic<uint32_t> obj_count{0u};
+    std::atomic<uint32_t> obj_sum{0u};
+    std::atomic<uint32_t> bytes_count{0u};
+    std::atomic<uint32_t> bytes_sum{0u};
+    std::atomic<bool> wrong_thread{false};
+  } ctx{pub_tid};
+
+  umx::wq::TypedSubWorkItem<std::shared_ptr<const int>, 4u> obj_wi;
+  ASSERT_TRUE(obj_wi.Init(
+      wq, obj_sub,
+      [](const std::shared_ptr<const int> &msg, const umx::SampleMeta &,
+         void *raw) {
+        auto *c = static_cast<AutoCtx *>(raw);
+        if (umx::pal::CurrentThreadId() == c->pub_tid) {
+          c->wrong_thread.store(true, std::memory_order_relaxed);
+        }
+        if (msg) {
+          c->obj_sum.fetch_add(static_cast<uint32_t>(*msg),
+                               std::memory_order_relaxed);
+        }
+        c->obj_count.fetch_add(1u, std::memory_order_release);
+      },
+      &ctx, /*auto_attach=*/true));
+  ASSERT_TRUE(obj_wi.waker_attached());
+
+  umx::wq::BytesSubWorkItem<4u> bytes_wi;
+  ASSERT_TRUE(bytes_wi.Init(
+      wq, bytes_sub,
+      [](umx::BytesView &view, void *raw) {
+        auto *c = static_cast<AutoCtx *>(raw);
+        if (umx::pal::CurrentThreadId() == c->pub_tid) {
+          c->wrong_thread.store(true, std::memory_order_relaxed);
+        }
+        if (view.size() == sizeof(uint32_t)) {
+          uint32_t val = 0u;
+          std::memcpy(&val, view.data(), sizeof(val));
+          c->bytes_sum.fetch_add(val, std::memory_order_relaxed);
+        }
+        c->bytes_count.fetch_add(1u, std::memory_order_release);
+      },
+      &ctx, /*auto_attach=*/true));
+  ASSERT_TRUE(bytes_wi.waker_attached());
+
+  constexpr uint32_t kCount = 16u;
+  uint32_t expected_sum = 0u;
+  for (uint32_t i = 1u; i <= kCount; ++i) {
+    expected_sum += i;
+    auto sp = std::make_shared<const int>(static_cast<int>(i));
+    while (obj_pub.Publish(sp) == UMX_ERR_FULL) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    while (bytes_pub.Publish(&i, sizeof(i)) == UMX_ERR_FULL) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while ((ctx.obj_count.load(std::memory_order_acquire) < kCount ||
+          ctx.bytes_count.load(std::memory_order_acquire) < kCount) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  ASSERT_EQ(ctx.obj_count.load(std::memory_order_acquire), kCount);
+  ASSERT_EQ(ctx.bytes_count.load(std::memory_order_acquire), kCount);
+  ASSERT_EQ(ctx.obj_sum.load(std::memory_order_relaxed), expected_sum);
+  ASSERT_EQ(ctx.bytes_sum.load(std::memory_order_relaxed), expected_sum);
+  ASSERT_FALSE(ctx.wrong_thread.load(std::memory_order_relaxed));
+
+  obj_wi.CancelAndWait();
+  bytes_wi.CancelAndWait();
+  ASSERT_FALSE(obj_wi.waker_attached());
+  ASSERT_FALSE(bytes_wi.waker_attached());
+  wq.Stop();
+}
+
+TEST(UmxWqTest, CancelAndWaitTerminatesSelfReschedulingPeriodicItemAndConcurrentSchedulers) {
+  umx::wq::WorkQueue wq;
+  ASSERT_TRUE(wq.Start());
+
+  struct SelfCtx {
+    umx::wq::WorkItem *item{nullptr};
+    std::atomic<uint32_t> runs{0u};
+    std::atomic<bool> in_cb{false};
+    std::atomic<bool> allow_exit{false};
+    std::atomic<bool> stop_spam{false};
+  } ctx;
+
+  umx::wq::WorkItem item(
+      [](void *raw) {
+        auto *c = static_cast<SelfCtx *>(raw);
+        c->runs.fetch_add(1u, std::memory_order_release);
+        c->in_cb.store(true, std::memory_order_release);
+        while (!c->allow_exit.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        (void)c->item->ScheduleDelayed(1ULL * umx::pal::kNsPerMs);
+        (void)c->item->ScheduleNow();
+      },
+      &ctx);
+  ctx.item = &item;
+
+  ASSERT_TRUE(wq.ScheduleNow(item));
+  const auto enter_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!ctx.in_cb.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now() < enter_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(ctx.in_cb.load(std::memory_order_acquire));
+
+  std::thread spammer([&] {
+    while (!ctx.stop_spam.load(std::memory_order_acquire)) {
+      (void)item.ScheduleNow();
+      std::this_thread::yield();
+    }
+  });
+
+  std::atomic<bool> canceled{false};
+  std::thread canceler([&] {
+    item.CancelAndWait();
+    canceled.store(true, std::memory_order_release);
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  ctx.stop_spam.store(true, std::memory_order_release);
+  spammer.join();
+  ctx.allow_exit.store(true, std::memory_order_release);
+
+  canceler.join();
+
+  ASSERT_TRUE(canceled.load(std::memory_order_acquire));
+  ASSERT_EQ(wq.pending_ready(), 0u);
+  ASSERT_EQ(wq.pending_delayed(), 0u);
+
+  const uint32_t runs_after_cancel = ctx.runs.load(std::memory_order_acquire);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  ASSERT_EQ(ctx.runs.load(std::memory_order_acquire), runs_after_cancel);
+
+  // Once CancelAndWait completes, re-scheduling the item works normally again.
+  item.SetCallback(
+      [](void *raw) {
+        static_cast<SelfCtx *>(raw)->runs.fetch_add(1u, std::memory_order_release);
+      },
+      &ctx);
+  ASSERT_TRUE(item.ScheduleNow());
+  const auto rerun_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (ctx.runs.load(std::memory_order_acquire) <= runs_after_cancel &&
+         std::chrono::steady_clock::now() < rerun_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_EQ(ctx.runs.load(std::memory_order_acquire), runs_after_cancel + 1u);
+
+  item.CancelAndWait();
+  wq.Stop();
 }
 
 }  // namespace

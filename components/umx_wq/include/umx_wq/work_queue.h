@@ -84,6 +84,7 @@ class WorkItem {
   void *ctx_{nullptr};
   std::atomic<WorkQueue *> queue_{nullptr};
   State state_{State::kIdle};
+  uint16_t cancel_waiters_{0u};
   uint64_t deadline_ns_{0u};
   WorkItem *prev_{nullptr};
   WorkItem *next_{nullptr};

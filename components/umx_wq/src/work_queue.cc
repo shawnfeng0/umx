@@ -194,6 +194,9 @@ bool WorkQueue::ScheduleNow(WorkItem &item) noexcept {
   if (cur == nullptr) {
     item.queue_.store(this, std::memory_order_release);
   }
+  if (item.cancel_waiters_ > 0u) {
+    return false;
+  }
 
   switch (item.state_) {
     case WorkItem::State::kIdle:
@@ -236,6 +239,9 @@ bool WorkQueue::ScheduleAt(WorkItem &item, uint64_t deadline_ns) noexcept {
   }
   if (cur == nullptr) {
     item.queue_.store(this, std::memory_order_release);
+  }
+  if (item.cancel_waiters_ > 0u) {
+    return false;
   }
 
   switch (item.state_) {
@@ -297,29 +303,32 @@ bool WorkQueue::Cancel(WorkItem &item) noexcept {
 void WorkQueue::CancelAndWait(WorkItem &item) noexcept {
   pal::LockGuard<pal::Mutex> lk(mu_);
   if (item.queue_.load(std::memory_order_acquire) != this) return;
-  if (item.state_ == WorkItem::State::kQueued) {
-    UnlinkReadyLocked(&item);
-    item.state_ = WorkItem::State::kIdle;
-    return;
-  }
-  if (item.state_ == WorkItem::State::kDelayed) {
-    UnlinkDelayedLocked(&item);
-    item.state_ = WorkItem::State::kIdle;
-    return;
-  }
-  if (item.state_ == WorkItem::State::kRunningRescheduled ||
-      item.state_ == WorkItem::State::kRunningDelayed) {
-    item.state_ = WorkItem::State::kRunning;
-  }
-  if (item.state_ == WorkItem::State::kRunning) {
+  ++item.cancel_waiters_;
+  for (;;) {
+    if (item.state_ == WorkItem::State::kIdle) {
+      break;
+    }
+    if (item.state_ == WorkItem::State::kQueued) {
+      UnlinkReadyLocked(&item);
+      item.state_ = WorkItem::State::kIdle;
+      break;
+    }
+    if (item.state_ == WorkItem::State::kDelayed) {
+      UnlinkDelayedLocked(&item);
+      item.state_ = WorkItem::State::kIdle;
+      break;
+    }
+    if (item.state_ == WorkItem::State::kRunningRescheduled ||
+        item.state_ == WorkItem::State::kRunningDelayed) {
+      item.state_ = WorkItem::State::kRunning;
+    }
     // Avoid self-deadlock if called from within the callback itself.
     if (worker_tid_ == pal::CurrentThreadId()) {
-      return;
+      break;
     }
-    done_cv_.Wait(mu_, [&]() noexcept {
-      return item.state_ == WorkItem::State::kIdle;
-    });
+    done_cv_.Wait(mu_);
   }
+  --item.cancel_waiters_;
 }
 
 bool WorkQueue::RunOnce(int64_t timeout_ns) noexcept {
@@ -391,7 +400,9 @@ bool WorkQueue::RunOnce(int64_t timeout_ns) noexcept {
   {
     pal::LockGuard<pal::Mutex> lk(mu_);
     worker_tid_ = 0u;
-    if (item->state_ == WorkItem::State::kRunningRescheduled) {
+    if (item->cancel_waiters_ > 0u) {
+      item->state_ = WorkItem::State::kIdle;
+    } else if (item->state_ == WorkItem::State::kRunningRescheduled) {
       PushReadyLocked(item);
       cv_.NotifyOne();
     } else if (item->state_ == WorkItem::State::kRunningDelayed) {
