@@ -80,9 +80,9 @@ struct ScopedAllocatorReset {
 }  // namespace
 
 TEST(UmxPalTest, MonotonicClockIsNonDecreasing) {
-  EXPECT_FALSE(HasClockHook());
+  ASSERT_FALSE(HasClockHook());
   uint64_t prev = MonotonicTimeNs();
-  EXPECT_GT(prev, 0u);
+  ASSERT_GT(prev, 0u);
   for (int i = 0; i < 1000; ++i) {
     CpuRelax();
     const uint64_t cur = MonotonicTimeNs();
@@ -90,7 +90,7 @@ TEST(UmxPalTest, MonotonicClockIsNonDecreasing) {
     prev = cur;
   }
   ThreadYield();
-  EXPECT_GE(MonotonicTimeNs(), prev);
+  ASSERT_GE(MonotonicTimeNs(), prev);
 }
 
 TEST(UmxPalTest, PluggableSimTimeClockHookAndFastTimeout) {
@@ -98,7 +98,7 @@ TEST(UmxPalTest, PluggableSimTimeClockHookAndFastTimeout) {
   g_fake_now_ns.store(1000ULL * kNsPerMs, std::memory_order_release);
   SetClockHook(&FakeClockRead);
   ASSERT_TRUE(HasClockHook());
-  EXPECT_EQ(MonotonicTimeNs(), 1000ULL * kNsPerMs);
+  ASSERT_EQ(MonotonicTimeNs(), 1000ULL * kNsPerMs);
 
   // Advance simulated clock by 10 seconds from a helper thread after 2 ms real time;
   // a 10-second WaitForNs must finish in milliseconds rather than 10 real seconds.
@@ -115,29 +115,29 @@ TEST(UmxPalTest, PluggableSimTimeClockHookAndFastTimeout) {
   WallTimer timer;
   {
     LockGuard<Mutex> lk(mu);
-    EXPECT_FALSE(cv.WaitForNs(mu, 10000ULL * kNsPerMs, [&] { return ready; }));
+    ASSERT_FALSE(cv.WaitForNs(mu, 10000ULL * kNsPerMs, [&] { return ready; }));
   }
   ticker.join();
-  EXPECT_LT(timer.ElapsedMs(), 500u);
+  ASSERT_LT(timer.ElapsedMs(), 500u);
 
   SetClockHook(nullptr);
-  EXPECT_FALSE(HasClockHook());
+  ASSERT_FALSE(HasClockHook());
 }
 
 TEST(UmxPalTest, MutexTryLockAndUniqueLock) {
   Mutex mu;
-  EXPECT_TRUE(mu.TryLock());
-  EXPECT_FALSE(mu.TryLock());
+  ASSERT_TRUE(mu.TryLock());
+  ASSERT_FALSE(mu.TryLock());
   mu.Unlock();
 
   UniqueLock<Mutex> ul(mu, /*defer_lock=*/true);
-  EXPECT_FALSE(ul.OwnsLock());
+  ASSERT_FALSE(ul.OwnsLock());
   ul.Lock();
-  EXPECT_TRUE(ul.OwnsLock());
-  EXPECT_FALSE(mu.TryLock());
+  ASSERT_TRUE(ul.OwnsLock());
+  ASSERT_FALSE(mu.TryLock());
   ul.Unlock();
-  EXPECT_FALSE(ul.OwnsLock());
-  EXPECT_TRUE(mu.TryLock());
+  ASSERT_FALSE(ul.OwnsLock());
+  ASSERT_TRUE(mu.TryLock());
   mu.Unlock();
 }
 
@@ -179,16 +179,16 @@ bool RunCondVarWaitCase(uint32_t signal_delay_ms, uint32_t wait_timeout_ms,
 
 TEST(UmxPalTest, CondVarWaitForSignaledBeforeTimeout) {
   uint64_t elapsed_ms = 0;
-  EXPECT_TRUE(RunCondVarWaitCase(15, 200, &elapsed_ms));
-  EXPECT_GE(elapsed_ms, 10u);
-  EXPECT_LE(elapsed_ms, 180u);
+  ASSERT_TRUE(RunCondVarWaitCase(15, 200, &elapsed_ms));
+  ASSERT_GE(elapsed_ms, 10u);
+  ASSERT_LE(elapsed_ms, 180u);
 }
 
 TEST(UmxPalTest, CondVarWaitForTimesOut) {
   uint64_t elapsed_ms = 0;
-  EXPECT_FALSE(RunCondVarWaitCase(100, 15, &elapsed_ms));
-  EXPECT_GE(elapsed_ms, 10u);
-  EXPECT_LT(elapsed_ms, 95u);
+  ASSERT_FALSE(RunCondVarWaitCase(100, 15, &elapsed_ms));
+  ASSERT_GE(elapsed_ms, 10u);
+  ASSERT_LT(elapsed_ms, 95u);
 }
 
 TEST(UmxPalTest, CondVarSpuriousWakeupsDoNotExtendTotalDeadline) {
@@ -206,13 +206,13 @@ TEST(UmxPalTest, CondVarSpuriousWakeupsDoNotExtendTotalDeadline) {
   WallTimer timer;
   {
     LockGuard<Mutex> lk(mu);
-    EXPECT_FALSE(cv.WaitForNs(mu, 55ULL * kNsPerMs, [&] { return flag; }));
+    ASSERT_FALSE(cv.WaitForNs(mu, 55ULL * kNsPerMs, [&] { return flag; }));
   }
   const uint64_t elapsed_ms = timer.ElapsedMs();
   notifier.join();
 
-  EXPECT_GE(elapsed_ms, 40u);
-  EXPECT_LT(elapsed_ms, 150u);
+  ASSERT_GE(elapsed_ms, 40u);
+  ASSERT_LT(elapsed_ms, 150u);
 }
 
 TEST(UmxPalTest, CustomAllocatorAndOverAlignedAllocation) {
@@ -221,19 +221,19 @@ TEST(UmxPalTest, CustomAllocatorAndOverAlignedAllocation) {
   g_custom_frees.store(0);
 
   // Reject mismatched single-null hooks.
-  EXPECT_FALSE(SetAllocator(&CountingAlloc, nullptr));
-  EXPECT_FALSE(SetAllocator(nullptr, &CountingFree));
+  ASSERT_FALSE(SetAllocator(&CountingAlloc, nullptr));
+  ASSERT_FALSE(SetAllocator(nullptr, &CountingFree));
   ASSERT_TRUE(SetAllocator(&CountingAlloc, &CountingFree));
 
-  EXPECT_EQ(Alloc(0), nullptr);
-  EXPECT_EQ(AllocAligned(64, 0), nullptr);
-  EXPECT_EQ(AllocAligned(64, 3), nullptr);  // non-power-of-two
+  ASSERT_EQ(Alloc(0), nullptr);
+  ASSERT_EQ(AllocAligned(64, 0), nullptr);
+  ASSERT_EQ(AllocAligned(64, 3), nullptr);  // non-power-of-two
 
   // Verify 64B, 128B, and 256B alignment guarantees.
   for (size_t align : {size_t{64}, size_t{128}, size_t{256}}) {
     void *p = AllocAligned(333, align);
     ASSERT_NE(p, nullptr);
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(p) % align, 0u);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(p) % align, 0u);
     std::memset(p, 0xAB, 333);
     FreeAligned(p);
   }
@@ -249,22 +249,22 @@ TEST(UmxPalTest, CustomAllocatorAndOverAlignedAllocation) {
 
   auto *obj = New<CacheAlignedObj>(42ULL);
   ASSERT_NE(obj, nullptr);
-  EXPECT_EQ(reinterpret_cast<uintptr_t>(obj) % 128u, 0u);
-  EXPECT_EQ(obj->v, 42ULL);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(obj) % 128u, 0u);
+  ASSERT_EQ(obj->v, 42ULL);
   Delete(obj);
-  EXPECT_EQ(dtor_calls, 1);
+  ASSERT_EQ(dtor_calls, 1);
 
-  EXPECT_EQ(g_custom_allocs.load(), 4u);
-  EXPECT_EQ(g_custom_frees.load(), 4u);
+  ASSERT_EQ(g_custom_allocs.load(), 4u);
+  ASSERT_EQ(g_custom_frees.load(), 4u);
 
   // Verify out-of-memory handling returns nullptr without crashing/throwing.
   g_fail_alloc.store(true, std::memory_order_release);
-  EXPECT_EQ(New<CacheAlignedObj>(7ULL), nullptr);
+  ASSERT_EQ(New<CacheAlignedObj>(7ULL), nullptr);
 }
 
 TEST(UmxPalTest, ThreadStartJoinAndCurrentThreadId) {
   const uint64_t main_tid = CurrentThreadId();
-  EXPECT_NE(main_tid, 0u);
+  ASSERT_NE(main_tid, 0u);
 
   struct Ctx {
     uint64_t worker_tid{0u};
@@ -272,7 +272,7 @@ TEST(UmxPalTest, ThreadStartJoinAndCurrentThreadId) {
   } ctx{};
 
   Thread t;
-  EXPECT_FALSE(t.joinable());
+  ASSERT_FALSE(t.joinable());
   ASSERT_TRUE(t.Start(
       [](void *raw) {
         auto *c = static_cast<Ctx *>(raw);
@@ -280,10 +280,10 @@ TEST(UmxPalTest, ThreadStartJoinAndCurrentThreadId) {
         c->val = 1234;
       },
       &ctx));
-  EXPECT_TRUE(t.joinable());
+  ASSERT_TRUE(t.joinable());
   t.Join();
-  EXPECT_FALSE(t.joinable());
-  EXPECT_EQ(ctx.val, 1234);
-  EXPECT_NE(ctx.worker_tid, 0u);
-  EXPECT_NE(ctx.worker_tid, main_tid);
+  ASSERT_FALSE(t.joinable());
+  ASSERT_EQ(ctx.val, 1234);
+  ASSERT_NE(ctx.worker_tid, 0u);
+  ASSERT_NE(ctx.worker_tid, main_tid);
 }

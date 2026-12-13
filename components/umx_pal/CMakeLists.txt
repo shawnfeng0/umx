@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.14)
 project(umx_pal LANGUAGES C CXX)
 
 add_library(umx_pal STATIC
@@ -10,6 +10,7 @@ target_include_directories(umx_pal
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+target_compile_features(umx_pal PUBLIC cxx_std_14)
 
 target_compile_options(umx_pal
     PRIVATE

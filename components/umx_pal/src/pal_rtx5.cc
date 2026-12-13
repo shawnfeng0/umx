@@ -111,24 +111,22 @@ uint32_t NsToTicksCeil(uint64_t ns) noexcept {
                                     : static_cast<uint32_t>(ticks);
 }
 
-// Extend the 32-bit RTX tick to 64 bits using only 32-bit atomics.
-std::atomic<uint32_t> g_last_tick{0u};
-std::atomic<uint32_t> g_tick_wraps{0u};
+// Extend the 32-bit RTX tick to 64 bits under a brief scheduler lock
+// (thread-context only; avoids wrap races and 64-bit atomics on Cortex-M).
+uint32_t g_last_tick = 0u;
+uint32_t g_tick_wraps = 0u;
 
 uint64_t NativeMonotonicTimeNs() noexcept {
-  uint32_t wraps = g_tick_wraps.load(std::memory_order_acquire);
-  const uint32_t tick = osKernelGetTickCount();
-  uint32_t last = g_last_tick.load(std::memory_order_acquire);
-  if (tick < last) {
-    if (g_last_tick.compare_exchange_strong(last, tick,
-                                            std::memory_order_acq_rel)) {
-      wraps = g_tick_wraps.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-    } else {
-      wraps = g_tick_wraps.load(std::memory_order_acquire);
+  uint32_t wraps = 0u;
+  uint32_t tick = 0u;
+  {
+    CreateGuard g;
+    tick = osKernelGetTickCount();
+    if (tick < g_last_tick) {
+      ++g_tick_wraps;
     }
-  } else if (tick > last) {
-    (void)g_last_tick.compare_exchange_strong(last, tick,
-                                              std::memory_order_acq_rel);
+    g_last_tick = tick;
+    wraps = g_tick_wraps;
   }
   const uint64_t ticks = (static_cast<uint64_t>(wraps) << 32) | tick;
   const uint64_t hz = TickFreq();

@@ -1,6 +1,6 @@
 /**
  * @file pal.h
- * Portable Platform Abstraction Layer (PAL) for UMX and umx_ev.
+ * Portable Platform Abstraction Layer (PAL) for UMX.
  *
  * Provides the 5 minimal OS primitives required by core layers:
  *   1. Monotonic clock (with pluggable sim-time hook)
@@ -61,9 +61,6 @@ constexpr size_t kCacheLineSize = 64;
 #define UMX_SINGLE_CORE_MCU 0
 #endif
 #endif
-
-/// Conservative cache-line isolation stride for cross-platform SHM layouts.
-constexpr size_t kShmCacheLineSize = 128;
 
 constexpr uint64_t kNsPerUs = 1000ULL;
 constexpr uint64_t kNsPerMs = 1000000ULL;
