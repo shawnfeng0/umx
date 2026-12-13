@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
-#include <umx/detail/dispatcher.h>
-#include <umx/detail/notify_ring.h>
+#include "core/dispatcher.h"
+#include "core/notify_ring.h"
 #include <umx/event_loop.h>
 #include <umx/node.h>
 #include <umx/waker.h>
@@ -171,7 +171,7 @@ TEST(NotifyDispatcherTest, ConcurrentAddRemovePublishStormZeroUaf) {
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  const auto cfg = umx::TopicConfig::Broadcast(8u);
+  const auto cfg = umx::TopicConfig{8u};
   auto pub = node.Advertise<TestPod>("/notify/storm", cfg);
   auto sub = node.Subscribe<TestPod>("/notify/storm", cfg);
   ASSERT_TRUE(pub.valid() && sub.valid());
@@ -226,7 +226,7 @@ TEST(NotifyDispatcherTest, SelfAndSiblingUnregisterInsideCallback) {
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  const auto cfg = umx::TopicConfig::Broadcast(8u);
+  const auto cfg = umx::TopicConfig{8u};
   auto pub_a = node.Advertise<TestPod>("/unreg/a", cfg);
   auto pub_b = node.Advertise<TestPod>("/unreg/b", cfg);
   auto sub_a = node.Subscribe<TestPod>("/unreg/a", cfg);
@@ -279,7 +279,7 @@ TEST(NotifyDispatcherTest, EdgeTriggeredPublishDuringCallbackRetriggers) {
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  const auto cfg = umx::TopicConfig::Broadcast(8u);
+  const auto cfg = umx::TopicConfig{8u};
   auto pub = node.Advertise<TestPod>("/edge/topic", cfg);
   auto sub = node.Subscribe<TestPod>("/edge/topic", cfg);
   ASSERT_TRUE(pub.valid() && sub.valid());
@@ -334,22 +334,22 @@ TEST(NotifyDispatcherTest, EventRingOverflowTriggersRescanAll) {
   umx::NodeOptions nopts{};
   nopts.domain = "notify_ring_overflow_rescan";
   nopts.dispatcher_mode = umx::DispatcherMode::kExternal;
-  nopts.event_ring_capacity = 4u;
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  constexpr size_t kTopics = 32u;
-  const auto cfg = umx::TopicConfig::Broadcast(4u);
+  constexpr size_t kTopics = 544u;
+  const auto cfg = umx::TopicConfig{4u};
 
   std::vector<umx::Publisher<TestPod>> pubs;
   std::vector<umx::Subscriber<TestPod>> subs;
-  std::atomic<uint32_t> hit_flags[kTopics]{};
-  umx::WakerRegistration regs[kTopics];
+  std::vector<std::atomic<uint32_t>> hit_flags(kTopics);
+  std::vector<umx::WakerRegistration> regs(kTopics);
 
   struct ItemCtx {
     umx::Subscriber<TestPod> *sub;
     std::atomic<uint32_t> *flag;
-  } item_ctxs[kTopics]{};
+  };
+  std::vector<ItemCtx> item_ctxs(kTopics);
 
   for (size_t i = 0u; i < kTopics; ++i) {
     const std::string name = "/overflow/t_" + std::to_string(i);
@@ -373,17 +373,21 @@ TEST(NotifyDispatcherTest, EventRingOverflowTriggersRescanAll) {
     ASSERT_EQ(regs[i].Register(subs[i],
                                umx::MakeCallbackWaker(on_ready, &item_ctxs[i])),
               UMX_OK);
+    if (((i + 1u) % 64u) == 0u) {
+      ASSERT_EQ(node.DrainDispatcher(), UMX_OK);
+    }
   }
+  ASSERT_EQ(node.DrainDispatcher(), UMX_OK);
   ASSERT_FALSE(node.dispatcher_running());
 
-  // Publish to all 32 topics before draining: event ring capacity is 4, forcing overflow + rescan_all.
+  // Publish to all 544 topics before draining: event ring capacity is 512, forcing overflow + rescan_all.
   for (size_t i = 0u; i < kTopics; ++i) {
     ASSERT_EQ(pubs[i].Publish(TestPod{static_cast<uint32_t>(i + 1u), 0u}),
               UMX_OK);
   }
 
   ASSERT_EQ(node.DrainDispatcher(), UMX_OK);
-  const umx::NotifyStats stats = node.dispatcher_stats();
+  const umx::NotifyStats stats = node.notify_stats();
   ASSERT_GT(stats.event_overflow_count, 0u);
   ASSERT_GT(stats.rescan_all_count, 0u);
   for (size_t i = 0u; i < kTopics; ++i) {
@@ -399,7 +403,7 @@ TEST(NotifyDispatcherTest, LazyStartupZeroThreadUntilFirstCallbackAndConcurrentC
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  const auto cfg = umx::TopicConfig::Broadcast(4u);
+  const auto cfg = umx::TopicConfig{4u};
   constexpr int kTopics = 4;
   std::vector<umx::Publisher<TestPod>> pubs;
   std::vector<umx::Subscriber<TestPod>> subs;
@@ -509,7 +513,7 @@ TEST(NotifyDispatcherTest, ExplicitStartDispatcherIdempotentStaticStackAndStop) 
   // Idempotent second start call must succeed.
   ASSERT_EQ(node.StartDispatcher(dopts), UMX_OK);
 
-  const auto cfg = umx::TopicConfig::Broadcast(4u);
+  const auto cfg = umx::TopicConfig{4u};
   auto pub = node.Advertise<TestPod>("/explicit/static", cfg);
   auto sub = node.Subscribe<TestPod>("/explicit/static", cfg);
   ASSERT_TRUE(pub.valid() && sub.valid());
@@ -517,12 +521,12 @@ TEST(NotifyDispatcherTest, ExplicitStartDispatcherIdempotentStaticStackAndStop) 
   struct Ctx {
     umx::Subscriber<TestPod> *sub{nullptr};
     umx::pal::WakeEvent ev{};
-    uint64_t cb_tid{0u};
-  } ctx{&sub, {}, 0u};
+    std::atomic<uint64_t> cb_tid{0u};
+  } ctx{&sub, {}, {0u}};
 
   auto on_ready = [](void *raw, void *) {
     auto *c = static_cast<Ctx *>(raw);
-    c->cb_tid = umx::pal::CurrentThreadId();
+    c->cb_tid.store(umx::pal::CurrentThreadId(), std::memory_order_release);
     TestPod msg{};
     while (c->sub->TryRecv(&msg) == UMX_OK) {
     }
@@ -534,8 +538,8 @@ TEST(NotifyDispatcherTest, ExplicitStartDispatcherIdempotentStaticStackAndStop) 
   const uint64_t pub_tid = umx::pal::CurrentThreadId();
   ASSERT_EQ(pub.Publish(TestPod{42u, 0u}), UMX_OK);
   ASSERT_TRUE(ctx.ev.WaitForNs(2000ULL * umx::pal::kNsPerMs));
-  ASSERT_NE(ctx.cb_tid, 0u);
-  ASSERT_NE(ctx.cb_tid, pub_tid);
+  ASSERT_NE(ctx.cb_tid.load(std::memory_order_acquire), 0u);
+  ASSERT_NE(ctx.cb_tid.load(std::memory_order_acquire), pub_tid);
 
   reg.Unregister();
   node.StopDispatcher();
@@ -549,7 +553,7 @@ TEST(NotifyDispatcherTest, ExplicitOnlyRejectsUntilStarted) {
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  const auto cfg = umx::TopicConfig::Broadcast(4u);
+  const auto cfg = umx::TopicConfig{4u};
   auto pub = node.Advertise<TestPod>("/explicit/state", cfg);
   auto sub1 = node.Subscribe<TestPod>("/explicit/state", cfg);
   auto sub2 = node.Subscribe<TestPod>("/explicit/state", cfg);
@@ -565,7 +569,7 @@ TEST(NotifyDispatcherTest, ExplicitOnlyRejectsUntilStarted) {
   // overflows to the dispatcher and returns UMX_ERR_STATE while stopped.
   umx::pal::WakeEvent dummy_ev;
   umx::WakerRegistration direct_reg;
-  ASSERT_EQ(direct_reg.Register(sub1, umx::MakeDirectWakeEventWaker(&dummy_ev)),
+  ASSERT_EQ(direct_reg.Register(sub1, umx::detail::MakeDirectWakeEventWaker(&dummy_ev)),
             UMX_OK);
   TestPod msg{};
   ASSERT_EQ(sub2.Recv(&msg, 10LL * static_cast<int64_t>(umx::pal::kNsPerMs)),
@@ -607,7 +611,7 @@ TEST(NotifyDispatcherTest, ExternalModeDrainsOnCallerThread) {
   ASSERT_EQ(node.StartDispatcher(), UMX_ERR_UNSUPPORTED);
   ASSERT_FALSE(node.dispatcher_running());
 
-  const auto cfg = umx::TopicConfig::Broadcast(4u);
+  const auto cfg = umx::TopicConfig{4u};
   auto pub = node.Advertise<TestPod>("/external/topic", cfg);
   auto sub = node.Subscribe<TestPod>("/external/topic", cfg);
   ASSERT_TRUE(pub.valid() && sub.valid());
@@ -649,7 +653,7 @@ TEST(NotifyDispatcherTest, PlanAFailureSingleAndConcurrentRetry) {
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
 
-    const auto cfg = umx::TopicConfig::Broadcast(4u);
+    const auto cfg = umx::TopicConfig{4u};
     auto pub = node.Advertise<TestPod>("/plana/single", cfg);
     auto sub = node.Subscribe<TestPod>("/plana/single", cfg);
     ASSERT_TRUE(pub.valid() && sub.valid());
@@ -693,7 +697,7 @@ TEST(NotifyDispatcherTest, PlanAFailureSingleAndConcurrentRetry) {
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
 
-    const auto cfg = umx::TopicConfig::Broadcast(4u);
+    const auto cfg = umx::TopicConfig{4u};
     auto pub = node.Advertise<TestPod>("/plana/concurrent", cfg);
     auto sub0 = node.Subscribe<TestPod>("/plana/concurrent", cfg);
     auto sub1 = node.Subscribe<TestPod>("/plana/concurrent", cfg);
@@ -703,7 +707,7 @@ TEST(NotifyDispatcherTest, PlanAFailureSingleAndConcurrentRetry) {
     // Occupy DirectSlot on sub0 so both sub1 and sub2 go to dispatcher path.
     umx::pal::WakeEvent direct_ev;
     umx::WakerRegistration direct_reg;
-    ASSERT_EQ(direct_reg.Register(sub0, umx::MakeDirectWakeEventWaker(&direct_ev)),
+    ASSERT_EQ(direct_reg.Register(sub0, umx::detail::MakeDirectWakeEventWaker(&direct_ev)),
               UMX_OK);
     ASSERT_FALSE(node.dispatcher_running());
 
@@ -760,7 +764,7 @@ TEST(NotifyDispatcherTest, PlanAFailureSingleAndConcurrentRetry) {
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
 
-    const auto cfg = umx::TopicConfig::Broadcast(4u);
+    const auto cfg = umx::TopicConfig{4u};
     auto sub0 = node.Subscribe<TestPod>("/plana/persist", cfg);
     auto sub1 = node.Subscribe<TestPod>("/plana/persist", cfg);
     auto sub2 = node.Subscribe<TestPod>("/plana/persist", cfg);
@@ -768,7 +772,7 @@ TEST(NotifyDispatcherTest, PlanAFailureSingleAndConcurrentRetry) {
 
     umx::pal::WakeEvent direct_ev;
     umx::WakerRegistration direct_reg;
-    ASSERT_EQ(direct_reg.Register(sub0, umx::MakeDirectWakeEventWaker(&direct_ev)),
+    ASSERT_EQ(direct_reg.Register(sub0, umx::detail::MakeDirectWakeEventWaker(&direct_ev)),
               UMX_OK);
 
     umx_err rc1 = UMX_OK;
@@ -798,30 +802,39 @@ TEST(NotifyDispatcherTest, DefaultNodeSingletonAndPubSubCallback) {
   ASSERT_TRUE(n1.valid());
   ASSERT_STREQ(n1.domain(), "default");
 
-  const auto cfg = umx::TopicConfig::Broadcast(4u);
+  const auto cfg = umx::TopicConfig{4u};
   auto pub = n1.Advertise<TestPod>("/notify_test/default_node_topic", cfg);
-  auto sub = n1.Subscribe<TestPod>("/notify_test/default_node_topic", cfg);
+  auto sub = n1.Subscribe<TestPod>(
+      "/notify_test/default_node_topic", cfg,
+      umx::SubscribeOptions{false, umx::History::kNone});
   ASSERT_TRUE(pub.valid() && sub.valid());
+
+  static std::atomic<uint32_t> s_seq{808u};
+  const uint32_t expected_seq = s_seq.fetch_add(1u, std::memory_order_relaxed);
 
   struct Ctx {
     umx::Subscriber<TestPod> *sub;
     umx::pal::WakeEvent ev;
-    uint32_t got{0u};
+    std::atomic<uint32_t> got{0u};
   } ctx{&sub, {}, 0u};
   auto cb = [](void *raw, void *) {
     auto *c = static_cast<Ctx *>(raw);
     TestPod m{};
+    bool received = false;
     while (c->sub->TryRecv(&m) == UMX_OK) {
-      c->got = m.seq;
+      c->got.store(m.seq, std::memory_order_release);
+      received = true;
+    }
+    if (received) {
       c->ev.Signal();
     }
   };
   umx::WakerRegistration reg;
   ASSERT_EQ(reg.Register(sub, umx::MakeCallbackWaker(cb, &ctx)), UMX_OK);
-  ASSERT_EQ(pub.Publish(TestPod{808u, 0u}), UMX_OK);
+  ASSERT_EQ(pub.Publish(TestPod{expected_seq, 0u}), UMX_OK);
   ASSERT_TRUE(ctx.ev.WaitForNs(2000ULL * umx::pal::kNsPerMs));
-  ASSERT_EQ(ctx.got, 808u);
   reg.Unregister();
+  ASSERT_EQ(ctx.got.load(std::memory_order_acquire), expected_seq);
 }
 
 TEST(NotifyDispatcherTest, EventLoopWith40WatchersAllFire) {
@@ -831,7 +844,7 @@ TEST(NotifyDispatcherTest, EventLoopWith40WatchersAllFire) {
   ASSERT_TRUE(node.valid());
 
   constexpr size_t kCount = 40u;
-  const auto cfg = umx::TopicConfig::Broadcast(4u);
+  const auto cfg = umx::TopicConfig{4u};
   std::vector<umx::Publisher<TestPod>> pubs;
   std::vector<umx::Subscriber<TestPod>> subs;
   pubs.reserve(kCount);
@@ -876,7 +889,7 @@ TEST(NotifyDirectWakerTest, EventfdPollExplicitOnlyZeroDispatcherThread) {
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  const auto cfg = umx::TopicConfig::Broadcast(4u);
+  const auto cfg = umx::TopicConfig{4u};
   auto pub = node.Advertise<TestPod>("/direct/eventfd", cfg);
   auto sub = node.Subscribe<TestPod>("/direct/eventfd", cfg);
   ASSERT_TRUE(pub.valid() && sub.valid());
@@ -921,7 +934,7 @@ TEST(NotifyDirectWakerTest, PosixSemStormAndMultiDirectAdapterOverflowToDispatch
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
 
-    const auto cfg = umx::TopicConfig::Broadcast(8u);
+    const auto cfg = umx::TopicConfig{8u};
     auto pub = node.Advertise<TestPod>("/direct/sem_storm", cfg);
     auto sub = node.Subscribe<TestPod>("/direct/sem_storm", cfg);
     ASSERT_TRUE(pub.valid() && sub.valid());
@@ -959,7 +972,7 @@ TEST(NotifyDirectWakerTest, PosixSemStormAndMultiDirectAdapterOverflowToDispatch
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
 
-    const auto cfg = umx::TopicConfig::Broadcast(4u);
+    const auto cfg = umx::TopicConfig{4u};
     auto pub = node.Advertise<TestPod>("/direct/multi", cfg);
     auto sub1 = node.Subscribe<TestPod>("/direct/multi", cfg);
     auto sub2 = node.Subscribe<TestPod>("/direct/multi", cfg);
@@ -996,6 +1009,134 @@ TEST(NotifyDirectWakerTest, PosixSemStormAndMultiDirectAdapterOverflowToDispatch
   }
 }
 #endif
+
+TEST(UmxNotifyDispatcherTest, HandlesWakersAndEventLoopOutlivingCustomDomainNode) {
+  std::atomic<uint32_t> cb_hits{0u};
+  std::atomic<uint32_t> loop_hits{0u};
+
+  umx::WakerRegistration cb_reg;
+  umx::EventLoop loop;
+  umx::EventHandle loop_handle{};
+
+  umx::Publisher<TestPod> pub;
+  umx::Subscriber<TestPod> sub_cb;
+  umx::Subscriber<TestPod> sub_loop;
+
+  {
+    umx::NodeOptions nopts{};
+    nopts.domain = "notify_custom_dom_outlive";
+    nopts.dispatcher_mode = umx::DispatcherMode::kLazy;
+    umx::Node node(nopts);
+    ASSERT_TRUE(node.valid());
+
+    const auto cfg = umx::TopicConfig{8u};
+    pub = node.Advertise<TestPod>("/outlive/topic", cfg);
+    sub_cb = node.Subscribe<TestPod>("/outlive/topic", cfg);
+    sub_loop = node.Subscribe<TestPod>("/outlive/topic", cfg);
+    ASSERT_TRUE(pub.valid() && sub_cb.valid() && sub_loop.valid());
+
+    ASSERT_EQ(cb_reg.Register(sub_cb,
+                              umx::MakeCallbackWaker(
+                                  [](void *ctx, void *) {
+                                    static_cast<std::atomic<uint32_t> *>(ctx)
+                                        ->fetch_add(1u, std::memory_order_release);
+                                  },
+                                  &cb_hits)),
+              UMX_OK);
+    ASSERT_TRUE(WaitUntilDispatcherRunning(node));
+
+    loop_handle = loop.OnData(sub_loop, [&](const TestPod &) {
+      loop_hits.fetch_add(1u, std::memory_order_release);
+    });
+    ASSERT_TRUE(loop_handle.valid());
+  }
+  // Custom-domain Node is now destroyed while pub, subs, cb_reg, and loop stay alive!
+
+  for (uint32_t seq = 1u; seq <= 4u; ++seq) {
+    ASSERT_EQ(pub.Publish(TestPod{seq, seq * 10u}), UMX_OK);
+  }
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (cb_hits.load(std::memory_order_acquire) == 0u &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_GT(cb_hits.load(std::memory_order_acquire), 0u);
+
+  ASSERT_EQ(loop.RunOnce(200LL * static_cast<int64_t>(umx::pal::kNsPerMs)),
+            UMX_OK);
+  ASSERT_EQ(loop_hits.load(std::memory_order_acquire), 4u);
+
+  TestPod got{};
+  uint32_t rx_cb = 0u;
+  while (sub_cb.TryRecv(&got) == UMX_OK) {
+    ++rx_cb;
+    ASSERT_EQ(got.seq, rx_cb);
+  }
+  ASSERT_EQ(rx_cb, 4u);
+
+  // Reverse teardown order: destroy pub & subs BEFORE cb_reg & loop!
+  pub.Close();
+  sub_cb.Close();
+  sub_loop.Close();
+
+  ASSERT_TRUE(cb_reg.active());
+  cb_reg.Unregister();
+  ASSERT_FALSE(cb_reg.active());
+  ASSERT_TRUE(loop.Remove(loop_handle));
+}
+
+TEST(UmxNotifyDispatcherTest, ConcurrentPublishWhileClosingCustomDomainNode) {
+  constexpr uint32_t kIters = 12u;
+  for (uint32_t it = 0u; it < kIters; ++it) {
+    char dom[48];
+    std::snprintf(dom, sizeof(dom), "dom_close_race_%u", it);
+    umx::NodeOptions nopts{};
+    nopts.domain = dom;
+    nopts.dispatcher_mode = umx::DispatcherMode::kLazy;
+
+    auto node = new umx::Node(nopts);
+    ASSERT_TRUE(node->valid());
+
+    const auto cfg = umx::TopicConfig{4u};
+    auto pub = node->Advertise<TestPod>("/race/topic", cfg);
+    auto sub = node->Subscribe<TestPod>("/race/topic", cfg);
+    ASSERT_TRUE(pub.valid() && sub.valid());
+
+    std::atomic<uint32_t> hits{0u};
+    umx::WakerRegistration reg;
+    ASSERT_EQ(reg.Register(sub,
+                           umx::MakeCallbackWaker(
+                               [](void *ctx, void *) {
+                                 static_cast<std::atomic<uint32_t> *>(ctx)
+                                     ->fetch_add(1u, std::memory_order_relaxed);
+                               },
+                               &hits)),
+              UMX_OK);
+
+    std::atomic<bool> stop_pub{false};
+    std::thread pub_thread([&] {
+      uint32_t seq = 1u;
+      while (!stop_pub.load(std::memory_order_acquire)) {
+        ASSERT_EQ(pub.Publish(TestPod{seq++, 0u}), UMX_OK);
+        if ((seq & 15u) == 0u) umx::pal::ThreadYield();
+      }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    // Destroy Node while publisher and waker registration are still active.
+    delete node;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+    stop_pub.store(true, std::memory_order_release);
+    pub_thread.join();
+
+    reg.Unregister();
+    sub.Close();
+    pub.Close();
+  }
+}
 
 }  // namespace
 

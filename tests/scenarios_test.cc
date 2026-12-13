@@ -66,17 +66,18 @@ TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
   ASSERT_TRUE(node.valid());
 
   // --------------------------------------------------------------------------
-  // Part A: TopicMode::kBroadcast (overwrite oldest, publishers never block)
+  // Part A: SlotRing (overwrite oldest, publishers never block)
   // --------------------------------------------------------------------------
   {
-    const auto cfg = umx::TopicConfig::Broadcast(16u, umx::History::kNone);
+    const umx::TopicConfig cfg{16u};
+    const umx::SubscribeOptions sopts{false, umx::History::kNone};
 
     constexpr uint32_t kProducers = 3u;
     constexpr uint32_t kLogsPerProducer = 60u;
 
     umx::Topic<LogRecord> log_topic("/sys/log/overwrite", cfg);
-    auto console_sub = node.Subscribe(log_topic);
-    auto file_sub = node.Subscribe(log_topic);
+    auto console_sub = node.Subscribe(log_topic, sopts);
+    auto file_sub = node.Subscribe(log_topic, sopts);
     ASSERT_TRUE(console_sub.valid() && file_sub.valid());
 
     std::atomic<bool> start{false};
@@ -137,7 +138,7 @@ TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
           rec.level = static_cast<uint8_t>(i % 4u);
           std::snprintf(rec.tag, sizeof(rec.tag), "LOG_%u", p);
           std::snprintf(rec.text, sizeof(rec.text), "msg_%u_%u", p, i);
-          // Broadcast must NEVER block or return FULL
+          // SlotRing must NEVER block or return FULL
           ASSERT_EQ(pub.Publish(rec), UMX_OK);
         }
       });
@@ -161,11 +162,11 @@ TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
   }
 
   // --------------------------------------------------------------------------
-  // Part B: TopicMode::kQueue (non-blocking UMX_ERR_FULL backpressure when full)
+  // Part B: UMX_LOSSLESS (non-blocking UMX_ERR_FULL backpressure when full)
   // --------------------------------------------------------------------------
   {
     umx::Topic<LogRecord> queue_topic("/sys/log/bounded_queue",
-                                      umx::TopicConfig::Queue(8u));
+                                      umx::TopicConfig{8u, UMX_LOSSLESS});
     auto console_sub = node.Subscribe(queue_topic);
     auto file_sub = node.Subscribe(queue_topic);
     ASSERT_TRUE(console_sub.valid() && file_sub.valid());
@@ -256,10 +257,11 @@ TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  // 1) Critical command queue (TopicMode::kQueue):
+  // 1) Critical command queue (UMX_LOSSLESS):
   //    Commands published BEFORE any consumer attaches must not be overwritten!
   {
-    umx::Topic<ControlCmd> cmd_topic("/ctrl/cmd", umx::TopicConfig::Queue(4u));
+    umx::Topic<ControlCmd> cmd_topic("/ctrl/cmd",
+                                     umx::TopicConfig{4u, UMX_LOSSLESS});
     auto cmd_pub = node.Advertise(cmd_topic);
     ASSERT_TRUE(cmd_pub.valid());
 
@@ -286,10 +288,9 @@ TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
     ASSERT_EQ(cmd_sub.dropped_count(), 0u);
   }
 
-  // 2) High-rate sensor topic: TopicMode::kBroadcast + TryRecvLatest, never blocks.
+  // 2) High-rate sensor topic: SlotRing + TryRecvLatest, never blocks.
   {
-    umx::Topic<ImuSample> imu_topic("/sensor/imu",
-                                    umx::TopicConfig::Broadcast(4u));
+    umx::Topic<ImuSample> imu_topic("/sensor/imu", umx::TopicConfig{4u});
     auto imu_pub = node.Advertise(imu_topic);
     auto imu_sub = node.Subscribe(imu_topic);
     ASSERT_TRUE(imu_pub.valid() && imu_sub.valid());
@@ -303,41 +304,33 @@ TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
     ASSERT_GT(imu_sub.dropped_count(), 0u);
   }
 
-  // 3) SAME Stream topic with mixed kBackpressure + stalled kOverwrite + ConsumerGroup!
+  // 3) SAME UMX_BACKPRESSURE topic with strict backpressured subscribers + stalled overwrite monitor!
   {
     umx::Topic<ControlCmd> bus_topic("/bus/orders",
-                                     umx::TopicConfig::Stream(8u));
+                                     umx::TopicConfig{8u, UMX_BACKPRESSURE});
     auto pub = node.Advertise(bus_topic);
     ASSERT_TRUE(pub.valid());
 
-    // Subscriber A: backpressured independent audit log (must receive ALL 120 msgs, 0 drops)
+    // Subscriber A & C: backpressured audit logs (must receive ALL 120 msgs, 0 drops)
     umx::SubscribeOptions bp_opts{};
-    bp_opts.overflow = umx::OverflowMode::kBackpressure;
-    bp_opts.group_id = 0u;
+    bp_opts.backpressure = true;
+    bp_opts.history = umx::History::kAll;
     auto audit_sub = node.Subscribe(bus_topic, bp_opts);
+    auto strict_mirror = node.Subscribe(bus_topic, bp_opts);
 
     // Subscriber B: stalled overwrite debug dashboard (never reads during burst!)
     umx::SubscribeOptions debug_opts{};
-    debug_opts.overflow = umx::OverflowMode::kOverwrite;
-    debug_opts.group_id = 0u;
+    debug_opts.backpressure = false;
+    debug_opts.history = umx::History::kAll;
     auto stalled_debug = node.Subscribe(bus_topic, debug_opts);
 
-    // Subscriber C1 + C2: competing backpressured worker group (group_id = 10)
-    umx::SubscribeOptions worker_opts{};
-    worker_opts.overflow = umx::OverflowMode::kBackpressure;
-    worker_opts.group_id = 10u;
-    auto worker1 = node.Subscribe(bus_topic, worker_opts);
-    auto worker2 = node.Subscribe(bus_topic, worker_opts);
-
-    ASSERT_TRUE(audit_sub.valid() && stalled_debug.valid() && worker1.valid() &&
-                worker2.valid());
+    ASSERT_TRUE(audit_sub.valid() && strict_mirror.valid() &&
+                stalled_debug.valid());
 
     constexpr uint32_t kTotalOrders = 120u;
     std::atomic<bool> done{false};
     std::vector<uint32_t> audit_ids;
-    std::mutex group_mu;
-    std::vector<uint32_t> group_ids;
-    std::atomic<uint32_t> w1_cnt{0}, w2_cnt{0};
+    std::vector<uint32_t> mirror_ids;
 
     std::thread t_audit([&] {
       while (!done.load(std::memory_order_acquire) || audit_sub.HasData()) {
@@ -350,21 +343,16 @@ TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
       }
     });
 
-    auto worker_fn = [&](umx::Subscriber<ControlCmd> &w,
-                         std::atomic<uint32_t> &cnt) {
-      while (!done.load(std::memory_order_acquire) || w.HasData()) {
+    std::thread t_mirror([&] {
+      while (!done.load(std::memory_order_acquire) || strict_mirror.HasData()) {
         ControlCmd c{};
-        if (w.TryRecv(&c) == UMX_OK) {
-          cnt.fetch_add(1u, std::memory_order_relaxed);
-          std::lock_guard<std::mutex> lk(group_mu);
-          group_ids.push_back(c.cmd_id);
+        if (strict_mirror.TryRecv(&c) == UMX_OK) {
+          mirror_ids.push_back(c.cmd_id);
         } else {
           umx::pal::ThreadYield();
         }
       }
-    };
-    std::thread t_w1(worker_fn, std::ref(worker1), std::ref(w1_cnt));
-    std::thread t_w2(worker_fn, std::ref(worker2), std::ref(w2_cnt));
+    });
 
     for (uint32_t i = 1u; i <= kTotalOrders; ++i) {
       uint32_t spin = 0u;
@@ -374,21 +362,17 @@ TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
     }
     done.store(true, std::memory_order_release);
     t_audit.join();
-    t_w1.join();
-    t_w2.join();
+    t_mirror.join();
 
-    // Audit received every single order 1..120 in exact order with 0 drops!
+    // Both backpressured subscribers received 1..120 in exact order with 0 drops!
     ASSERT_EQ(audit_ids.size(), kTotalOrders);
+    ASSERT_EQ(mirror_ids.size(), kTotalOrders);
     for (uint32_t i = 0u; i < kTotalOrders; ++i) {
       ASSERT_EQ(audit_ids[i], i + 1u);
+      ASSERT_EQ(mirror_ids[i], i + 1u);
     }
     ASSERT_EQ(audit_sub.dropped_count(), 0u);
-
-    // Competing worker group processed every order exactly once (0 dupes, 0 losses)!
-    ASSERT_EQ(group_ids.size(), kTotalOrders);
-    std::set<uint32_t> unique_ids(group_ids.begin(), group_ids.end());
-    ASSERT_EQ(unique_ids.size(), kTotalOrders);
-    ASSERT_EQ(w1_cnt.load() + w2_cnt.load(), kTotalOrders);
+    ASSERT_EQ(strict_mirror.dropped_count(), 0u);
 
     // Stalled lossy debug subscriber NEVER blocked the publisher, and
     // cleanly dropped older messages when it finally wakes up!
@@ -407,6 +391,7 @@ struct AudioFrameHeader {
   uint32_t sample_rate;
   uint32_t channels;
   uint32_t checksum;
+  uint64_t send_ts_ns;
 };
 
 static uint32_t ComputeAudioChecksum(uint32_t frame_id, const int16_t *pcm,
@@ -432,12 +417,11 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
                             kSamplesPerFrame * sizeof(int16_t));
   constexpr uint32_t kTotalFrames = 80u;
 
-  umx::BytesTopicConfig cfg =
-      umx::BytesTopicConfig::Stream(256u * 1024u, 64u, umx::History::kNone);
-  cfg.enable_meta = true;
+  const umx::BytesTopicConfig cfg{256u * 1024u, UMX_BACKPRESSURE, 64u};
+  const umx::SubscribeOptions sub_none{false, umx::History::kNone};
 
   umx::BytesTopic mic_topic("/audio/mic/pcm", cfg);
-  auto mic_pub = node.AdvertiseBytes(mic_topic);
+  auto mic_pub = node.Advertise(mic_topic);
   ASSERT_TRUE(mic_pub.valid());
 
   // 5 independent consumers on the SAME MIC topic:
@@ -446,11 +430,11 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
   // 3. Translate (slow high-latency ASR/MT)
   // 4. Call (ultra-low-latency VoIP, TryRecvLatest)
   // 5. Debug (randomly stalls, closes & re-subscribes)
-  auto sub_denoise = node.SubscribeBytes(mic_topic);
-  auto sub_record = node.SubscribeBytes(mic_topic);
-  auto sub_translate = node.SubscribeBytes(mic_topic);
-  auto sub_call = node.SubscribeBytes(mic_topic);
-  auto sub_debug = node.SubscribeBytes(mic_topic);
+  auto sub_denoise = node.Subscribe(mic_topic, sub_none);
+  auto sub_record = node.Subscribe(mic_topic, sub_none);
+  auto sub_translate = node.Subscribe(mic_topic, sub_none);
+  auto sub_call = node.Subscribe(mic_topic, sub_none);
+  auto sub_debug = node.Subscribe(mic_topic, sub_none);
 
   ASSERT_TRUE(sub_denoise.valid() && sub_record.valid() &&
               sub_translate.valid() && sub_call.valid() && sub_debug.valid());
@@ -468,7 +452,8 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
   std::atomic<uintptr_t> denoise_frame1_addr{0};
   std::atomic<uintptr_t> record_frame1_addr{0};
 
-  auto verify_frame = [&](const umx::BytesView &v, uint32_t *out_fid) {
+  auto verify_frame = [&](const umx::BytesView &v, uint32_t *out_fid,
+                          uint64_t *out_ts = nullptr) {
     if (v.size() != kFrameBytes) {
       integrity_errors.fetch_add(1u, std::memory_order_relaxed);
       return;
@@ -483,6 +468,7 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
       integrity_errors.fetch_add(1u, std::memory_order_relaxed);
     }
     if (out_fid != nullptr) *out_fid = hdr.frame_id;
+    if (out_ts != nullptr) *out_ts = hdr.send_ts_ns;
   };
 
   // Thread 1: Denoise
@@ -550,10 +536,11 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
     while (!stop.load(std::memory_order_acquire) || sub_call.HasData()) {
       umx::BytesView v;
       if (sub_call.TryRecvLatest(&v) == UMX_OK) {
-        verify_frame(v, nullptr);
+        uint64_t send_ts = 0u;
+        verify_frame(v, nullptr, &send_ts);
         const uint64_t now = umx::pal::MonotonicTimeNs();
-        if (now >= v.meta().stamp_ns) {
-          const uint64_t lat = now - v.meta().stamp_ns;
+        if (now >= send_ts) {
+          const uint64_t lat = now - send_ts;
           uint64_t prev = call_max_latency_ns.load(std::memory_order_relaxed);
           while (lat > prev &&
                  !call_max_latency_ns.compare_exchange_weak(prev, lat)) {
@@ -583,9 +570,9 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
           std::this_thread::sleep_for(std::chrono::milliseconds(20));
           sub_debug.Close();
           umx::SubscribeOptions ropts{};
-          ropts.overflow = umx::OverflowMode::kOverwrite;
+          ropts.backpressure = false;
           ropts.history = umx::History::kLatest;
-          sub_debug = node.SubscribeBytes(mic_topic, ropts);
+          sub_debug = node.Subscribe(mic_topic, ropts);
           restarted = true;
         }
       } else {
@@ -609,14 +596,14 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
       pub_frame1_addr.store(reinterpret_cast<uintptr_t>(loan.data()),
                             std::memory_order_release);
     }
-    AudioFrameHeader hdr{f, 16000u, 1u, 0u};
+    AudioFrameHeader hdr{f, 16000u, 1u, 0u, umx::pal::MonotonicTimeNs()};
     auto *pcm = reinterpret_cast<int16_t *>(loan.bytes() + sizeof(hdr));
     for (size_t s = 0u; s < kSamplesPerFrame; ++s) {
       pcm[s] = static_cast<int16_t>((f * 31u + s * 7u) & 0x7FFFu);
     }
     hdr.checksum = ComputeAudioChecksum(f, pcm, kSamplesPerFrame);
     std::memcpy(loan.bytes(), &hdr, sizeof(hdr));
-    ASSERT_EQ(loan.Send(kFrameBytes, umx::pal::MonotonicTimeNs()), UMX_OK);
+    ASSERT_EQ(loan.Send(kFrameBytes), UMX_OK);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
@@ -652,6 +639,9 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
 struct VideoUnitMeta {
   uint32_t frame_no;
   uint32_t payload_crc;
+  uint64_t pts_ns;
+  uint8_t is_keyframe;
+  uint8_t is_eos;
 };
 
 static uint32_t SimpleVideoHash(const uint8_t *p, uint32_t len) {
@@ -672,20 +662,19 @@ TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkAndResync) {
 
   // Arena = 64 KB, max_loan = 24 KB.
   // With fixed-size 24 KB slots, 64 KB could hold at most 2 frames!
-  // With TopicMode::kStream MpmcRingCore Shrink-on-Send, we fit 1x 18 KB IDR +
+  // With UMX_BACKPRESSURE MpmcRingCore Shrink-on-Send, we fit 1x 18 KB IDR +
   // 12x 1 KB P-frames (~30 KB total) simultaneously in the SAME 64 KB arena!
-  umx::BytesTopicConfig cfg =
-      umx::BytesTopicConfig::Stream(64u * 1024u, 64u, umx::History::kNone);
-  cfg.enable_meta = true;
+  const umx::BytesTopicConfig cfg{64u * 1024u, UMX_BACKPRESSURE, 64u};
+  const umx::SubscribeOptions sub_none{false, umx::History::kNone};
 
   umx::BytesTopic video_topic("/video/cam0/h264", cfg);
-  auto pub = node.AdvertiseBytes(video_topic);
-  auto sub_rec = node.SubscribeBytes(video_topic);
-  auto sub_rtsp = node.SubscribeBytes(video_topic);
+  auto pub = node.Advertise(video_topic);
+  auto sub_rec = node.Subscribe(video_topic, sub_none);
+  auto sub_rtsp = node.Subscribe(video_topic, sub_none);
   ASSERT_TRUE(pub.valid() && sub_rec.valid() && sub_rtsp.valid());
 
   auto emit_frame = [&](uint32_t frame_no, uint32_t body_len, uint64_t pts_ns,
-                        uint16_t flags) {
+                        uint8_t keyframe, uint8_t eos) {
     // Always loan worst-case IDR buffer (24 KB), then shrink on Send()!
     auto loan = pub.Loan(24u * 1024u);
     ASSERT_TRUE(loan.valid()) << "frame_no=" << frame_no;
@@ -695,19 +684,20 @@ TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkAndResync) {
     for (uint32_t i = 0u; i < body_len; ++i) {
       body[i] = static_cast<uint8_t>((frame_no * 17u + i * 3u) & 0xFFu);
     }
-    VideoUnitMeta m{frame_no, SimpleVideoHash(body, body_len)};
+    VideoUnitMeta m{frame_no, SimpleVideoHash(body, body_len), pts_ns, keyframe,
+                    eos};
     std::memcpy(loan.bytes(), &m, sizeof(m));
-    ASSERT_EQ(loan.Send(total_len, pts_ns, flags), UMX_OK);
+    ASSERT_EQ(loan.Send(total_len), UMX_OK);
   };
 
   // GOP 1: frame 0 = 18 KB IDR, frames 1..12 = 1 KB P-frames (13 frames total!)
-  emit_frame(0u, 18u * 1024u, 33'333'333ULL * 1u, UMX_FLAG_KEYFRAME);
+  emit_frame(0u, 18u * 1024u, 33'333'333ULL * 1u, 1u, 0u);
   for (uint32_t f = 1u; f <= 12u; ++f) {
-    emit_frame(f, 1024u, 33'333'333ULL * (f + 1u), 0u);
+    emit_frame(f, 1024u, 33'333'333ULL * (f + 1u), 0u, 0u);
   }
 
   // Late joiner attaches mid-stream (right before frame 13 P-frame, then GOP 2 IDR)
-  auto sub_late = node.SubscribeBytes(video_topic);
+  auto sub_late = node.Subscribe(video_topic, sub_none);
   ASSERT_TRUE(sub_late.valid());
 
   // Both rec and rtsp must read ALL 13 GOP-1 frames with 0 drops and IDENTICAL
@@ -718,16 +708,16 @@ TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkAndResync) {
     ASSERT_EQ(sub_rtsp.TryRecv(&v2), UMX_OK);
     ASSERT_EQ(v1.data(), v2.data());
     ASSERT_EQ(v1.size(), v2.size());
-    ASSERT_EQ(v1.meta().stamp_ns, 33'333'333ULL * (f + 1u));
-    if (f == 0u) {
-      ASSERT_EQ(v1.meta().flags & UMX_FLAG_KEYFRAME, UMX_FLAG_KEYFRAME);
-      ASSERT_EQ(v1.size(), sizeof(VideoUnitMeta) + 18u * 1024u);
-    } else {
-      ASSERT_EQ(v1.meta().flags & UMX_FLAG_KEYFRAME, 0u);
-      ASSERT_EQ(v1.size(), sizeof(VideoUnitMeta) + 1024u);
-    }
     VideoUnitMeta m{};
     std::memcpy(&m, v1.bytes(), sizeof(m));
+    ASSERT_EQ(m.pts_ns, 33'333'333ULL * (f + 1u));
+    if (f == 0u) {
+      ASSERT_EQ(m.is_keyframe, 1u);
+      ASSERT_EQ(v1.size(), sizeof(VideoUnitMeta) + 18u * 1024u);
+    } else {
+      ASSERT_EQ(m.is_keyframe, 0u);
+      ASSERT_EQ(v1.size(), sizeof(VideoUnitMeta) + 1024u);
+    }
     ASSERT_EQ(m.frame_no, f);
     ASSERT_EQ(m.payload_crc,
               SimpleVideoHash(v1.bytes() + sizeof(m),
@@ -736,11 +726,11 @@ TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkAndResync) {
   ASSERT_EQ(sub_rec.dropped_count(), 0u);
 
   // Emit tail P-frames of GOP 1 (13, 14), then GOP 2 IDR (15), P-frame (16), EOS (17)
-  emit_frame(13u, 800u, 33'333'333ULL * 13u, 0u);
-  emit_frame(14u, 900u, 33'333'333ULL * 14u, 0u);
-  emit_frame(15u, 16u * 1024u, 33'333'333ULL * 15u, UMX_FLAG_KEYFRAME);
-  emit_frame(16u, 700u, 33'333'333ULL * 16u, 0u);
-  emit_frame(17u, 512u, 33'333'333ULL * 17u, UMX_FLAG_EOS);
+  emit_frame(13u, 800u, 33'333'333ULL * 13u, 0u, 0u);
+  emit_frame(14u, 900u, 33'333'333ULL * 14u, 0u, 0u);
+  emit_frame(15u, 16u * 1024u, 33'333'333ULL * 15u, 1u, 0u);
+  emit_frame(16u, 700u, 33'333'333ULL * 16u, 0u, 0u);
+  emit_frame(17u, 512u, 33'333'333ULL * 17u, 0u, 1u);
 
   // Late joiner skips non-keyframes until IDR frame 15, then decodes 15..17!
   bool synced = false;
@@ -748,17 +738,17 @@ TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkAndResync) {
   bool saw_eos = false;
   umx::BytesView vl;
   while (sub_late.TryRecv(&vl) == UMX_OK) {
-    if (!synced) {
-      if ((vl.meta().flags & UMX_FLAG_KEYFRAME) == 0u) continue;
-      synced = true;
-    }
     VideoUnitMeta m{};
     std::memcpy(&m, vl.bytes(), sizeof(m));
+    if (!synced) {
+      if (m.is_keyframe == 0u) continue;
+      synced = true;
+    }
     ASSERT_EQ(m.payload_crc,
               SimpleVideoHash(vl.bytes() + sizeof(m),
                               vl.size() - static_cast<uint32_t>(sizeof(m))));
     decoded_late.push_back(m.frame_no);
-    if ((vl.meta().flags & UMX_FLAG_EOS) != 0u) {
+    if (m.is_eos != 0u) {
       saw_eos = true;
       break;
     }

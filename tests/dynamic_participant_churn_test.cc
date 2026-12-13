@@ -52,7 +52,7 @@ TEST(UmxDynamicParticipantChurnTest,
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  const auto cfg = umx::TopicConfig::Stream(16u, umx::History::kNone);
+  const umx::TopicConfig cfg{16u, UMX_BACKPRESSURE};
 
   constexpr uint32_t kWriters = 3u;
   constexpr uint32_t kWaves = 6u;
@@ -63,19 +63,15 @@ TEST(UmxDynamicParticipantChurnTest,
   auto anchor_pub = node.Advertise<UmxChurnPod>("/churn/inline", cfg);
   ASSERT_TRUE(anchor_pub.valid());
 
-  // Resident baseline kBackpressure subscriber.
+  // Resident baseline backpressured subscriber.
   umx::SubscribeOptions base_opt{};
-  base_opt.overflow = umx::OverflowMode::kBackpressure;
+  base_opt.backpressure = true;
   base_opt.history = umx::History::kAll;
   auto base_sub = node.Subscribe<UmxChurnPod>("/churn/inline", cfg, base_opt);
   ASSERT_TRUE(base_sub.valid());
 
-  // Competing Group 42 (kBackpressure): 1 resident worker + 2 dynamically joining/leaving workers.
-  umx::SubscribeOptions g42_opt{};
-  g42_opt.overflow = umx::OverflowMode::kBackpressure;
-  g42_opt.history = umx::History::kAll;
-  g42_opt.group_id = 42u;
-  auto g42_res = node.Subscribe<UmxChurnPod>("/churn/inline", cfg, g42_opt);
+  // Second independent resident backpressured subscriber for concurrent multi-reader accounting.
+  auto g42_res = node.Subscribe<UmxChurnPod>("/churn/inline", cfg, base_opt);
   ASSERT_TRUE(g42_res.valid());
 
   std::atomic<bool> writers_done{false};
@@ -101,8 +97,7 @@ TEST(UmxDynamicParticipantChurnTest,
     }
   });
 
-  // Group 42 exactly-once accounting.
-  std::mutex g42_mu;
+  // Second resident backpressured subscriber accounting.
   std::vector<uint8_t> g42_seen(kTotalMsgs, 0u);
   std::atomic<uint32_t> g42_total{0u};
   std::atomic<uint32_t> g42_dupes{0u};
@@ -114,13 +109,10 @@ TEST(UmxDynamicParticipantChurnTest,
     }
     const uint32_t idx =
         (m.writer_id - 1u) * (kWaves * kMsgsPerWave) + (m.seq - 1u);
-    {
-      std::lock_guard<std::mutex> lk(g42_mu);
-      if (g42_seen[idx] != 0u) {
-        g42_dupes.fetch_add(1u, std::memory_order_relaxed);
-      }
-      g42_seen[idx] = 1u;
+    if (g42_seen[idx] != 0u) {
+      g42_dupes.fetch_add(1u, std::memory_order_relaxed);
     }
+    g42_seen[idx] = 1u;
     g42_total.fetch_add(1u, std::memory_order_release);
   };
 
@@ -135,18 +127,18 @@ TEST(UmxDynamicParticipantChurnTest,
     }
   });
 
-  // 2 dynamic join/leave Group 42 siblings.
+  // 2 dynamic join/leave burst subscribers exercising FIFO History::kAll & dynamic churn.
   std::vector<std::thread> g42_dyn;
   for (int k = 0; k < 2; ++k) {
     g42_dyn.emplace_back([&]() {
       UmxChurnPod m{};
       while (!writers_done.load(std::memory_order_acquire) &&
              g42_total.load(std::memory_order_acquire) < kTotalMsgs) {
-        auto sub = node.Subscribe<UmxChurnPod>("/churn/inline", cfg, g42_opt);
+        auto sub = node.Subscribe<UmxChurnPod>("/churn/inline", cfg, base_opt);
         if (sub.valid()) {
           for (int b = 0; b < 3; ++b) {
             if (sub.TryRecv(&m) != UMX_OK) break;
-            record_g42(m);
+            if (!m.intact()) bad.fetch_add(1u, std::memory_order_relaxed);
           }
         }
         umx::pal::ThreadYield();
@@ -168,11 +160,8 @@ TEST(UmxDynamicParticipantChurnTest,
       while (!writers_done.load(std::memory_order_acquire)) {
         umx::SubscribeOptions sopt{};
         sopt.history = hists[(c + iter) % 3u];
-        sopt.overflow = ((iter % 3u) == 0u) ? umx::OverflowMode::kBackpressure
-                                            : umx::OverflowMode::kOverwrite;
-        const bool use_latest =
-            (sopt.overflow == umx::OverflowMode::kOverwrite &&
-             (iter & 1u) != 0u);
+        sopt.backpressure = ((iter % 3u) == 0u);
+        const bool use_latest = (!sopt.backpressure && (iter & 1u) != 0u);
         auto sub = node.Subscribe<UmxChurnPod>("/churn/inline", cfg, sopt);
         if (sub.valid()) {
           const umx_err rc =
@@ -245,21 +234,20 @@ TEST(UmxDynamicParticipantChurnTest,
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  const auto cfg =
-      umx::BytesTopicConfig::Stream(8192u, 32u, umx::History::kNone);
+  const umx::BytesTopicConfig cfg{8192u, UMX_BACKPRESSURE, 32u};
 
   constexpr uint32_t kWriters = 3u;
   constexpr uint32_t kWaves = 6u;
   constexpr uint32_t kMsgsPerWave = 20u;
   constexpr uint32_t kTotalMsgs = kWriters * kWaves * kMsgsPerWave;
 
-  auto anchor_pub = node.AdvertiseBytes("/churn/bytes_rel", cfg);
+  auto anchor_pub = node.Advertise("/churn/bytes_rel", cfg);
   ASSERT_TRUE(anchor_pub.valid());
 
   umx::SubscribeOptions base_opt{};
-  base_opt.overflow = umx::OverflowMode::kBackpressure;
+  base_opt.backpressure = true;
   base_opt.history = umx::History::kAll;
-  auto base_r = node.SubscribeBytes("/churn/bytes_rel", cfg, 0u, base_opt);
+  auto base_r = node.Subscribe("/churn/bytes_rel", cfg, base_opt);
   ASSERT_TRUE(base_r.valid());
 
   std::atomic<bool> writers_done{false};
@@ -307,12 +295,10 @@ TEST(UmxDynamicParticipantChurnTest,
         umx::BytesView outliving;
         {
           umx::SubscribeOptions sopt{};
-          sopt.overflow = ((iter & 3u) == 0u)
-                              ? umx::OverflowMode::kBackpressure
-                              : umx::OverflowMode::kOverwrite;
+          sopt.backpressure = ((iter & 3u) == 0u);
           sopt.history = ((iter & 1u) == 0u) ? umx::History::kNone
                                              : umx::History::kLatest;
-          auto r = node.SubscribeBytes("/churn/bytes_rel", cfg, 0u, sopt);
+          auto r = node.Subscribe("/churn/bytes_rel", cfg, sopt);
           if (r.valid()) {
             (void)r.TryRecv(&outliving);
           }
@@ -338,7 +324,7 @@ TEST(UmxDynamicParticipantChurnTest,
       uint32_t next_seq = 1u;
       uint8_t scratch[128]{};
       for (uint32_t wave = 0u; wave < kWaves; ++wave) {
-        auto w = node.AdvertiseBytes("/churn/bytes_rel", cfg);
+        auto w = node.Advertise("/churn/bytes_rel", cfg);
         ASSERT_TRUE(w.valid());
         for (uint32_t i = 0u; i < kMsgsPerWave; ++i) {
           const uint32_t len = static_cast<uint32_t>(sizeof(UmxChurnPod)) +
@@ -369,13 +355,13 @@ TEST(UmxDynamicParticipantChurnTest,
   std::vector<umx::BytesSubscriber> verify;
   verify.reserve(24u);
   for (uint32_t i = 0u; i < 24u; ++i) {
-    auto r = node.SubscribeBytes("/churn/bytes_rel", cfg);
+    auto r = node.Subscribe("/churn/bytes_rel", cfg);
     ASSERT_TRUE(r.valid());
     verify.push_back(std::move(r));
   }
 }
 
-// 3. Node + kBroadcast (SlotPubSubRingCore): Multi-Publisher & Unlimited Subscriber Churn (Fixed + Multi-Slot VarLen)
+// 3. Node + SlotRing: Multi-Publisher & Unlimited Subscriber Churn (Fixed + Multi-Slot VarLen)
 TEST(UmxDynamicParticipantChurnTest,
      NodeBroadcastSlotPubSubDynamicMultiPublisherAndVarLenChurn) {
   umx::NodeOptions nopts{};
@@ -384,13 +370,12 @@ TEST(UmxDynamicParticipantChurnTest,
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
-  const auto fcfg = umx::TopicConfig::Broadcast(16u, umx::History::kLatest);
+  const umx::TopicConfig fcfg{16u};
   // 2048B arena (64 slots * 32B granule) -> tests multi-slot wrap under contention!
-  const auto vcfg =
-      umx::BytesTopicConfig::Broadcast(2048u, 8u, umx::History::kLatest);
+  const umx::BytesTopicConfig vcfg{2048u, 0u, 8u};
 
   auto anchor_f = node.Advertise<UmxChurnPod>("/churn/be_fixed", fcfg);
-  auto anchor_v = node.AdvertiseBytes("/churn/be_var", vcfg);
+  auto anchor_v = node.Advertise("/churn/be_var", vcfg);
   ASSERT_TRUE(anchor_f.valid() && anchor_v.valid());
 
   std::atomic<bool> done{false};
@@ -419,7 +404,7 @@ TEST(UmxDynamicParticipantChurnTest,
         }
         umx::BytesView outliving_v;
         {
-          auto sub_v = node.SubscribeBytes("/churn/be_var", vcfg);
+          auto sub_v = node.Subscribe("/churn/be_var", vcfg);
           ASSERT_TRUE(sub_v.valid());
           if (latest) {
             (void)sub_v.TryRecvLatest(&outliving_v);
@@ -453,9 +438,12 @@ TEST(UmxDynamicParticipantChurnTest,
     writers.emplace_back([&, wid]() {
       uint32_t seq = 1u;
       uint8_t var_buf[256]{};
-      for (uint32_t wave = 0u; wave < 6u; ++wave) {
+      for (uint32_t wave = 0u;
+           wave < 6u ||
+           (wave < 64u && reads.load(std::memory_order_acquire) == 0u);
+           ++wave) {
         auto pub_f = node.Advertise<UmxChurnPod>("/churn/be_fixed", fcfg);
-        auto pub_v = node.AdvertiseBytes("/churn/be_var", vcfg);
+        auto pub_v = node.Advertise("/churn/be_var", vcfg);
         ASSERT_TRUE(pub_f.valid() && pub_v.valid());
         for (uint32_t i = 0u; i < 40u; ++i) {
           const UmxChurnPod m = UmxChurnPod::Make(wid, seq++);
@@ -465,6 +453,7 @@ TEST(UmxDynamicParticipantChurnTest,
           std::memcpy(var_buf, &m, sizeof(m));
           ASSERT_EQ(pub_v.Publish(var_buf, vlen), UMX_OK);
         }
+        if (wave >= 5u) umx::pal::ThreadYield();
       }
     });
   }
@@ -476,7 +465,7 @@ TEST(UmxDynamicParticipantChurnTest,
   ASSERT_EQ(bad.load(std::memory_order_acquire), 0u);
   ASSERT_GT(reads.load(std::memory_order_acquire), 0u);
 
-  // Verify 64 zero-registration kBroadcast subscribers attach simultaneously with 0 limits!
+  // Verify 64 zero-registration best-effort subscribers attach simultaneously with 0 limits!
   std::vector<umx::Subscriber<UmxChurnPod>> many_subs;
   many_subs.reserve(64u);
   for (uint32_t i = 0u; i < 64u; ++i) {

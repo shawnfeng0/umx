@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <umx/easy.h>
 #include <umx/event_loop.h>
 #include <umx/node.h>
 #include <umx/topic.h>
@@ -49,10 +48,6 @@ struct ScopedClockReset {
   ~ScopedClockReset() { umx::pal::SetClockHook(nullptr); }
 };
 
-struct ScopedEasyCleanup {
-  ~ScopedEasyCleanup() { umx::easy::Shutdown(); }
-};
-
 // ============================================================================
 // 1. EventLoop OnData across Typed, Bytes, and Raw subscribers + Multi-Channel Wake
 // ============================================================================
@@ -64,20 +59,20 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  const auto icfg = umx::TopicConfig::Broadcast(8u, umx::History::kNone);
-  const auto bcfg =
-      umx::BytesTopicConfig::Broadcast(2048u, 64u, umx::History::kNone);
+  const umx::TopicConfig icfg{8u};
+  const umx::BytesTopicConfig bcfg{2048u, 0u, 64u};
+  const umx::SubscribeOptions sopts{false, umx::History::kNone};
 
   auto imu_pub = node.Advertise<ImuMsg>("/el/imu", icfg);
-  auto imu_sub = node.Subscribe<ImuMsg>("/el/imu", icfg);
+  auto imu_sub = node.Subscribe<ImuMsg>("/el/imu", icfg, sopts);
 
   auto cmd_pub = node.Advertise<CmdMsg>("/el/cmd", icfg);
-  auto cmd_sub = node.Subscribe<CmdMsg>("/el/cmd", icfg);
+  auto cmd_sub = node.Subscribe<CmdMsg>("/el/cmd", icfg, sopts);
 
-  auto blob_pub = node.AdvertiseBytes("/el/blob", bcfg);
-  auto blob_sub = node.SubscribeBytes("/el/blob", bcfg);
+  auto blob_pub = node.Advertise("/el/blob", bcfg);
+  auto blob_sub = node.Subscribe("/el/blob", bcfg, sopts);
 
-  auto raw_sub = node.SubscribeRaw("/el/cmd");
+  auto raw_sub = node.SubscribeRaw("/el/cmd", sopts);
   ASSERT_TRUE(imu_pub && imu_sub && cmd_pub && cmd_sub && blob_pub &&
               blob_sub && raw_sub);
 
@@ -182,9 +177,10 @@ TEST(UmxEventLoopTest, DeadlineWatchdogAndPhaseAlignedPeriodicWithSimClock) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  const auto cfg = umx::TopicConfig::Broadcast(8u, umx::History::kNone);
+  const umx::TopicConfig cfg{8u};
   auto pub = node.Advertise<ImuMsg>("/sim/imu", cfg);
-  auto sub = node.Subscribe<ImuMsg>("/sim/imu", cfg);
+  auto sub = node.Subscribe<ImuMsg>(
+      "/sim/imu", cfg, umx::SubscribeOptions{false, umx::History::kNone});
   ASSERT_TRUE(pub && sub);
 
   umx::EventLoop loop;
@@ -240,9 +236,10 @@ TEST(UmxEventLoopTest, StopWakesBlockedRunAndReentrantRemoveIsSafe) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  const auto cfg = umx::TopicConfig::Broadcast(8u, umx::History::kNone);
+  const umx::TopicConfig cfg{8u};
   auto pub = node.Advertise<CmdMsg>("/stop/cmd", cfg);
-  auto sub = node.Subscribe<CmdMsg>("/stop/cmd", cfg);
+  auto sub = node.Subscribe<CmdMsg>(
+      "/stop/cmd", cfg, umx::SubscribeOptions{false, umx::History::kNone});
   ASSERT_TRUE(pub && sub);
 
   umx::EventLoop loop;
@@ -295,9 +292,10 @@ TEST(UmxEventLoopTest, AsyncDispatcherRemoveWaitsForInFlightCallback) {
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
-  const auto cfg = umx::TopicConfig::Broadcast(8u, umx::History::kNone);
+  const umx::TopicConfig cfg{8u};
   auto pub = node.Advertise<CmdMsg>("/async/cmd", cfg);
-  auto sub = node.Subscribe<CmdMsg>("/async/cmd", cfg);
+  auto sub = node.Subscribe<CmdMsg>(
+      "/async/cmd", cfg, umx::SubscribeOptions{false, umx::History::kNone});
   ASSERT_TRUE(pub && sub);
 
   umx::AsyncDispatcher disp;
@@ -337,77 +335,5 @@ TEST(UmxEventLoopTest, AsyncDispatcherRemoveWaitsForInFlightCallback) {
   disp.Stop();
   ASSERT_FALSE(disp.running());
 }
-
-// ============================================================================
-// 5. L3+ Lazy One-Line easy.h (Publish / TryRecv / TryRecvLatest / Recv / Subscribe)
-// ============================================================================
-
-TEST(UmxEventLoopTest, EasyFacadeOneLinePublishRecvAndSubscriptionGuard) {
-  ScopedEasyCleanup cleanup;
-  umx::easy::Shutdown();
-
-  const std::string dom = MakeUniqueDomain("easy");
-  umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
-  nopts.source_id = 55u;
-  ASSERT_EQ(umx::easy::Configure(nopts), UMX_OK);
-
-  umx::TopicConfig cfg = umx::TopicConfig::Broadcast(4u);
-  cfg.enable_meta = true;
-  const umx::Topic<ImuMsg> kImu("/easy/imu", cfg);
-
-  // 1. One-line Publish & TryRecv / TryRecvLatest (zero background threads started yet!)
-  ASSERT_EQ(umx::Publish(kImu, ImuMsg{101u, 1.0f, 2.0f, 3.0f}, 8888u), UMX_OK);
-
-  ImuMsg out{};
-  umx::SampleMeta meta{};
-  ASSERT_EQ(umx::TryRecv(kImu, &out, &meta), UMX_OK);
-  ASSERT_EQ(out.seq, 101u);
-  ASSERT_EQ(meta.stamp_ns, 8888u);
-  ASSERT_EQ(meta.source_id, 55u);
-  // No new sample yet -> UMX_ERR_EMPTY.
-  ASSERT_EQ(umx::TryRecv(kImu, &out), UMX_ERR_EMPTY);
-
-  // Publish two samples -> TryRecvLatest skips 102 and returns 103.
-  ASSERT_EQ(umx::Publish(kImu, ImuMsg{102u, 4.0f, 5.0f, 6.0f}), UMX_OK);
-  ASSERT_EQ(umx::Publish(kImu, ImuMsg{103u, 7.0f, 8.0f, 9.0f}), UMX_OK);
-  ASSERT_EQ(umx::TryRecvLatest(kImu, &out), UMX_OK);
-  ASSERT_EQ(out.seq, 103u);
-
-  // 2. One-line Subscribe returning RAII SubscriptionGuard (lazily starts AsyncDispatcher)
-  std::atomic<uint32_t> received_sum{0u};
-  std::atomic<uint32_t> received_cnt{0u};
-  {
-    auto guard = umx::Subscribe(kImu, [&](const ImuMsg &m) {
-      received_sum.fetch_add(m.seq, std::memory_order_relaxed);
-      received_cnt.fetch_add(1u, std::memory_order_release);
-    });
-    ASSERT_TRUE(guard.valid());
-
-    // Wait for initial History::kLatest sample (seq=103) + 2 newly published samples!
-    ASSERT_EQ(umx::Publish(kImu, ImuMsg{200u, 0, 0, 0}), UMX_OK);
-    ASSERT_EQ(umx::Publish(kImu, ImuMsg{300u, 0, 0, 0}), UMX_OK);
-
-    const auto start = std::chrono::steady_clock::now();
-    while (received_cnt.load(std::memory_order_acquire) < 3u &&
-           std::chrono::steady_clock::now() - start <
-               std::chrono::milliseconds(500)) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_EQ(received_cnt.load(), 3u);
-    ASSERT_EQ(received_sum.load(), 103u + 200u + 300u);
-  }
-  // After guard leaves scope, publishing must NOT invoke the destroyed lambda!
-  ASSERT_EQ(umx::Publish(kImu, ImuMsg{999u, 0, 0, 0}), UMX_OK);
-  std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  ASSERT_EQ(received_cnt.load(), 3u);
-
-  // 3. Recv blocking helper
-  ASSERT_EQ(umx::Recv(kImu, &out,
-                      200LL * static_cast<int64_t>(umx::pal::kNsPerMs)),
-            UMX_OK);
-  ASSERT_EQ(out.seq, 999u);
-}
-
 
 }  // namespace

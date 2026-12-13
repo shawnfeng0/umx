@@ -48,27 +48,19 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
 
   CXX_FLAGS=(
     -mcpu=cortex-m3 -mthumb -mabi=aapcs -Os -ffunction-sections -fdata-sections
-    -std=c++17 -fno-exceptions -fno-rtti -fno-use-cxa-atexit -Wall -Wextra -Wshadow
-    -D__NuttX__ -DUMX_RTOS_NUTTX=1 -DUMX_ENABLE_SHM=0
+    -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -Wall -Wextra -Wshadow
+    -D__NuttX__ -DUMX_RTOS_NUTTX=1
     -isystem "${NUTTX}/include"
     -isystem "${ZERORING_ROOT}/include"
     -I"${UMX_ROOT}/include"
     -I"${UMX_ROOT}/src"
     -I"${UMX_ROOT}/components/umx_pal/include"
-    -I"${UMX_ROOT}/components/umx_ev/include"
-    -I"${UMX_ROOT}/components/umx_ev/src"
-    -I"${UMX_ROOT}/components/umx_link/include"
     -I"${UMX_ROOT}/components/umx_wq/include"
   )
 
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_pal/src/pal_posix.cc" -o "${BDIR}/pal_posix.o"
-  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_ev/src/umx_ev.cc" -o "${BDIR}/umx_ev.o"
-  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_ev/src/umx_ev_source.cc" -o "${BDIR}/umx_ev_source.o"
-  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_link/src/codec.cc" -o "${BDIR}/umx_link_codec.o"
-  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_link/src/bridge.cc" -o "${BDIR}/umx_link_bridge.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/components/umx_wq/src/work_queue.cc" -o "${BDIR}/umx_wq.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/types.cc" -o "${BDIR}/types.o"
-  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/region.cc" -o "${BDIR}/region.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/dispatcher.cc" -o "${BDIR}/dispatcher.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/wake.cc" -o "${BDIR}/wake.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/node.cc" -o "${BDIR}/node.o"
@@ -76,13 +68,19 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/api/umx_c.cc" -o "${BDIR}/umx_c.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/tests/rtos/umx_rtos_smoke.cc" -o "${BDIR}/umx_rtos_smoke.o"
 
-  # Hard gate (REQ-NFR-04 / REQ-CORE-07): verify ZERO 64-bit atomic helper symbols on Cortex-M3!
-  if arm-none-eabi-nm -u "${BDIR}"/*.o | grep -E '__atomic_.*_8\b'; then
-    echo "[FAIL] Forbidden 64-bit __atomic_*_8 symbol detected in Cortex-M3 objects!"
+  # Hard gate: verify ZERO 64-bit atomic helpers & ZERO __cxa_guard statics on Cortex-M3!
+  if arm-none-eabi-nm -u "${BDIR}"/*.o | grep -E '(__atomic_.*_8|__cxa_guard)'; then
+    echo "[FAIL] Forbidden 64-bit atomic or __cxa_guard symbol detected in Cortex-M3 objects!"
     exit 1
   fi
-  echo "[PASS] ARM Cortex-M3 0 __atomic_*_8 symbol gate passed!"
-  arm-none-eabi-size "${BDIR}/pal_posix.o" "${BDIR}/types.o" "${BDIR}/region.o" \
+  if arm-none-eabi-strings "${BDIR}/types.o" "${BDIR}/dispatcher.o" "${BDIR}/wake.o" \
+      "${BDIR}/node.o" "${BDIR}/event_loop.o" "${BDIR}/umx_c.o" | \
+      grep -E '(PRETTY_FUNCTION|TypeHash)'; then
+    echo "[FAIL] Type-name .rodata leak detected in Cortex-M3 core objects!"
+    exit 1
+  fi
+  echo "[PASS] ARM Cortex-M3 0 __atomic_*_8, 0 __cxa_guard_*, 0 .rodata leak gate passed!"
+  arm-none-eabi-size "${BDIR}/pal_posix.o" "${BDIR}/types.o" \
     "${BDIR}/dispatcher.o" "${BDIR}/wake.o" "${BDIR}/node.o" "${BDIR}/event_loop.o"
 
   BOARD_LIB="$(find "${NUTTX}" -name "libboard.a" | head -n 1)"
@@ -95,9 +93,9 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
     -T"${NUTTX}/boards/arm/tiva/lm3s6965-ek/scripts/ld.script" \
     --defsym=zeroring_test_main=umx_smoke_main \
     "${HEAD_OBJ}" \
-    "${BDIR}/pal_posix.o" "${BDIR}/umx_ev.o" "${BDIR}/umx_ev_source.o" \
-    "${BDIR}/umx_link_codec.o" "${BDIR}/umx_link_bridge.o" "${BDIR}/umx_wq.o" \
-    "${BDIR}/types.o" "${BDIR}/region.o" "${BDIR}/dispatcher.o" "${BDIR}/wake.o" \
+    "${BDIR}/pal_posix.o" \
+    "${BDIR}/umx_wq.o" \
+    "${BDIR}/types.o" "${BDIR}/dispatcher.o" "${BDIR}/wake.o" \
     "${BDIR}/node.o" "${BDIR}/event_loop.o" "${BDIR}/umx_c.o" \
     "${BDIR}/umx_rtos_smoke.o" \
     --start-group \

@@ -1,6 +1,7 @@
-#include <umx/detail/wake.h>
+#include "core/wake.h"
 #include <umx/node.h>
 #include <umx/topic.h>
+#include <umx_pal/pal.h>
 
 #include <gtest/gtest.h>
 
@@ -42,13 +43,13 @@ TEST(UmxWakeTest, FastPathZeroBellMutationWhenNoWaiters) {
   ASSERT_TRUE(node.valid());
 
   // 1) Fixed-size Topic<T> fast path: 5000 publishes with 0 sleepers must leave bell == 0.
-  const umx::Topic<WakePod> kInline("/wake/fast/inline",
-                                    umx::TopicConfig::Broadcast(8u));
+  const umx::Topic<WakePod> kInline("/wake/fast/inline", umx::TopicConfig{8u});
 
   auto ipub = node.Advertise(kInline);
   auto isub = node.Subscribe(kInline);
   ASSERT_TRUE(ipub.valid() && isub.valid());
-  umx::detail::ChannelHotHeader *ihot = isub.MakeWaitItem().hot;
+  umx::detail::ChannelHotHeader *ihot =
+      umx::detail::GetHotHeader(umx::WaitItem(isub));
   ASSERT_NE(ihot, nullptr);
 
   for (uint32_t i = 0; i < 5000u; ++i) {
@@ -59,12 +60,13 @@ TEST(UmxWakeTest, FastPathZeroBellMutationWhenNoWaiters) {
 
   // 2) Variable-length BytesTopic fast path: 500 publishes with 0 sleepers must leave notify_flags == 0.
   const umx::BytesTopic kBytes("/wake/fast/bytes",
-                               umx::BytesTopicConfig::Broadcast(4096u, 64u));
+                               umx::BytesTopicConfig{4096u, 0u, 64u});
 
-  auto bpub = node.AdvertiseBytes(kBytes);
-  auto bsub = node.SubscribeBytes(kBytes);
+  auto bpub = node.Advertise(kBytes);
+  auto bsub = node.Subscribe(kBytes);
   ASSERT_TRUE(bpub.valid() && bsub.valid());
-  umx::detail::ChannelHotHeader *bhot = bsub.MakeWaitItem().hot;
+  umx::detail::ChannelHotHeader *bhot =
+      umx::detail::GetHotHeader(umx::WaitItem(bsub));
   ASSERT_NE(bhot, nullptr);
 
   const uint8_t payload[64]{1, 2, 3, 4};
@@ -81,8 +83,9 @@ TEST(UmxWakeTest, TimeoutZeroRealTimeoutAndSimClockHook) {
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
-  const auto cfg = umx::TopicConfig::Broadcast(4u, umx::History::kNone);
-  auto sub = node.Subscribe<WakePod>("/wake/timeout", cfg);
+  const umx::TopicConfig cfg{4u};
+  auto sub = node.Subscribe<WakePod>(
+      "/wake/timeout", cfg, umx::SubscribeOptions{false, umx::History::kNone});
   ASSERT_TRUE(sub.valid());
 
   // timeout_ns == 0 returns immediately.
@@ -129,10 +132,12 @@ TEST(UmxWakeTest, CancelFlagWakesBlockedReaderImmediately) {
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
-  const auto cfg = umx::TopicConfig::Broadcast(4u, umx::History::kNone);
-  auto sub = node.Subscribe<WakePod>("/wake/cancel", cfg);
+  const umx::TopicConfig cfg{4u};
+  auto sub = node.Subscribe<WakePod>(
+      "/wake/cancel", cfg, umx::SubscribeOptions{false, umx::History::kNone});
   ASSERT_TRUE(sub.valid());
-  umx::detail::ChannelHotHeader *hot = sub.MakeWaitItem().hot;
+  umx::detail::ChannelHotHeader *hot =
+      umx::detail::GetHotHeader(umx::WaitItem(sub));
   ASSERT_NE(hot, nullptr);
 
   std::atomic<bool> cancel{false};
@@ -141,7 +146,7 @@ TEST(UmxWakeTest, CancelFlagWakesBlockedReaderImmediately) {
       umx::pal::ThreadYield();
     }
     cancel.store(true, std::memory_order_seq_cst);
-    umx::detail::NotifyChannel(hot, /*shared=*/false);
+    umx::detail::NotifyChannel(hot);
   });
 
   ASSERT_EQ(sub.WaitForData(-1, &cancel), UMX_ERR_CANCELED);
@@ -151,8 +156,7 @@ TEST(UmxWakeTest, CancelFlagWakesBlockedReaderImmediately) {
 
 TEST(UmxWakeTest, IntraProcessFixedAndBytesWaitForDataPingPong) {
   for (int mode = 0; mode < 2; ++mode) {
-    const umx::Scope scope =
-        (mode == 0) ? umx::Scope::kProcess : umx::Scope::kExportable;
+    const uint32_t flags = (mode == 0) ? UMX_BACKPRESSURE : UMX_LOSSLESS;
 
     const std::string dom = MakeWakeDomain("pp");
     umx::NodeOptions opts{};
@@ -160,16 +164,14 @@ TEST(UmxWakeTest, IntraProcessFixedAndBytesWaitForDataPingPong) {
     umx::Node node(opts);
     ASSERT_TRUE(node.valid());
 
-    umx::TopicConfig icfg = umx::TopicConfig::Queue(4u);
-    icfg.scope = scope;
-
-    umx::BytesTopicConfig zcfg = umx::BytesTopicConfig::Queue(4096u, 64u);
-    zcfg.scope = scope;
+    const umx::TopicConfig icfg{4u, flags};
+    const umx::BytesTopicConfig zcfg{4096u, flags, 64u};
+    const umx::SubscribeOptions sopts{true, umx::History::kAll};
 
     auto ipub = node.Advertise<WakePod>("/wake/pp/req", icfg);
-    auto isub = node.Subscribe<WakePod>("/wake/pp/req", icfg);
-    auto zpub = node.AdvertiseBytes("/wake/pp/rep", zcfg);
-    auto zsub = node.SubscribeBytes("/wake/pp/rep", zcfg);
+    auto isub = node.Subscribe<WakePod>("/wake/pp/req", icfg, sopts);
+    auto zpub = node.Advertise("/wake/pp/rep", zcfg);
+    auto zsub = node.Subscribe("/wake/pp/rep", zcfg, sopts);
     ASSERT_TRUE(ipub.valid() && isub.valid() && zpub.valid() && zsub.valid());
 
     constexpr uint32_t kRounds = 150u;
@@ -213,24 +215,23 @@ TEST(UmxWakeTest, WaitAnyMixedFixedAndBytesChannels) {
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
-  const auto icfg = umx::TopicConfig::Broadcast(4u, umx::History::kNone);
-  const auto zcfg =
-      umx::BytesTopicConfig::Broadcast(4096u, 64u, umx::History::kNone);
+  const umx::TopicConfig icfg{4u};
+  const umx::BytesTopicConfig zcfg{4096u, 0u, 64u};
+  const umx::SubscribeOptions sopts{false, umx::History::kNone};
 
   auto ipub = node.Advertise<WakePod>("/wake/any/inline", icfg);
-  auto isub = node.Subscribe<WakePod>("/wake/any/inline", icfg);
-  auto zpub = node.AdvertiseBytes("/wake/any/bytes", zcfg);
-  auto zsub = node.SubscribeBytes("/wake/any/bytes", zcfg);
+  auto isub = node.Subscribe<WakePod>("/wake/any/inline", icfg, sopts);
+  auto zpub = node.Advertise("/wake/any/bytes", zcfg);
+  auto zsub = node.Subscribe("/wake/any/bytes", zcfg, sopts);
   ASSERT_TRUE(ipub.valid() && isub.valid() && zpub.valid() && zsub.valid());
 
-  const umx::detail::WaitChannelItem items[2] = {isub.MakeWaitItem(),
-                                                 zsub.MakeWaitItem()};
+  const umx::WaitItem items[2] = {umx::WaitItem(isub), umx::WaitItem(zsub)};
   size_t ready_idx = 99u;
 
   // Quiet timeout check.
-  ASSERT_EQ(umx::detail::WaitAnyChannel(
-                items, 2, 15LL * static_cast<int64_t>(umx::pal::kNsPerMs),
-                &ready_idx),
+  ASSERT_EQ(umx::WaitAny(items, 2,
+                         15LL * static_cast<int64_t>(umx::pal::kNsPerMs),
+                         &ready_idx),
             UMX_ERR_TIMEOUT);
 
   std::thread sender([&] {
@@ -243,9 +244,9 @@ TEST(UmxWakeTest, WaitAnyMixedFixedAndBytesChannels) {
   });
 
   // First wakeup comes from channel 1 (BytesTopic).
-  ASSERT_EQ(umx::detail::WaitAnyChannel(
-                items, 2, 2LL * static_cast<int64_t>(umx::pal::kNsPerSec),
-                &ready_idx),
+  ASSERT_EQ(umx::WaitAny(items, 2,
+                         2LL * static_cast<int64_t>(umx::pal::kNsPerSec),
+                         &ready_idx),
             UMX_OK);
   ASSERT_EQ(ready_idx, 1u);
   {
@@ -257,9 +258,9 @@ TEST(UmxWakeTest, WaitAnyMixedFixedAndBytesChannels) {
   }
 
   // Second wakeup comes from channel 0 (Topic<WakePod>).
-  ASSERT_EQ(umx::detail::WaitAnyChannel(
-                items, 2, 2LL * static_cast<int64_t>(umx::pal::kNsPerSec),
-                &ready_idx),
+  ASSERT_EQ(umx::WaitAny(items, 2,
+                         2LL * static_cast<int64_t>(umx::pal::kNsPerSec),
+                         &ready_idx),
             UMX_OK);
   ASSERT_EQ(ready_idx, 0u);
   {

@@ -20,11 +20,9 @@ CPU="-mcpu=cortex-m3 -mthumb"
 INC="-I${B} -I${C}/RTOS2/RTX/Include -I${C}/RTOS2/RTX/Source -I${C}/RTOS2/Include -I${C}/Core/Include"
 CF="${CPU} -O2 -fno-strict-aliasing -ffunction-sections -fdata-sections ${INC}"
 CXXF="-std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
-  -Wall -Wextra -Wshadow -DUMX_PAL_RTX5=1 -DUMX_ENABLE_SHM=0 \
+  -Wall -Wextra -Wshadow -DUMX_PAL_RTX5=1 \
   -isystem ${ZERORING_ROOT}/include -I${UMX_ROOT}/include -I${UMX_ROOT}/src \
-  -I${UMX_ROOT}/components/umx_pal/include -I${UMX_ROOT}/components/umx_ev/include \
-  -I${UMX_ROOT}/components/umx_ev/src -I${UMX_ROOT}/components/umx_link/include \
-  -I${UMX_ROOT}/components/umx_wq/include"
+  -I${UMX_ROOT}/components/umx_pal/include -I${UMX_ROOT}/components/umx_wq/include"
 
 mkdir -p "${O}"; cd "${O}"; rm -f ./*.o
 
@@ -40,10 +38,8 @@ arm-none-eabi-gcc ${CF} -w -std=gnu11 -c "${B}/startup.c" -o startup.o
 # PAL-level suite (real NVIC ISR -> WakeEvent) + full UMX core smoke, both on RTX5.
 SRCS=(
   components/umx_pal/src/pal_rtx5.cc
-  components/umx_ev/src/umx_ev.cc components/umx_ev/src/umx_ev_source.cc
-  components/umx_link/src/codec.cc components/umx_link/src/bridge.cc
   components/umx_wq/src/work_queue.cc
-  src/core/types.cc src/core/region.cc src/core/dispatcher.cc src/core/wake.cc src/core/node.cc
+  src/core/types.cc src/core/dispatcher.cc src/core/wake.cc src/core/node.cc
   src/core/event_loop.cc src/api/umx_c.cc
   tests/rtos/umx_rtos_smoke.cc
   tests/rtos/rtx5/pal_rtx5_smoke.cc
@@ -52,10 +48,18 @@ for f in "${SRCS[@]}"; do
   arm-none-eabi-g++ ${CF} ${CXXF} -c "${UMX_ROOT}/${f}" -o "umx_$(basename "${f}" .cc).o"
 done
 
-# Hard gate: no 64-bit atomic helpers on Cortex-M3.
-if arm-none-eabi-nm -u umx_*.o | grep -E '__atomic_.*_8\b'; then
-  echo "[FAIL] forbidden __atomic_*_8 symbol in RTX5 PAL objects"; exit 1
+# Hard gate: no 64-bit atomic helpers, no __cxa_guard_*, no type-name .rodata leaks on Cortex-M3.
+if arm-none-eabi-nm -u umx_*.o | grep -E '(__atomic_.*_8|__cxa_guard)'; then
+  echo "[FAIL] Forbidden 64-bit atomic or __cxa_guard symbol detected in RTX5 objects!"
+  exit 1
 fi
+if arm-none-eabi-strings umx_types.o umx_dispatcher.o umx_wake.o \
+    umx_node.o umx_event_loop.o umx_umx_c.o | \
+    grep -E '(PRETTY_FUNCTION|TypeHash)'; then
+  echo "[FAIL] Type-name .rodata leak detected in RTX5 Cortex-M3 core objects!"
+  exit 1
+fi
+echo "[PASS] ARM Cortex-M3 0 __atomic_*_8, 0 __cxa_guard_*, 0 .rodata leak gate passed!"
 
 arm-none-eabi-g++ ${CPU} -specs=nano.specs -specs=nosys.specs -Wl,--gc-sections \
   -T"${B}/mps2_an385.ld" ./*.o -o umx_rtx5.elf
