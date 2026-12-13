@@ -30,16 +30,15 @@ int main() {
   constexpr uint32_t kPcmBytes = 640u;  // 20ms @ 16kHz 16-bit mono
   constexpr uint32_t kFrames = 60u;
 
-  umx::BytesTopicConfig cfg = umx::BytesTopicConfig::Stream(128u * 1024u);
-  cfg.enable_meta = true;
+  umx::BytesTopicConfig cfg{128u * 1024u, UMX_BACKPRESSURE};
 
   umx::BytesTopic mic("/example/audio/mic", cfg);
-  auto pub = node.AdvertiseBytes(mic);
-  auto sub_denoise = node.SubscribeBytes(mic);
-  auto sub_record = node.SubscribeBytes(mic);
-  auto sub_translate = node.SubscribeBytes(mic);
-  auto sub_call = node.SubscribeBytes(mic);
-  auto sub_debug = node.SubscribeBytes(mic);
+  auto pub = node.Advertise(mic);
+  auto sub_denoise = node.Subscribe(mic);
+  auto sub_record = node.Subscribe(mic);
+  auto sub_translate = node.Subscribe(mic);
+  auto sub_call = node.Subscribe(mic);
+  auto sub_debug = node.Subscribe(mic);
   if (!pub || !sub_denoise || !sub_record || !sub_translate || !sub_call ||
       !sub_debug) {
     return 1;
@@ -92,7 +91,7 @@ int main() {
           v.Release();
           std::this_thread::sleep_for(std::chrono::milliseconds(15));
           sub_debug.Close();
-          sub_debug = node.SubscribeBytes(mic);
+          sub_debug = node.Subscribe(mic);
           stalled_once = true;
         }
       } else {
@@ -107,7 +106,7 @@ int main() {
     auto loan = pub.Loan(kPcmBytes);
     if (!loan) return 2;
     std::memset(loan.bytes(), static_cast<int>(f & 0xFFu), kPcmBytes);
-    loan.Send(kPcmBytes, umx::pal::MonotonicTimeNs());
+    loan.Send(kPcmBytes);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 

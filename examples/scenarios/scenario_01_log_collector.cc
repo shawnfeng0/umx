@@ -3,10 +3,11 @@
  * Scenario 1 (REQ-SCENARIO-01): In-process multi-thread log collector.
  *
  * Demonstrates:
- *  - MPMC log producers publishing structured log entries in-process (`Scope::kProcess`)
+ *  - MPMC log producers publishing structured log entries via `umx::Topic<T>`
  *  - >= 2 independent log sinks (Console sink + File sink)
- *  - Both `TopicMode::kBroadcast` (lock-free overwrite oldest) and `TopicMode::kQueue`
- *    (strict bounded queue returning `UMX_ERR_FULL` when full) with accurate accounting.
+ *  - Both best-effort overwrite (`flags = 0`, lock-free overwrite oldest) and
+ *    `UMX_LOSSLESS` (strict bounded queue returning `UMX_ERR_FULL` when full)
+ *    with accurate accounting.
  */
 
 #include <umx/node.h>
@@ -30,8 +31,7 @@ struct LogEntry {
 UMX_ASSERT_WIRE_POD(LogEntry, 76);
 
 static int RunBroadcastOverwriteDemo(umx::Node &node) {
-  umx::Topic<LogEntry> topic("/example/log/overwrite",
-                             umx::TopicConfig::Broadcast(16u));
+  umx::Topic<LogEntry> topic("/example/log/overwrite", umx::TopicConfig{16u});
   auto console_sink = node.Subscribe(topic);
   auto file_sink = node.Subscribe(topic);
   if (!console_sink || !file_sink) return 1;
@@ -98,7 +98,7 @@ static int RunBroadcastOverwriteDemo(umx::Node &node) {
 
 static int RunQueueBackpressureDemo(umx::Node &node) {
   umx::Topic<LogEntry> topic("/example/log/bounded_queue",
-                             umx::TopicConfig::Queue(8u));
+                             umx::TopicConfig{8u, UMX_LOSSLESS});
   auto console_sink = node.Subscribe(topic);
   auto file_sink = node.Subscribe(topic);
   auto pub = node.Advertise(topic);

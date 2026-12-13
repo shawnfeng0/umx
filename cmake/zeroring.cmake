@@ -2,7 +2,7 @@
 #
 #   1. Explicit local checkout (-DUMX_ZERORING_LOCAL_PATH=<path>) or sibling ../zeroring
 #   2. System-installed zeroring (find_package(zeroring))
-#   3. Automatic download of zeroring v0.1.2 via FetchContent
+#   3. Automatic download of zeroring v0.1.3 via FetchContent
 
 set(UMX_ZERORING_LOCAL_PATH "" CACHE PATH "Optional local path to a zeroring source tree")
 
@@ -50,14 +50,14 @@ if (zeroring_FOUND)
     return()
 endif ()
 
-# --- Priority 3: FetchContent zeroring v0.1.2 ---
+# --- Priority 3: FetchContent zeroring v0.1.3 ---
 include(FetchContent)
 FetchContent_Declare(
     zeroring
     GIT_REPOSITORY https://github.com/ShawnFeng0/zeroring.git
-    GIT_TAG v0.1.2
+    GIT_TAG v0.1.3
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(zeroring)
 _umx_mark_zeroring_system()
-message(STATUS "umx: using fetched zeroring v0.1.2")
+message(STATUS "umx: using fetched zeroring v0.1.3")

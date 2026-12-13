@@ -5,7 +5,6 @@
  *   2. Intra-process Stream (MpmcRingCore) 32B Publish + TryRecv (< 1 us)
  */
 
-#include <umx/detail/wake.h>
 #include <umx/node.h>
 #include <umx/topic.h>
 #include <umx_pal/pal.h>
@@ -61,7 +60,9 @@ void BenchIntraProcess(const char *label, const char *path,
   const umx::Topic<SmallPod> kTopic(path, cfg);
 
   auto pub = node.Advertise(kTopic);
-  auto sub = node.Subscribe(kTopic);
+  umx::SubscribeOptions sopts{};
+  sopts.history = umx::History::kNone;
+  auto sub = node.Subscribe(kTopic, sopts);
 
   constexpr int kWarmup = 5000;
   constexpr int kIters = 100000;
@@ -91,13 +92,10 @@ void BenchIntraProcess(const char *label, const char *path,
 }  // namespace
 
 int main() {
-  std::printf("=== UMX Latency Benchmark (WakeSupportsNativeWaitv=%s) ===\n",
-              umx::detail::WakeSupportsNativeWaitv() ? "true" : "false");
-  BenchIntraProcess("1. Broadcast (SlotPubSub 32B Pub+TryRecv)",
-                    "/bench/broadcast",
-                    umx::TopicConfig::Broadcast(16u, umx::History::kNone));
-  BenchIntraProcess("2. Stream    (MpmcRing   32B Pub+TryRecv)",
-                    "/bench/stream",
-                    umx::TopicConfig::Stream(16u, umx::History::kNone));
+  std::printf("=== UMX Latency Benchmark (in-process) ===\n");
+  BenchIntraProcess("1. SlotRing (SlotPubSub 32B Pub+TryRecv)",
+                    "/bench/slot", umx::TopicConfig{16u, 0u});
+  BenchIntraProcess("2. MpmcRing (Backpressure 32B Pub+TryRecv)",
+                    "/bench/mpmc", umx::TopicConfig{16u, UMX_BACKPRESSURE});
   return 0;
 }

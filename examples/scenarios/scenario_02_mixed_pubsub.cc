@@ -36,9 +36,9 @@ int main() {
   umx::Node node(opts);
   if (!node) return 1;
 
-  // 1) Critical command queue with 0-subscriber retention & lossless backpressure
+  // 1) Critical lossless command queue with 0-subscriber retention
   umx::Topic<CommandMsg> cmd_topic("/example/ctrl/cmd",
-                                   umx::TopicConfig::Queue(8u));
+                                   umx::TopicConfig{8u, UMX_LOSSLESS});
   auto cmd_pub = node.Advertise(cmd_topic);
   for (uint32_t i = 1u; i <= 4u; ++i) {
     cmd_pub.Publish(CommandMsg{i, 0x10u + i});
@@ -51,7 +51,7 @@ int main() {
 
   // 2) Lossy high-rate sensor telemetry (never blocks publisher)
   umx::Topic<SensorMsg> sens_topic("/example/sensor/temp",
-                                   umx::TopicConfig::Broadcast(4u));
+                                   umx::TopicConfig{4u});
   auto sens_pub = node.Advertise(sens_topic);
   auto sens_sub = node.Subscribe(sens_topic);
   for (uint32_t i = 1u; i <= 50u; ++i) {
@@ -60,28 +60,24 @@ int main() {
   SensorMsg latest_s{};
   sens_sub.TryRecvLatest(&latest_s);
 
-  // 3) Same Stream topic with mixed kBackpressure + stalled kOverwrite + competing group
+  // 3) Same UMX_BACKPRESSURE topic with strict backpressure + stalled best-effort monitors
   umx::Topic<CommandMsg> bus_topic("/example/bus/mixed",
-                                   umx::TopicConfig::Stream(8u));
+                                   umx::TopicConfig{8u, UMX_BACKPRESSURE});
   auto bus_pub = node.Advertise(bus_topic);
 
   umx::SubscribeOptions audit_opts{};
-  audit_opts.overflow = umx::OverflowMode::kBackpressure;
+  audit_opts.backpressure = true;
   auto audit_sub = node.Subscribe(bus_topic, audit_opts);
 
   umx::SubscribeOptions dbg_opts{};
-  dbg_opts.overflow = umx::OverflowMode::kOverwrite;
+  dbg_opts.backpressure = false;
   auto dbg_sub = node.Subscribe(bus_topic, dbg_opts);
 
-  umx::SubscribeOptions grp_opts{};
-  grp_opts.overflow = umx::OverflowMode::kBackpressure;
-  grp_opts.group_id = 10u;
-  auto worker_a = node.Subscribe(bus_topic, grp_opts);
-  auto worker_b = node.Subscribe(bus_topic, grp_opts);
+  auto fast_sub = node.Subscribe(bus_topic, audit_opts);
 
   constexpr uint32_t kJobs = 40u;
   std::atomic<bool> done{false};
-  std::atomic<uint32_t> audit_cnt{0}, wa_cnt{0}, wb_cnt{0};
+  std::atomic<uint32_t> audit_cnt{0}, fast_cnt{0};
 
   std::thread ta([&] {
     while (!done.load(std::memory_order_acquire) || audit_sub.HasData()) {
@@ -90,17 +86,10 @@ int main() {
       else umx::pal::ThreadYield();
     }
   });
-  std::thread tw1([&] {
-    while (!done.load(std::memory_order_acquire) || worker_a.HasData()) {
+  std::thread tf([&] {
+    while (!done.load(std::memory_order_acquire) || fast_sub.HasData()) {
       CommandMsg m{};
-      if (worker_a.TryRecv(&m) == UMX_OK) wa_cnt.fetch_add(1u);
-      else umx::pal::ThreadYield();
-    }
-  });
-  std::thread tw2([&] {
-    while (!done.load(std::memory_order_acquire) || worker_b.HasData()) {
-      CommandMsg m{};
-      if (worker_b.TryRecv(&m) == UMX_OK) wb_cnt.fetch_add(1u);
+      if (fast_sub.TryRecv(&m) == UMX_OK) fast_cnt.fetch_add(1u);
       else umx::pal::ThreadYield();
     }
   });
@@ -113,23 +102,21 @@ int main() {
   }
   done.store(true, std::memory_order_release);
   ta.join();
-  tw1.join();
-  tw2.join();
+  tf.join();
 
   CommandMsg dbg_late{};
   dbg_sub.TryRecv(&dbg_late);
 
   std::printf(
       "[Scenario 02] cmd_rx=%u | sensor_latest=%u (drop=%llu) | "
-      "mixed: audit=%u, group(w1=%u + w2=%u = %u), stalled_dbg_drop=%llu\n",
+      "mixed: audit=%u, fast=%u, stalled_dbg_drop=%llu\n",
       cmd_rx, latest_s.seq,
       static_cast<unsigned long long>(sens_sub.dropped_count()),
-      audit_cnt.load(), wa_cnt.load(), wb_cnt.load(),
-      wa_cnt.load() + wb_cnt.load(),
+      audit_cnt.load(), fast_cnt.load(),
       static_cast<unsigned long long>(dbg_sub.dropped_count()));
 
   return (cmd_rx == 4u && latest_s.seq == 50u && audit_cnt.load() == kJobs &&
-          wa_cnt.load() + wb_cnt.load() == kJobs && dbg_sub.dropped_count() > 0u)
+          fast_cnt.load() == kJobs && dbg_sub.dropped_count() > 0u)
              ? 0
              : 2;
 }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(umx VERSION 0.2.0 LANGUAGES C CXX)
+project(umx VERSION 0.1.0 LANGUAGES C CXX)
 
 include(cmake/policy.cmake)
 use_cmake_policy()
@@ -28,27 +28,22 @@ include(cmake/zeroring.cmake)
 # L1: umx_pal (minimal portable platform abstraction: POSIX / RTOS)
 # =============================================================================
 add_subdirectory(components/umx_pal)
+add_library(umx::umx_pal ALIAS umx_pal)
 
 # =============================================================================
-# L0: umx_ev (generic zero-thread event loop built on umx_pal)
-# =============================================================================
-add_subdirectory(components/umx_ev)
-
-# =============================================================================
-# L1-L3: umx core library
+# L2-L3: umx core library
 # =============================================================================
 set(UMX_SOURCES
     src/core/types.cc
-    src/core/region.cc
     src/core/dispatcher.cc
     src/core/wake.cc
     src/core/node.cc
     src/core/event_loop.cc
-    src/core/easy_runtime.cc
     src/api/umx_c.cc
 )
 
 add_library(umx STATIC ${UMX_SOURCES})
+add_library(umx::umx ALIAS umx)
 target_include_directories(umx
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -56,23 +51,24 @@ target_include_directories(umx
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+target_compile_features(umx PUBLIC cxx_std_17)
 target_compile_options(umx
     PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>
         -Wall -Wextra
 )
-target_compile_definitions(umx PUBLIC UMX_ENABLE_SHM=0)
-target_link_libraries(umx PUBLIC umx_ev umx_pal zeroring::zeroring)
-
-# =============================================================================
-# Cross-Physical-Link Transport & Bridge (umx_link)
-# =============================================================================
-add_subdirectory(components/umx_link)
+target_link_libraries(umx
+    PUBLIC
+        umx_pal
+    PRIVATE
+        $<BUILD_INTERFACE:zeroring::zeroring>
+)
 
 # =============================================================================
 # Lightweight Zero-Heap WorkQueue for RTOS Tiered Scheduling (umx_wq)
 # =============================================================================
 add_subdirectory(components/umx_wq)
+add_library(umx::umx_wq ALIAS umx_wq)
 
 # =============================================================================
 # Tests
@@ -84,26 +80,24 @@ if (UMX_BUILD_TESTS)
     set(UMX_TEST_SOURCES
         components/umx_pal/tests/pal_test.cc
         components/umx_pal/tests/pal_wake_test.cc
-        components/umx_ev/tests/umx_ev_test.cc
-        components/umx_ev/tests/event_poll_internal_test.cc
-        tests/region_test.cc
+        tests/types_test.cc
         tests/wake_test.cc
         tests/notify_dispatcher_test.cc
         tests/notify_isr_test.cc
         tests/node_test.cc
+        tests/unified_topic_test.cc
         tests/event_loop_test.cc
-        tests/v02_group_lifespan_test.cc
-        tests/v02_kafka_hardening_test.cc
-        tests/v02_serialization_test.cc
+        tests/backpressure_hardening_test.cc
+        tests/object_topic_test.cc
         tests/scenarios_test.cc
         tests/dynamic_participant_churn_test.cc
-        components/umx_link/tests/umx_link_test.cc
+        tests/header_hygiene_test.cc
         components/umx_wq/tests/umx_wq_test.cc
     )
 
     add_executable(umx_test ${UMX_TEST_SOURCES})
-    target_include_directories(umx_test PRIVATE src components/umx_ev/src)
-    target_link_libraries(umx_test PRIVATE umx umx_link umx_wq umx_ev umx_pal GTest::gtest_main)
+    target_include_directories(umx_test PRIVATE src)
+    target_link_libraries(umx_test PRIVATE umx umx_wq umx_pal GTest::gtest_main)
     add_test(NAME umx_test COMMAND umx_test)
 
     # Pure C11 ABI verification target (strictly compiled with the C11 compiler).
@@ -144,6 +138,15 @@ if (UMX_BUILD_EXAMPLES)
     add_executable(umx_bench benchmarks/umx_bench.cc)
     target_link_libraries(umx_bench PRIVATE umx)
 
+    # New v0.1 unified topics, non-trivial objects, multiplexing & callbacks demos
+    add_executable(example_unified_topics_demo examples/unified_topics_demo.cc)
+    target_compile_options(example_unified_topics_demo PRIVATE -fno-exceptions -fno-rtti)
+    target_link_libraries(example_unified_topics_demo PRIVATE umx)
+
+    add_executable(example_multiplex_and_callbacks_demo examples/multiplex_and_callbacks_demo.cc)
+    target_compile_options(example_multiplex_and_callbacks_demo PRIVATE -fno-exceptions -fno-rtti)
+    target_link_libraries(example_multiplex_and_callbacks_demo PRIVATE umx umx_wq)
+
     # Mandatory end-to-end business scenario examples (REQ-SCENARIO-01..04; 05 deferred)
     foreach (_scen
         scenario_01_log_collector
@@ -161,12 +164,33 @@ endif ()
 # Install rules
 # =============================================================================
 include(GNUInstallDirs)
-install(TARGETS umx umx_link umx_wq umx_ev umx_pal
+include(CMakePackageConfigHelpers)
+
+install(TARGETS umx umx_pal umx_wq
+    EXPORT umxTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
+install(EXPORT umxTargets
+    FILE umxTargets.cmake
+    NAMESPACE umx::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/umx
+)
+configure_package_config_file(
+    cmake/umxConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/umxConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/umx
+)
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/umxConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/umxConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/umxConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/umx
+)
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY components/umx_pal/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(DIRECTORY components/umx_ev/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(DIRECTORY components/umx_link/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY components/umx_wq/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

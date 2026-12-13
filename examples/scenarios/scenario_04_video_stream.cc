@@ -21,33 +21,40 @@ int main() {
   umx::Node node(opts);
   if (!node) return 1;
 
-  umx::BytesTopicConfig cfg = umx::BytesTopicConfig::Stream(64u * 1024u);
-  cfg.enable_meta = true;
+  struct NalHeader {
+    uint32_t frame_id;
+    uint8_t is_keyframe;
+    uint8_t is_eos;
+  };
+
+  umx::BytesTopicConfig cfg{64u * 1024u, UMX_BACKPRESSURE};
 
   umx::BytesTopic stream("/example/video/h264", cfg);
-  auto pub = node.AdvertiseBytes(stream);
-  auto sub_rec = node.SubscribeBytes(stream);
-  auto sub_live = node.SubscribeBytes(stream);
+  auto pub = node.Advertise(stream);
+  auto sub_rec = node.Subscribe(stream);
+  auto sub_live = node.Subscribe(stream);
   if (!pub || !sub_rec || !sub_live) return 1;
 
-  auto publish_nal = [&](uint32_t frame_id, uint32_t len, uint16_t flags) {
+  auto publish_nal = [&](uint32_t frame_id, uint32_t len, uint8_t keyframe,
+                         uint8_t eos) {
     // Always loan worst-case IDR capacity (24 KB), shrink on Send(len)!
     auto loan = pub.Loan(24u * 1024u);
     if (!loan) return false;
-    std::memcpy(loan.bytes(), &frame_id, sizeof(frame_id));
-    std::memset(loan.bytes() + sizeof(frame_id), static_cast<int>(frame_id),
-                len - sizeof(frame_id));
-    return loan.Send(len, 33'333'333ULL * (frame_id + 1u), flags) == UMX_OK;
+    NalHeader nh{frame_id, keyframe, eos};
+    std::memcpy(loan.bytes(), &nh, sizeof(nh));
+    std::memset(loan.bytes() + sizeof(nh), static_cast<int>(frame_id),
+                len - sizeof(nh));
+    return loan.Send(len) == UMX_OK;
   };
 
   // GOP 1: IDR (18 KB) + 8 P-frames (1 KB each)
-  if (!publish_nal(0u, 18u * 1024u, UMX_FLAG_KEYFRAME)) return 2;
+  if (!publish_nal(0u, 18u * 1024u, 1u, 0u)) return 2;
   for (uint32_t i = 1u; i <= 8u; ++i) {
-    if (!publish_nal(i, 1024u, 0u)) return 2;
+    if (!publish_nal(i, 1024u, 0u, 0u)) return 2;
   }
 
   // Late joiner attaches mid-GOP
-  auto sub_late = node.SubscribeBytes(stream);
+  auto sub_late = node.Subscribe(stream);
   if (!sub_late) return 3;
 
   // Verify rec & live receive identical zero-copy pointers
@@ -62,22 +69,25 @@ int main() {
   }
 
   // Emit P-frame 9, GOP 2 IDR 10, P-frame 11, EOS 12
-  publish_nal(9u, 900u, 0u);
-  publish_nal(10u, 16u * 1024u, UMX_FLAG_KEYFRAME);
-  publish_nal(11u, 800u, 0u);
-  publish_nal(12u, 256u, UMX_FLAG_EOS);
+  publish_nal(9u, 900u, 0u, 0u);
+  publish_nal(10u, 16u * 1024u, 1u, 0u);
+  publish_nal(11u, 800u, 0u, 0u);
+  publish_nal(12u, 256u, 0u, 1u);
 
   bool synced = false;
   uint32_t late_decoded = 0u;
   bool saw_eos = false;
   umx::BytesView vl;
   while (sub_late.TryRecv(&vl) == UMX_OK) {
+    NalHeader nh{};
+    if (vl.size() < sizeof(nh)) return 5;
+    std::memcpy(&nh, vl.data(), sizeof(nh));
     if (!synced) {
-      if ((vl.meta().flags & UMX_FLAG_KEYFRAME) == 0u) continue;
+      if (nh.is_keyframe == 0u) continue;
       synced = true;
     }
     ++late_decoded;
-    if ((vl.meta().flags & UMX_FLAG_EOS) != 0u) {
+    if (nh.is_eos != 0u) {
       saw_eos = true;
       break;
     }

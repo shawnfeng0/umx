@@ -66,14 +66,13 @@ int main() {
   opts.domain = "example_zc";
   umx::Node node(opts);
 
-  umx::BytesTopicConfig cfg = umx::BytesTopicConfig::Stream(8192u, 64u);
-  cfg.enable_meta = true;
+  umx::BytesTopicConfig cfg{8192u, UMX_BACKPRESSURE, 64u};
 
   const umx::BytesTopic kLidar("/lidar/points", cfg,
                                umx::Codec<PointBatch>::kTypeHash);
-  auto pub = node.AdvertiseBytes(kLidar);
-  auto sub1 = node.SubscribeBytes(kLidar);
-  auto sub2 = node.SubscribeBytes(kLidar);
+  auto pub = node.Advertise(kLidar);
+  auto sub1 = node.Subscribe(kLidar);
+  auto sub2 = node.Subscribe(kLidar);
   if (!pub || !sub1 || !sub2) return 1;
 
   PointBatch batch{};
@@ -82,7 +81,7 @@ int main() {
   batch.xyz[0][0] = 1.5f;
   batch.xyz[1][2] = 4.25f;
 
-  if (pub.PublishEncoded(batch, 123456ULL, UMX_FLAG_KEYFRAME) != UMX_OK) {
+  if (pub.PublishEncoded(batch) != UMX_OK) {
     return 1;
   }
 
