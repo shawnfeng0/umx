@@ -4,32 +4,42 @@
 
 [English](README.md) | 中文
 
-**UMX** 是面向 **嵌入式 RTOS** 与 **机器人系统** 的轻量级、零代码生成、无锁通信框架。通过一套统一的无锁内存通道内核，透明覆盖 **进程内 / MCU**（`StaticRegion` / `HeapRegion`）与 **无 Daemon 跨进程共享内存**（Linux / macOS `ShmRegion`）。
+**UMX** 是面向 **嵌入式 RTOS** 与 **机器人系统** 的轻量级、零代码生成、无锁通信框架。底层基于 [`zeroring`](https://github.com/ShawnFeng0/zeroring)，用统一 API 覆盖 **强类型 POD 与非平凡 C++ 对象（`umx::Topic<T>`）**、**变长零拷贝（`BytesTopic`）**、**ISR 安全合并唤醒（`WakeEvent` / `NotifyHub` / `Waker`）**、**纯 C11 稳定 ABI（`<umx/umx_c.h>`）**，以及 **零堆共享工作队列（`umx_wq`）**，全链路仅使用 **32-bit 原子指令**。
 
-> **v0.1.0** 是从零构建的全新架构，灵感演化自 [uORB](https://github.com/ShawnFeng0/uorb)（源自 PX4），但已独立于它：UMX 不保留 uORB 的 API 与兼容性。
+> **v0.1.0** 是从零构建的进程内 / RTOS 版全新架构，灵感演化自 [uORB](https://github.com/ShawnFeng0/uorb)，但不保留 uORB API 兼容性。跨进程 SHM 与 `umx-cli`（已归档至 `archive/v0.2.1-shm`）以及 `umx_link`、动态整组监听、聚合反射编解码器均留待 v0.1.0 之后按增量 v2 特性按需引入。
 
 ## 核心特性
 
-- **零代码生成**：直接发送任意 `trivially_copyable && standard_layout` 原生 C/C++ `struct`，编译期自动生成 GCC/Clang 一致的 `TypeHash<T>()`；同时提供可插拔 `umx::Codec<T>` 原地编码接口对接 Protobuf / Nanopb / FlatBuffers / MessagePack。
-- **双模式无锁通道（底层基于 [`zeroring`](https://github.com/ShawnFeng0/zeroring)，全 32-bit 原子，原生支持 Cortex-M3 / ARMv7-M）**：
-  - **`InlineRing`**：定长 SeqLock 无锁环（`ShmMpmcSlotRing`），支持零拷贝 `Loan<T>`、`OverwriteOldest`/`RejectNew`、`TransientLocal`/`Volatile`。
-  - **`ZeroCopyRing` 与 `FramePool`**：连续无空洞环形 `ByteArena`（`ShmMpmcVarRing`）+ 引用计数帧池（`ShmFramePool`），单 32-bit 打包 CAS + **原地编码自动缩容 Shrink-on-Send** + 1 写 N 读真零拷贝 `BytesView` + `SIGKILL` 租约自动回收。
-- **无 Daemon 跨进程 SHM 与极速唤醒**：
-  - 具名文件 `mmap`（Linux `/dev/shm/umx/<domain>/...`、macOS `/tmp/umx/<domain>/...`），内置 `flock` 崩溃探测自愈、`posix_fallocate` / `F_PREALLOCATE` 物理页预分配防 `SIGBUS`，零裸指针偏移寻址。
-  - Vyukov `Eventcount` 零 RMW 快路径通知 + Linux `futex` / Linux 5.16+ 原生单系统调用 `SYS_futex_waitv` + macOS `os_sync_wait_on_address` + RTOS 零堆 `Mutex`/`CondVar`。
-- **零隐式后台线程**：
-  - `Node`、`InlineRing`、`ZeroCopyRing` 与三合一 `EventLoop`（`OnData` + `OnDataWithDeadline` 看门狗 + 相位对齐 `AddPeriodic`）均**零隐式线程**。
-  - 提供可选显式单线程 `AsyncDispatcher`，以及按需链接的 L3+ 极简一行入口 `include/umx/easy.h`（`umx::Publish` / `umx::Read` / `umx::Subscribe`）。
-- **C++17 + 纯 C11 稳定 ABI**：核心库全程 `-fno-exceptions -fno-rtti`、零 STL 容器；提供完整纯 C11 头文件 `<umx/umx_c.h>`。
+- **零代码生成与跨语言契约宏**：
+  - 支持直接发布 Wire-Safe POD 结构体（编译期 GCC/Clang 归一化 `TypeHash<T>()` + `UMX_ASSERT_WIRE_POD` 防空洞），并通过**完全一致的无锁 `Topic<T>` 接口**承载 `std::shared_ptr`、`std::string` 与仅移动 `std::unique_ptr` 等非平凡 C++ 对象。
+  - 提供 C11/C++17 通用声明定义宏 `UMX_DECLARE_TOPIC` / `UMX_DEFINE_TOPIC(name, T, depth [, UMX_BACKPRESSURE|UMX_LOSSLESS] [, UMX_INIT(...)])` 与 `UMX_DEFINE_BYTES_TOPIC(name, bytes [, flags])`，支持按 `Node` 懒初始化 `UMX_INIT(...)` 与 `umx::Get()` / `umx_topic_get()` 读取。
+- **五引擎自动分体存储（极小 RAM/Flash 占用）**：
+  - `SnapU32`（`depth=1`，`<= 4 B` POD 单指令无等待读，Cortex-M3 整通道仅 **40 B**）；
+  - `SnapPod`（`depth=1`，多字 POD 无等待槽置换）；
+  - `SnapObj`（`depth=1`，可拷贝非平凡对象原子引用计数槽置换）；
+  - `SlotRing`（默认覆盖广播，`zeroring::detail::SlotPubSubRingCore`）；
+  - `MpmcRing`（`UMX_BACKPRESSURE` / `UMX_LOSSLESS` 策略以及排队/仅移动非平凡对象通道，统一基于 `zeroring::detail::MpmcRingCore` + `ObjectTypeOps`）。
+- **ISR 安全唤醒、`Waker`、`WaitAny` 与零线程 `EventLoop`**：
+  - 无监听者时发布侧走零 RMW 快路径（`notify_flags == 0`）。
+  - `umx::pal::WakeEvent::Signal()` 可在普通线程、POSIX 信号处理函数及 ARM Cortex-M NVIC 中断服务例程中无锁、不自旋调用。
+  - `WakerRegistration` 支持直连零线程适配器（`<umx/waker_posix.h>`：`eventfd` / POSIX `sem_t`；`<umx/waker_rtos.h>`：Keil RTX5 / Zephyr）与派发回调 `MakeCallbackWaker`（支持 `DispatcherMode::{kLazy, kExplicitOnly, kExternal}`），并提供跨通道多路等待 `umx::WaitAny`。
+  - 三合一零线程 `EventLoop`（`OnData` + `OnDataWithDeadline` 看门狗 + 相位对齐 `AddPeriodic`）与显式 `AsyncDispatcher`。
+- **严格的公共头文件隔离与嵌入式约束**：
+  - 核心公共头（`node.h`、`topic.h`、`topic_macros.h`、`waker.h`、`umx_c.h`）仅需 `-Iinclude` 即可编译，零 `<umx_pal/pal.h>`、零 `<zeroring/...>`、零 OS/POSIX 头文件泄漏。
+  - 全程 `-fno-exceptions -fno-rtti`、库代码零 STL 动态容器，Cortex-M3 强制通过 `0 __atomic_*_8` 与 `0 __cxa_guard_*` 门禁。
+- **可扩展编解码挂钩与配套 RTOS 工作队列**：
+  - 保留可插拔 `umx::Codec<T>` 接口（`PublishEncoded` / `TryRecvDecoded`）以及 `RawSubscriber` / `ListTopics` / `Encoding` / `TopicInfo` 自省元信息，为 v2 增量扩展保持零破坏兼容。
+  - `umx::wq::WorkQueue`（`components/umx_wq/`）：零堆优先级共享工作队列，`TypedSubWorkItem` / `BytesSubWorkItem` 支持通过 `auto_attach = true` 自动挂载 `WakerRegistration` 驱动调度。
 
 ## 快速开始
 
-### 1. 强类型 Pub/Sub + 三合一零线程 `EventLoop`
+### 1. 统一 Topic、`UMX_INIT`、`Get`、零拷贝 `Loan()` 与零线程 `EventLoop`
 
 ```cpp
 #include <umx/event_loop.h>
 #include <umx/node.h>
-#include <umx/topic.h>
+#include <umx/topic_macros.h>
+#include <umx_pal/pal.h>
 
 struct ImuSample {
   static constexpr uint32_t kSchemaVersion = 1u;
@@ -38,89 +48,86 @@ struct ImuSample {
 };
 UMX_ASSERT_WIRE_POD(ImuSample, 16);
 
-static constexpr umx::TopicGroup<ImuSample> kImu("/sensor/imu");
+UMX_DEFINE_TOPIC(imu_data, ImuSample, 8u);
+UMX_DEFINE_TOPIC(sys_mode, uint32_t, 1u, UMX_INIT(100u));
 
 int main() {
-  umx::Node node;
-  auto pub = node.Advertise(kImu[0]);
-  auto sub = node.Subscribe(kImu[0]);
+  uint32_t mode = 0u;
+  (void)umx::Get(UMX_ID(sys_mode), &mode);  // 100u（按 Node 懒初始化）
+
+  auto pub = umx::Advertise(UMX_ID(imu_data));
+  auto sub = umx::Subscribe(UMX_ID(imu_data));
 
   umx::EventLoop loop;
   loop.OnDataWithDeadline(
       sub, 100ULL * umx::pal::kNsPerMs,
-      [](const ImuSample &s, const umx::SampleMeta &meta) { /* 收到数据 */ },
+      [](const ImuSample &s) { (void)s; /* 收到数据 */ },
       []() { /* 断流看门狗超时 */ });
   loop.AddPeriodic(10ULL * umx::pal::kNsPerMs, [&]() {
-    if (auto loan = pub.LoanSample()) {
+    if (auto loan = pub.Loan()) {
       loan->seq++;
-      loan.Send();
+      (void)loan.Send();
     }
   });
-  loop.Run();
+  (void)loop.RunOnce(200ULL * umx::pal::kNsPerMs);
+  return 0;
 }
 ```
 
-### 2. 一行极简便捷层（`<umx/easy.h>`）
+### 2. 纯 C11 ABI（`<umx/umx_c.h>`）与完整示例
 
-```cpp
-#include <umx/easy.h>
+完整示例见 [examples/c_api_demo.c](examples/c_api_demo.c)、[examples/unified_topics_demo.cc](examples/unified_topics_demo.cc)、[examples/zero_copy_bytes.cc](examples/zero_copy_bytes.cc) 与 [examples/multiplex_and_callbacks_demo.cc](examples/multiplex_and_callbacks_demo.cc)。
 
-umx::Publish("/demo/imu", ImuSample{1, {0.1f, 0.2f, 0.3f}});
+## 编译、安装与测试
 
-ImuSample latest{};
-umx::Read("/demo/imu", &latest);
-
-auto guard = umx::Subscribe<ImuSample>("/demo/imu", [](const ImuSample &m) {
-  // 懒启动单 AsyncDispatcher；guard 析构时同步等待在途回调结束后摘除。
-});
-```
-
-### 3. 纯 C11 ABI（`<umx/umx_c.h>`）
-
-完整示例参见 [examples/c_api_demo.c](examples/c_api_demo.c)、[examples/basic_pubsub.cc](examples/basic_pubsub.cc) 与 [examples/zero_copy_bytes.cc](examples/zero_copy_bytes.cc)。
-
-## 编译与测试
-
-### Linux / macOS（开启跨进程 SHM）
+### 主机编译与回归测试（Linux / macOS）
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DUMX_BUILD_TESTS=ON -DUMX_BUILD_EXAMPLES=ON
 cmake --build build -j
-ctest --test-dir build --output-on-failure
+timeout 60 ctest --test-dir build --output-on-failure
 
-# 运行示例与延迟基准测试
-./build/example_basic_pubsub
-./build/example_zero_copy_bytes
-./build/example_c_api_demo
-./build/umx_bench
+# 运行示例与微基准测试
+timeout 30 ./build/example_unified_topics_demo
+timeout 30 ./build/example_multiplex_and_callbacks_demo
+timeout 30 ./build/example_c_api_demo
+timeout 30 ./build/umx_bench
 ```
 
-### MCU / RTOS 裁剪构建（`UMX_ENABLE_SHM=OFF`）
+### 下游 CMake 包集成（`find_package(umx)`）
 
 ```bash
-cmake -S . -B build-mcu -DCMAKE_BUILD_TYPE=MinSizeRel \
-  -DUMX_ENABLE_SHM=OFF -DUMX_BUILD_TESTS=ON
-cmake --build build-mcu -j
-ctest --test-dir build-mcu --output-on-failure
+cmake --install build --prefix /opt/umx
 ```
 
-ARM Cortex-M3（64 KB SRAM）真实 RTOS 自动化验证（**Zephyr v3.7.0** + **Apache NuttX** QEMU）脚本见 [tests/rtos/run_rtos_qemu.sh](tests/rtos/run_rtos_qemu.sh)。
+```cmake
+find_package(umx CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE umx::umx)  # 按需追加 umx::umx_wq
+```
 
-## 实测性能与资源占用（v0.1.0）
+### ARM Cortex-M3 QEMU 验证（Zephyr / Apache NuttX / Keil RTX5）
+
+```bash
+timeout 180 bash tests/rtos/run_rtos_qemu.sh   # Zephyr v3.7.0 + Apache NuttX
+timeout 120 bash tests/rtos/run_rtx5_qemu.sh   # 原生 Keil RTX5 PAL + NVIC 中断 + UMX 冒烟
+```
+
+## 实测性能与 Cortex-M3 占用（v0.1.0）
 
 | 指标 | 实测结果 | 测试环境 |
 |---|---:|---|
-| 进程内 `InlineRing` 32B `Publish + TryTake`（P50 / P99） | **0.042 µs / 0.083 µs** | ARM64 Linux 6.8, GCC 13 `-O3` |
-| 跨进程 SHM 半往返忙等（P50 / P99） | **0.167 µs / 0.250 µs** | ARM64 Linux 6.8, GCC 13 `-O3` |
-| 跨进程 `ZeroCopyRing` **1 MB 整帧**半往返（Mean / P50） | **8.7 µs / 11.6 µs** | ARM64 Linux 6.8 VM, GCC 13 `-O3` |
-| MCU 最小通信核心体积（`pal + types + region + wake + inline_ring`） | **15.1 KB `.text`** | `SHM=OFF`, GCC 13 `-Os` |
-| Zephyr v3.7.0 Cortex-M3 完整 11/11 冒烟固件 | **53.9 KB Flash / 31.7 KB RAM** | QEMU `qemu_cortex_m3`（64 KB SRAM） |
+| `SlotRing`（`depth=16`，32B `Publish + TryRecv`，P50 / P99） | **0.106 µs / 0.135 µs** | Linux x86_64, Release |
+| `MpmcRing`（`UMX_BACKPRESSURE`，32B `Publish + TryRecv`，P50 / P99） | **0.252 µs / 0.317 µs** | Linux x86_64, Release |
+| Cortex-M3 句柄与通道结构体占用 | `meta=24B pub=8B sub=20B snap_u32=40B snap_pod=116B slot4=285B` | `arm-none-eabi-g++` |
+| Zephyr v3.7.0 Cortex-M3 完整 14/14 冒烟固件 | **80,408 B (78.5 KiB) Flash / 39,816 B RAM** | QEMU `qemu_cortex_m3` |
+| Apache NuttX Cortex-M3 完整 14/14 冒烟固件 | **138,709 B text / 28,632 B RAM**（`0 __atomic_*_8`、`0 __cxa_guard_*`） | QEMU `lm3s6965evb` |
+| Keil RTX5 Cortex-M3 PAL (6/6 含真实 NVIC 中断) + UMX (14/14) | **98,868 B text / 105,280 B RAM**（`0 __atomic_*_8`、`0 __cxa_guard_*`） | QEMU `mps2-an385` |
 
 ## 相关文档
 
-- 需求规格与用户 API 使用需求总表：[docs/requirements.md](docs/requirements.md)
-- 架构设计基准（Source of Truth）：[docs/umx_design.md](docs/umx_design.md)
+- 需求规格与状态追踪总表：[docs/requirements.md](docs/requirements.md)
+- 架构设计基准：[docs/umx_design.md](docs/umx_design.md)
 - 分层组件架构说明：[ARCHITECTURE.md](ARCHITECTURE.md)
-- 工程约束与 RTOS 开发注意事项：[AGENT.md](AGENT.md)
+- 工程约束与并发/RTOS 红线：[AGENT.md](AGENT.md)
 - 变更日志：[CHANGELOG.md](CHANGELOG.md)

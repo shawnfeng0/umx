@@ -1,37 +1,36 @@
-# AGENT.md — AI & Engineering Notes for UMX (v0.1+)
+# AGENT.md — Engineering Rules & Verification Workflows (v0.1.0)
 
-Critical constraints, invariants, and verification workflows for the `next` branch of UMX. Read before modifying core code.
+Critical invariants, concurrency rules, and multi-platform verification workflows for UMX.
 
 ## 1. Hard Engineering Rules (Non-Negotiable)
 
-1. **C++17 + Pure C11 ABI**: Core libraries compile with `-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra` with **zero warnings** and use `zeroring` (`cmake/zeroring.cmake`) for L2 lock-free rings/pools. `<umx/umx_c.h>` and `<umx/types.h>` must remain valid pure C11 (`-std=c11 -Wall -Wextra -Werror`).
-2. **Zero STL Containers in Library Code**: Do NOT use `std::vector`, `std::string`, `std::map`, `std::function`, `<chrono>`, `<iostream>`, or `printf` inside `components/`, `include/`, or `src/`. Use fixed char buffers, intrusive lists, `uint64_t` monotonic nanoseconds, `umx::pal::New`/`Delete`, and `umx::detail::Callback`.
-3. **Zero OS Headers in L2/L3**: Never `#include <pthread.h>`, `<sys/mman.h>`, `<unistd.h>`, or `<sys/file.h>` in L2/L3 core code (`inline_ring`, `zero_copy_ring`, `node`, `event_loop`, `easy_runtime`, `umx_c`). All OS threading/clock/mutex/condvar calls go through `components/umx_pal/`; all SHM/futex/os_sync calls stay guarded by `#if UMX_ENABLE_SHM` in `src/shm/` and `src/core/wake.cc`.
-4. **32-Bit Atomics Only in Shared Ring State**: Cortex-M3 (`ARMv7-M`) has no lock-free 64-bit atomics. Never add `std::atomic<uint64_t>` in `channel_header.h`, `inline_ring`, `zero_copy_ring`, `wake`, or `event_loop`.
-5. **RTOS Static Init Safety**: Do NOT use non-trivially-destructible function-local statics (`__cxa_guard` / `atexit`) or global C++ destructors (`-fno-use-cxa-atexit` on NuttX). Use `std::atomic<uint32_t> init_state` + aligned raw byte storage + placement `::new` (see `src/core/wake.cc`, `src/core/node.cc`, `src/core/easy_runtime.cc`).
-6. **Zero Implicit Threads**: `umx_pal`, `umx_ev`, `InlineRing`, `ZeroCopyRing`, `Node`, and `EventLoop` must NEVER spawn hidden threads. Only `AsyncDispatcher::Start()` (and `umx::Subscribe` in `easy.h`) starts a thread.
-7. **RTOS Stack Budget**: Zephyr `qemu_cortex_m3` uses `CONFIG_MAIN_STACK_SIZE=4096` and `CONFIG_DYNAMIC_THREAD_STACK_SIZE=1536`. Keep stack frames small under `UMX_ENABLE_SHM=0` (e.g., `kMaxEventLoopWaitItems = 16` when `SHM=0`, `#if UMX_ENABLE_SHM` around 256B SHM path arrays in `Node` / `ChannelBacking`).
+1. **C++17 + Pure C11 ABI**: Core libraries compile with `-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wshadow` with **zero warnings**. `<umx/umx_c.h>`, `<umx/types.h>`, `<umx/waker.h>`, and `<umx/waker_posix.h>` must compile cleanly under strict `-std=c11 -pedantic -Wall -Wextra -Werror`.
+2. **Public Header Encapsulation**:
+   - Core headers (`node.h`, `topic.h`, `topic_macros.h`, `waker.h`, `umx_c.h`) must compile with `-Iinclude` alone — NEVER leak `<zeroring/...>`, `<umx_pal/pal.h>`, POSIX OS headers, or internal `src/core/` headers (`channel_header.h`, `notify_ring.h`, `dispatcher.h`, `wake.h`).
+   - Only `<umx/detail/object_ops.h>` belongs under `include/umx/detail/`.
+   - Note `<umx/event_loop.h>` intentionally embeds `umx::pal::{Mutex,CondVar,WakeEvent,Thread}`.
+3. **Zero STL Containers in Library Code**: Do NOT use `std::vector`, `std::string`, `std::map`, `std::function`, `<chrono>`, `<iostream>`, or `printf` inside `components/`, `include/`, or `src/`. Use fixed char buffers, intrusive lists, `uint64_t` monotonic nanoseconds, `umx::pal::New`/`Delete`, and `umx::detail::Callback`.
+4. **32-Bit Atomics Only in Shared Ring & Notify State**: Cortex-M3 (`ARMv7-M`) has no lock-free 64-bit atomics. Never add `std::atomic<uint64_t>` in `include/` or `src/` (only 32-bit atomics). Verify with the `0 __atomic_*_8` cross-compile gate.
+5. **RTOS Static Init Safety**: Do NOT introduce non-trivially-destructible function-local statics (`__cxa_guard_*`) or `__cxa_atexit` destructors in library TUs (`-fno-threadsafe-statics -fno-use-cxa-atexit`). Use `std::atomic<uint32_t> state` + aligned raw byte storage + placement `::new` (as in `DefaultNode()`).
+6. **Zero Implicit Threads**: `umx_pal`, `WorkQueue`, `Node`, `EventLoop`, and `WakerRegistration` must NEVER spawn hidden threads unless callbacks/dispatching explicitly requires `NotifyHub::Dispatcher` (`DispatcherMode::kLazy` / `kExplicitOnly::StartDispatcher()`) or `AsyncDispatcher::Start()`.
+7. **Always `ASSERT_*` and `timeout` in Tests**: In concurrency tests, NEVER use `EXPECT_*` — always fail fast with `ASSERT_*`. Always wrap test/example/QEMU commands in `timeout`.
+8. **RTOS Stack Budget**: Zephyr `qemu_cortex_m3` runs with `CONFIG_MAIN_STACK_SIZE=4096` and small worker thread stacks (`1536–2048 B`). Keep stack allocations small (e.g., `WaitAny` stacks at most 16 inline items).
 
-## 2. Concurrency & Memory-Ordering Gotchas
+## 2. Concurrency & Memory-Ordering Invariants
 
-- **InlineRing SeqLock on ARM64**: Writers must transition `slot_tag` to `kSlotWriting` with `exchange(..., acq_rel)` (not `store(release)`) so payload writes cannot hoist above `kSlotWriting`.
-- **Dekker Barrier under Clang TSan**: Clang 18 `-fsanitize=thread` warns `-Wtsan` on `std::atomic_thread_fence`. Pair `published_count.fetch_add(1, seq_cst)` / `wakeup_gen_.fetch_add(1, seq_cst)` with `waiters.load(seq_cst)` (gating extra `atomic_thread_fence` with `#if !defined(UMX_TSAN_ACTIVE)`).
-- **ZeroCopyRing Discarded Slot Recycling**: `ZeroCopyLoan::Discard()` immediately calls `TryAdvanceRelease()`, which can recycle `desc->slot_seq` from `s` to `s + phys_slots` before a reader observes `kSlotDiscarded`. Both `HasData()` and `TryTakeView()` check `SeqAfter(desc->slot_seq, desired)` to skip already-recycled discarded slots without false drops.
-- **Zero-Trust SHM Bounds**: Always validate `payload_offset`, `capacity`, `actual_len`, `queue_depth`, and `physical_slots` from SHM headers before dereferencing.
-- **EventLoop External `Remove()`**: External threads calling `EventLoop::Remove(h)` must wait until both `!entry->in_dispatch` and any concurrent `WaitAnyChannel` round (`wait_epoch_`) referencing that entry has exited, ensuring `SubscriptionGuard` teardown is 100% UAF-free. Re-entrant `Remove()` from the loop thread itself marks `pending_delete` and defers deletion until callback return (zero deadlock).
-- **macOS `os_sync_wait_on_address`**: `os_sync_wait_on_address_with_timeout` takes **relative** nanoseconds and returns `EINVAL` if `timeout_ns == 0`. Always match `OS_SYNC_WAIT_ON_ADDRESS_SHARED` and `OS_SYNC_WAKE_BY_ADDRESS_SHARED`.
+- **NotifyHub Zero-UAF Unregister**: `UnregisterWatcher` issues a synchronous `kRemove` ACK through the control path when the dispatcher is running and checks `cur_iter_next_` to handle self-cancellation or sibling-cancellation inside callbacks without deadlock. `DirectSlot` drains inflight `kDirectActiveMask` refcounts before completing removal.
+- **Lost-Wakeup Prevention**: Readers/waiters register on `NotifyHub` (`wake_on_add = true`) **before** evaluating channel predicates; dispatchers clear `kFlagDirty` **before** traversing callbacks so publishes during callback execution re-set `kFlagDirty` and re-queue.
+- **ISR-Safe Publishing (`WakeEvent` + Bounded `MpmcRingCore`)**: `pal::WakeEvent::Signal()` uses lock-free coalesced `0->1` `exchange` + `sem_post` / `osSemaphoreRelease`; `MpmcRingCore` bounds `reclaim_serializer` wait to 64 steps; `MpscEventRing::TryPush` sets `rescan_all_` on full ring instead of blocking/spinning.
+- **Dekker Barrier under Clang TSan**: Clang `-fsanitize=thread` warns on standalone `std::atomic_thread_fence`. Prefer `seq_cst` atomic RMWs (`notify_flags` / `WakeEvent::pending_`) where Dekker ordering is needed across notify paths.
+- **EventLoop External `Remove()`**: Synchronously waits until `!entry->in_dispatch` and `wait_epoch_` exits before reclaiming `WatcherEntry`, ensuring `SubscriptionGuard` teardown is UAF-free.
 
-## 3. Build & Cross-Platform Verification Matrix
+## 3. Verification Matrix
 
-- **Linux (`linux-dev` VM, preferred for test execution)**:
-  - Clang-18 ASan + LSan (`~/build/v01-asan`): `ctest` (`umx_test` + pure C11 `umx_c_test`) + examples
-  - Clang-18 TSan (`~/build/v01-tsan`): `ctest` + repeat concurrency stress tests
-  - GCC 13 MinSizeRel `UMX_ENABLE_SHM=OFF` (`~/build/v01-mcu-size`): verify zero warnings and core `.text < 20 KB`
-  - GCC 13 Release (`~/build/v01-release`): run `umx_bench`
-- **QEMU ARM Cortex-M3 (64 KB SRAM)**:
-  - Run `bash tests/rtos/run_rtos_qemu.sh` inside `linux-dev` to build & execute the 11/11 smoke suite on both **Zephyr v3.7.0** and **Apache NuttX**.
-  - Run `bash tests/rtos/run_rtx5_qemu.sh` to build & run the `umx_pal` RTX5 (CMSIS-RTOS2) suite on QEMU mps2-an385 (needs `$RTOS_ROOT/CMSIS_5`); includes `WakeEvent::Signal()` from a real NVIC interrupt. Build RTX5 targets with `-DUMX_PAL_RTX5=1` and `components/umx_pal/src/pal_rtx5.cc` instead of `pal_posix.cc`.
-  - Never modify `~/rtos/nuttxspace` in `linux-dev` (shared across projects; NuttX builds link out-of-tree).
-- **macOS**:
-  - For pure cross-platform software changes, run compile-only checks on macOS (`cmake --build build-umx-asan -j6`).
-  - Only execute binaries on macOS when modifying macOS-exclusive kernel APIs (e.g., `F_PREALLOCATE`, `os_sync_wait_on_address`).
+- **Host Release (`build/`)**: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUMX_BUILD_TESTS=ON -DUMX_BUILD_EXAMPLES=ON`, zero warnings, `timeout 60 ctest --test-dir build --output-on-failure`, all examples + `umx_bench`, plus `cmake --install` `find_package(umx CONFIG REQUIRED)` consumer check.
+- **Sanitizers (`/tmp/asan`, `/tmp/tsan`)**:
+  - Clang ASan+UBSan (`detect_leaks=1`) `ctest`.
+  - Clang TSan `ctest` + `--gtest_filter="*UnifiedTopic*:*Notify*:*HeaderHygiene*:*UmxWq*" --gtest_repeat=3` with 0 TSan warnings.
+- **QEMU ARM Cortex-M3**:
+  - `timeout 180 bash tests/rtos/run_rtos_qemu.sh` (Zephyr v3.7.0 + Apache NuttX + `0 __atomic_*_8`, `0 __cxa_guard_*`, `0` `.rodata` type-name leak gates).
+  - `timeout 120 bash tests/rtos/run_rtx5_qemu.sh` (Keil RTX5 CMSIS-RTOS2 + real NVIC IRQ `WakeEvent` + UMX smoke + symbol gates).
+  - Keep `~/rtos/nuttxspace` untouched (shared out-of-tree RTOS workspace).

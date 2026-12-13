@@ -5,17 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [umx-v0.1.0] - 2026-12-01
+## [v0.1.0] - 2026-12-13
 
-Clean-slate **UMX (µ Message eXchange) v0.1.0** release, an independent project evolved from the ideas of [uORB](https://github.com/ShawnFeng0/uorb) (no API compatibility is kept).
+First clean-slate **UMX (µ Message eXchange) v0.1.0** release for **in-process C++/C11** and **embedded RTOS**, evolved conceptually from [uORB](https://github.com/ShawnFeng0/uorb) with zero uORB API compatibility. Multi-process SHM & `umx-cli` were archived at tag `archive/v0.2.1-shm` and deferred to a separate dual-backend phase.
 
-### Added
+### Highlights
 
-- **L0/L1 Portable Base (`umx_pal`, `umx_ev`)**: Zero-virtual-function POSIX PAL (`Mutex`, `CondVar`, `Thread`, `CurrentThreadId`, `MonotonicTimeNs` + `SetClockHook`, `SetAllocator`, `CpuRelax`) supporting Linux, macOS, Zephyr (`CONFIG_POSIX_API`), and Apache NuttX; migrated `umx_ev` onto `umx_pal`.
-- **L1 Unified `MemoryRegion`**: `StaticRegion` (zero-heap MCU), `HeapRegion`, and daemonless POSIX `ShmRegion` (`flock` liveness & crash takeover, `posix_fallocate` / `F_PREALLOCATE` anti-`SIGBUS`, `UMX_DOMAIN` / `UMX_SHM_DIR` isolation, `ResolveDomainDir` / `OpenExisting`).
-- **L2 Lock-Free `InlineRing`**: 32-bit-atomic SeqLock ring with 32B `SampleHeader`, 128B hot-header isolation, zero-copy `InlineLoan`, `OverwriteOldest` / `RejectNew`, `TransientLocal` / `Volatile`, deterministic `ESRCH` `writer_pid` `SIGKILL` recovery, and `epoch` reconnect.
-- **L2 Zero-Hole `ZeroCopyRing`**: Contiguous circular `ByteArena` with adaptive-granule single 32-bit packed CAS, **Shrink-on-Send** tail reclamation, 1-writer N-reader `SampleView` leases, zero-trust SHM bounds checks, and `HeldTable` `SIGKILL` reclamation.
-- **L1/L2 `ChannelWake`**: Vyukov `Eventcount` zero-RMW notify fast path, Linux `futex` + Linux 5.16+ native `SYS_futex_waitv`, macOS `os_sync_wait_on_address`, RTOS zero-heap striped `Mutex`/`CondVar`, and `EINTR` -> `UMX_ERR_CANCELED`.
-- **L3 Communication API & Pure C11 ABI**: Compile-time normalized `TypeHash<T>()`, `Topic<T>`, `TopicGroup<T>`, `BytesTopic`, `Codec<T>`, `Node`, `Publisher<T>` / `Subscriber<T>` / `Loan<T>`, `BytesPublisher` (with zero-extra-copy `PublishEncoded<T>`) / `BytesSubscriber` / `BytesView`, type-erased `RawPublisher` / `RawSubscriber`, `RegisterStaticInline` / `RegisterStaticZeroCopy`, deadlock-free `ListTopics`, and pure C11 ABI (`<umx/umx_c.h>`).
-- **L3 Event Scheduling & L3+ Facade**: Zero-thread three-in-one `EventLoop` (`OnData`, `OnDataWithDeadline`, phase-aligned `AddPeriodic`), explicit single-thread `AsyncDispatcher`, and dead-strippable lazy one-line `<umx/easy.h>` (`umx::Publish`, `umx::Read`, `umx::WaitRead`, `umx::Subscribe` returning RAII `SubscriptionGuard`).
-- **Verification & Benchmarks**: 106 GTest unit/integration tests (ASan/LSan + TSan), strict `-std=c11 -Wall -Wextra -Werror` C11 ABI test (`umx_c_test`), automated ARM Cortex-M3 (64 KB SRAM) QEMU smoke suites for Zephyr v3.7.0 and Apache NuttX (11/11), C++14/C11 examples, and Release latency micro-benchmark (`benchmarks/umx_bench.cc`).
+- **Unified `Topic<T>` / `BytesTopic` & Cross-Language Macros (`<umx/topic_macros.h>`)**:
+  - Identical lock-free `Advertise` / `Subscribe` / `Get` / `Publish` / `Loan` / `TryRecv` / `TryRecvLatest` / `Recv` API across wire-safe POD structs (`UMX_ASSERT_WIRE_POD`, normalized `TypeHash<T>()`) and non-trivial C++ objects (`std::shared_ptr`, `std::string`, `std::vector`, move-only `std::unique_ptr`).
+  - Minimal orthogonal configs `TopicConfig{depth, flags}` and `BytesTopicConfig{arena_bytes, flags, align}` supporting `UMX_BACKPRESSURE` and `UMX_LOSSLESS`.
+  - Shared C11 / C++17 `UMX_DECLARE_TOPIC` / `UMX_DEFINE_TOPIC` / `UMX_DEFINE_BYTES_TOPIC` / `UMX_ID` / lazy per-`Node` `UMX_INIT(...)` (including C++17 initializer lambdas).
+- **Five Split Channel Engines Powered by `zeroring`**:
+  - Non-virtual compact `ChannelBacking` (36 B on Cortex-M3, 48 B on 64-bit) routing each topic to `SnapU32Channel` (40 B total on M3), `SnapPodChannel`, `SnapObjChannel`, `SlotRingChannel` (`zeroring::detail::SlotPubSubRingCore`), or `MpmcRingChannel` (`zeroring::detail::MpmcRingCore`, unified for POD, `Bytes`, and queued/move-only C++ objects via `ObjectTypeOps`).
+  - Zero-copy `BytesLoan` + Shrink-on-Commit + `BytesView`, strict 32-bit lock-free atomics throughout, and `0 __cxa_guard_*` / `0 __atomic_*_8` on Cortex-M3.
+- **ISR-Safe Coalescing `WakeEvent`, `NotifyHub`, `Waker`, `WaitAny`, and `EventLoop`**:
+  - `umx::pal::WakeEvent::Signal()` safe from threads, POSIX signal handlers, and ARM Cortex-M NVIC ISRs.
+  - Per-domain `NotifyHub` with lock-free single-slot `DirectSlot` (vetted `eventfd`, POSIX `sem_t`, Keil RTX5 semaphore/event-flags, Zephyr semaphore/poll-signal) + bounded `MpscEventRing` overflow into `DispatcherMode::{kLazy, kExplicitOnly, kExternal}` + synchronous UAF-free `WakerRegistration` and `umx::WaitAny(WaitItem)`.
+  - Zero-thread 3-in-1 `EventLoop` (`OnData`, `OnDataWithDeadline`, phase-aligned `AddPeriodic`) and explicit `AsyncDispatcher`.
+- **Platform Layer (`umx_pal`) & Companion Work Queue (`umx_wq`)**:
+  - `pal_posix.cc` (Linux / macOS / Zephyr / Apache NuttX) and native Keil RTX5 `pal_rtx5.cc` (`-DUMX_PAL_RTX5=1`), pluggable clock/allocator hooks.
+  - Zero-heap priority `umx::wq::WorkQueue` with `TypedSubWorkItem` / `BytesSubWorkItem` (`auto_attach` via `WakerRegistration`).
+  - Retained pluggable `Codec<T>` (`PublishEncoded` / `TryRecvDecoded`), `RawSubscriber`, `ListTopics`, `Encoding`, and `TopicInfo` metadata hooks for zero-break v2 extensions (`codec_stl`, `codec_flatbuffers`, `umx_link`, `SpscByteRing`, and `OnGroupData` deferred past v0.1.0).
+- **Header Encapsulation, C11 ABI & CMake Packaging**:
+  - Public `<umx/...>` headers completely free of `zeroring` and `umx_pal` leaks (save `EventLoop` PAL member wrapper); strict `-std=c11 -pedantic -Wall -Wextra -Werror` C11 ABI (`<umx/umx_c.h>`).
+  - Exported `umxConfig.cmake` / `umxTargets.cmake` (`find_package(umx CONFIG REQUIRED)` -> `umx::umx`, `umx::umx_wq`, `umx::umx_pal`; legacy `umx_ev`, `region`, `easy`, `umx_link`, and SHM/CLI deferred to incremental v2 or archived in git history).
+- **Cross-Platform Verification**:
+  - Host Release + CTest + examples (`examples/multiplex_and_callbacks_demo.cc`, `unified_topics_demo.cc`, `zero_copy_bytes.cc`, `c_api_demo.c`, etc.) + benchmark, ASan+UBSan, TSan stress loops, and ARM Cortex-M3 QEMU smoke suites (14/14 across Zephyr v3.7.0, Apache NuttX, and Keil RTX5 with real NVIC IRQ tests).

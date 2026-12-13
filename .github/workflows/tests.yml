@@ -36,7 +36,7 @@ jobs:
 
       - name: Test
         working-directory: ${{ github.workspace }}/build
-        run: ctest -C ${{ matrix.build_type }} --output-on-failure
+        run: ctest -C ${{ matrix.build_type }} --timeout 60 --output-on-failure
 
   sanitizer:
     name: ubuntu-latest.${{ matrix.sanitizer.name }}
@@ -46,7 +46,7 @@ jobs:
       matrix:
         sanitizer:
           - name: asan-ubsan
-            flags: -fsanitize=address,undefined -fno-omit-frame-pointer
+            flags: -fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer
           - name: tsan
             flags: -fsanitize=thread -fno-omit-frame-pointer
 
@@ -70,24 +70,63 @@ jobs:
 
       - name: Test
         working-directory: ${{ github.workspace }}/build
-        run: ctest -C Debug --output-on-failure
+        run: timeout 120 ctest -C Debug --timeout 60 --output-on-failure
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1
           TSAN_OPTIONS: halt_on_error=1
 
-  mcu-no-shm:
-    name: ubuntu-latest.SHM_OFF.MinSizeRel
+  minsize-and-install:
+    name: ubuntu-latest.MinSizeRel.Install
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Configure & Build (UMX_ENABLE_SHM=OFF)
+      - name: Configure, Build & Test (MinSizeRel)
         run: |
-          cmake -B ${{ github.workspace }}/build-mcu \
+          cmake -B ${{ github.workspace }}/build-min \
             -DCMAKE_BUILD_TYPE=MinSizeRel \
-            -DUMX_ENABLE_SHM=OFF \
             -DUMX_BUILD_TESTS=ON \
             -DUMX_BUILD_EXAMPLES=ON
-          cmake --build ${{ github.workspace }}/build-mcu --parallel
-          ctest --test-dir ${{ github.workspace }}/build-mcu --output-on-failure
-          size ${{ github.workspace }}/build-mcu/libumx.a
+          cmake --build ${{ github.workspace }}/build-min --parallel
+          timeout 60 ctest --test-dir ${{ github.workspace }}/build-min --output-on-failure
+          size ${{ github.workspace }}/build-min/libumx.a
+          cmake --install ${{ github.workspace }}/build-min --prefix ${{ github.workspace }}/pkg
+      - name: Verify Downstream find_package(umx) Consumer
+        run: |
+          mkdir -p ${{ github.workspace }}/consumer
+          cat > ${{ github.workspace }}/consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.14)
+          project(umx_consumer LANGUAGES C CXX)
+          find_package(umx CONFIG REQUIRED)
+          add_executable(c_app main.c)
+          set_target_properties(c_app PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF LINKER_LANGUAGE CXX)
+          target_compile_options(c_app PRIVATE -Wall -Wextra -Werror)
+          target_link_libraries(c_app PRIVATE umx::umx)
+          add_executable(cpp_app main.cpp)
+          target_compile_options(cpp_app PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wshadow -Werror)
+          target_link_libraries(cpp_app PRIVATE umx::umx umx::umx_wq)
+          EOF
+          cat > ${{ github.workspace }}/consumer/main.c <<'EOF'
+          #include <umx/umx_c.h>
+          int main(void) {
+            umx_node_t *node = NULL;
+            if (umx_node_create(NULL, &node) != UMX_OK) return 1;
+            umx_node_destroy(node);
+            return 0;
+          }
+          EOF
+          cat > ${{ github.workspace }}/consumer/main.cpp <<'EOF'
+          #include <umx/node.h>
+          #include <umx/topic_macros.h>
+          #include <umx_wq/work_queue.h>
+          int main() {
+            umx::Node node;
+            umx::wq::WorkQueue wq;
+            return (node.valid() && !wq.running()) ? 0 : 1;
+          }
+          EOF
+          cmake -S ${{ github.workspace }}/consumer -B ${{ github.workspace }}/consumer-build \
+            -DCMAKE_PREFIX_PATH=${{ github.workspace }}/pkg
+          cmake --build ${{ github.workspace }}/consumer-build --parallel
+          timeout 30 ${{ github.workspace }}/consumer-build/c_app
+          timeout 30 ${{ github.workspace }}/consumer-build/cpp_app

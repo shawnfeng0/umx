@@ -45,7 +45,7 @@ jobs:
 
       - name: Test
         working-directory: ${{ github.workspace }}/build
-        run: ctest -C ${{ env.BUILD_TYPE }} --output-on-failure
+        run: timeout 120 ctest -C ${{ env.BUILD_TYPE }} --timeout 60 --output-on-failure
 
       - name: Install to staging area
         run: |
@@ -56,19 +56,25 @@ jobs:
         run: |
           mkdir -p ${{ github.workspace }}/consumer
           cat > ${{ github.workspace }}/consumer/CMakeLists.txt <<'EOF'
-          cmake_minimum_required(VERSION 3.12)
+          cmake_minimum_required(VERSION 3.14)
           project(umx_consumer LANGUAGES C CXX)
-          set(CMAKE_C_STANDARD 11)
-          set(CMAKE_C_STANDARD_REQUIRED ON)
-          add_executable(umx_consumer main.c)
-          set_target_properties(umx_consumer PROPERTIES LINKER_LANGUAGE CXX)
-          target_include_directories(umx_consumer PRIVATE "${UMX_INSTALL_PREFIX}/include")
-          target_link_libraries(umx_consumer PRIVATE
-            "${UMX_INSTALL_PREFIX}/lib/libumx.a"
-            "${UMX_INSTALL_PREFIX}/lib/libumx_ev.a"
-            "${UMX_INSTALL_PREFIX}/lib/libumx_pal.a"
-            pthread
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          find_package(umx CONFIG REQUIRED)
+
+          add_executable(umx_consumer_c main.c)
+          set_target_properties(umx_consumer_c PROPERTIES
+            C_STANDARD 11
+            C_STANDARD_REQUIRED ON
+            C_EXTENSIONS OFF
+            LINKER_LANGUAGE CXX
           )
+          target_compile_options(umx_consumer_c PRIVATE -Wall -Wextra -Werror)
+          target_link_libraries(umx_consumer_c PRIVATE umx::umx)
+
+          add_executable(umx_consumer_cxx main.cpp)
+          target_compile_options(umx_consumer_cxx PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wshadow -Werror)
+          target_link_libraries(umx_consumer_cxx PRIVATE umx::umx)
           EOF
           cat > ${{ github.workspace }}/consumer/main.c <<'EOF'
           #include <umx/umx_c.h>
@@ -80,12 +86,22 @@ jobs:
             return 0;
           }
           EOF
+          cat > ${{ github.workspace }}/consumer/main.cpp <<'EOF'
+          #include <umx/node.h>
+          #include <umx/topic_macros.h>
+
+          int main() {
+            umx::Node node;
+            return node.valid() ? 0 : 1;
+          }
+          EOF
           cmake -S ${{ github.workspace }}/consumer -B ${{ github.workspace }}/consumer-build \
-            -DUMX_INSTALL_PREFIX=${{ github.workspace }}/package \
+            -DCMAKE_PREFIX_PATH=${{ github.workspace }}/package \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++
           cmake --build ${{ github.workspace }}/consumer-build --parallel
-          ${{ github.workspace }}/consumer-build/umx_consumer
+          timeout 30 ${{ github.workspace }}/consumer-build/umx_consumer_c
+          timeout 30 ${{ github.workspace }}/consumer-build/umx_consumer_cxx
 
       - name: Create package archive
         run: |
