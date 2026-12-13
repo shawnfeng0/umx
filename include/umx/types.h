@@ -55,35 +55,24 @@ typedef enum {
 const char *umx_strerror(umx_err err);
 
 // ============================================================================
-// Topic Mode, Subscriber Overflow & History Enumerations (1-byte ABI width)
+// Behavior Constants & Minimal Enums (1-byte ABI width)
 // ============================================================================
 
-typedef enum {
-  UMX_SCOPE_PROCESS = 0,    /**< Local intra-process / RTOS only (default) */
-  UMX_SCOPE_EXPORTABLE = 1, /**< Eligible for export across physical links (umx_link) */
-} umx_scope_t;
+#define UMX_BACKPRESSURE 1u /**< Allow mixed backpressure/overwrite subscribers */
+#define UMX_LOSSLESS     2u /**< Retain before subscribe; return UMX_ERR_FULL when full */
+#define UMX_DETAIL_META_STATIC_FLAG 0x80u /**< Internal macro static-lifetime tag */
 
 typedef enum {
-  UMX_TOPIC_BROADCAST = 0, /**< Lock-free 0-spin overwrite broadcast ring (SlotPubSubRingCore) */
-  UMX_TOPIC_STREAM = 1,    /**< Multi-cursor stream (mixed overwrite/backpressure, groups, zero-copy pin) */
-  UMX_TOPIC_QUEUE = 2,     /**< Strict lossless bounded queue (0-subscriber retention + backpressure) */
-} umx_topic_mode_t;
-
-typedef enum {
-  UMX_OVERFLOW_OVERWRITE = 0,    /**< Allow overwriting unread samples when slow; never backpressures */
-  UMX_OVERFLOW_BACKPRESSURE = 1, /**< Protect unread cursor; publisher gets UMX_ERR_FULL when full */
-} umx_overflow_mode_t;
-
-typedef enum {
-  UMX_HISTORY_DEFAULT = 0, /**< Inherit topic default (kLatest for Broadcast/Stream, kAll for Queue) */
+  UMX_HISTORY_DEFAULT = 0, /**< Inherit topic default (kAll for UMX_LOSSLESS, else kLatest) */
   UMX_HISTORY_NONE = 1,    /**< 0 historical samples; receive only newly published samples */
   UMX_HISTORY_LATEST = 2,  /**< Latest 1 committed sample (if any) */
   UMX_HISTORY_ALL = 3,     /**< All historical samples currently retained in ring */
 } umx_history_t;
 
 typedef enum {
-  UMX_PAYLOAD_FIXED = 0, /**< Fixed-size typed POD topic (Topic<T>) */
-  UMX_PAYLOAD_BYTES = 1, /**< Variable-length / zero-copy bytes topic (BytesTopic) */
+  UMX_PAYLOAD_FIXED = 0,  /**< Fixed-size wire-safe POD topic (Topic<T>) */
+  UMX_PAYLOAD_BYTES = 1,  /**< Variable-length / zero-copy bytes topic (BytesTopic) */
+  UMX_PAYLOAD_OBJECT = 2, /**< Process-local non-trivial C++ object topic (Topic<T>) */
 } umx_payload_kind_t;
 
 typedef enum {
@@ -94,13 +83,18 @@ typedef enum {
   UMX_ENCODING_UMX_POD = 4,     /**< Built-in lightweight binary/TLV codec */
 } umx_encoding_t;
 
-enum {
-  UMX_FLAG_NONE = 0u,
-  UMX_FLAG_KEYFRAME = (1u << 0),   /**< Keyframe / IDR frame for media streams */
-  UMX_FLAG_EOS = (1u << 1),        /**< End-of-stream marker */
-  UMX_FLAG_REMOTE = (1u << 2),     /**< Injected by cross-link bridge (anti-echo) */
-  UMX_FLAG_BIG_ENDIAN = (1u << 3), /**< Payload uses big-endian byte order */
-};
+typedef void (*umx_init_fn_t)(void *dst);
+
+typedef struct umx_topic_meta_s {
+  const char *name;
+  uint32_t type_hash;
+  uint32_t payload_size;  /**< sizeof(T) for fixed/object; 0 for unbounded bytes */
+  uint32_t depth;         /**< queue depth for fixed/object; arena_bytes for bytes */
+  uint16_t payload_align; /**< alignof(T) for fixed/object; payload align for bytes */
+  uint8_t payload_kind;   /**< umx_payload_kind_t */
+  uint8_t flags;          /**< UMX_BACKPRESSURE / UMX_LOSSLESS (+ internal static bit) */
+  umx_init_fn_t init_fn;  /**< Optional lazy initializer callback (NULL = no init value) */
+} umx_topic_meta_t;
 
 // ============================================================================
 // Pluggable Silent-by-Default Diagnostic Log Hook (Zero printf in library)
@@ -136,22 +130,6 @@ bool ValidateTopicName(const char *topic) noexcept;
 /// Validate a domain identifier ([A-Za-z0-9_-], length in [1, kMaxDomainLength]).
 bool ValidateDomainName(const char *domain) noexcept;
 
-enum class Scope : uint8_t {
-  kProcess = UMX_SCOPE_PROCESS,
-  kExportable = UMX_SCOPE_EXPORTABLE,
-};
-
-enum class TopicMode : uint8_t {
-  kBroadcast = UMX_TOPIC_BROADCAST,
-  kStream = UMX_TOPIC_STREAM,
-  kQueue = UMX_TOPIC_QUEUE,
-};
-
-enum class OverflowMode : uint8_t {
-  kOverwrite = UMX_OVERFLOW_OVERWRITE,
-  kBackpressure = UMX_OVERFLOW_BACKPRESSURE,
-};
-
 enum class History : uint8_t {
   kDefault = UMX_HISTORY_DEFAULT,
   kNone = UMX_HISTORY_NONE,
@@ -162,6 +140,7 @@ enum class History : uint8_t {
 enum class PayloadKind : uint8_t {
   kFixed = UMX_PAYLOAD_FIXED,
   kBytes = UMX_PAYLOAD_BYTES,
+  kObject = UMX_PAYLOAD_OBJECT,
 };
 
 enum class Encoding : uint8_t {
@@ -172,29 +151,23 @@ enum class Encoding : uint8_t {
   kUmxPod = UMX_ENCODING_UMX_POD,
 };
 
-inline constexpr History ResolveTopicHistory(TopicMode mode,
+inline constexpr History ResolveTopicHistory(uint32_t topic_flags,
                                              History hist) noexcept {
   return (hist != History::kDefault)
              ? hist
-             : ((mode == TopicMode::kQueue) ? History::kAll : History::kLatest);
+             : (((topic_flags & UMX_LOSSLESS) != 0u) ? History::kAll
+                                                     : History::kLatest);
 }
 
-/// Subscriber-side slow-reader overflow policy, initial history, and competing group config.
+/// Subscriber-side overflow backpressure toggle and initial history selection.
 struct SubscribeOptions {
-  OverflowMode overflow{OverflowMode::kOverwrite};
+  bool backpressure{false}; /**< true = block overwrites; false = overwrite slow reader */
   History history{History::kDefault};
-  uint32_t group_id{0u}; /**< 0 = independent subscriber; != 0 = competing group */
 };
 
-/// Metadata envelope delivered alongside samples.
-/// When a topic uses the default 0B bare payload (`enable_meta == false`),
-/// `payload_len` is populated and timestamp/source/flag fields read as 0.
+/// Sample metadata delivered alongside received payloads.
 struct SampleMeta {
-  uint64_t published_ns{0};
-  uint64_t stamp_ns{0};
-  uint32_t source_id{0};
   uint32_t payload_len{0};
-  uint16_t flags{0};
 };
 
 /// Compile-time guard verifying a cross-system POD struct has standard layout,
@@ -208,6 +181,9 @@ struct SampleMeta {
                 #Type " wire size mismatch (check implicit struct padding)")
 
 namespace detail {
+constexpr uint8_t kTopicMetaStaticFlag = UMX_DETAIL_META_STATIC_FLAG;
+constexpr uint32_t kPublicTopicFlagMask = UMX_BACKPRESSURE | UMX_LOSSLESS;
+
 void Log(umx_log_level_t level, const char *msg) noexcept;
 }  // namespace detail
 

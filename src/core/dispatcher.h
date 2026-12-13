@@ -17,8 +17,8 @@
 
 #include <atomic>
 
-#include <umx/detail/channel_header.h>
-#include <umx/detail/notify_ring.h>
+#include "core/channel_header.h"
+#include "core/notify_ring.h"
 #include <umx/types.h>
 #include <umx/waker.h>
 #include <umx_pal/pal.h>
@@ -203,6 +203,28 @@ void NotifyHotHeader(ChannelHotHeader *hot) noexcept;
 
 /// Unbind a ChannelHotHeader from its NotifyHub slot on channel teardown.
 void UnbindHotHeader(ChannelHotHeader *hot) noexcept;
+
+enum WakerAdapterKind : uint8_t {
+  kWakerCallback = 0u,
+  kWakerWakeEvent = 1u,
+  kWakerPosixEventfd = 2u,
+  kWakerPosixSem = 3u,
+  kWakerRtx5Sem = 4u,
+  kWakerRtx5Evflags = 5u,
+  kWakerZephyrSem = 6u,
+  kWakerZephyrPoll = 7u,
+};
+
+inline umx_waker_t MakeDirectWakeEventWaker(pal::WakeEvent *ev,
+                                            void *sub_token = nullptr) noexcept {
+  umx_waker_t w{};
+  w.priv_on_ready_ = nullptr;
+  w.priv_ctx_ = ev;
+  w.priv_sub_token_ = sub_token;
+  w.priv_extra_ = 0u;
+  w.priv_kind_ = kWakerWakeEvent;
+  return w;
+}
 
 /// Test-only fault injection for dispatcher thread start failures (Plan A).
 void SetDispatcherStartFailCountForTest(uint32_t fail_count) noexcept;

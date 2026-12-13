@@ -1,4 +1,4 @@
-#include <umx/detail/dispatcher.h>
+#include "core/dispatcher.h"
 
 #include <new>
 #include <stdlib.h>
@@ -311,12 +311,12 @@ bool NotifyHub::IsOnDispatcherThread() const noexcept {
 void NotifyHub::InvokeDirectAdapter(uint8_t kind, void *target,
                                     uint32_t extra) noexcept {
   switch (kind) {
-    case UMX_WAKER_ADAPTER_WAKE_EVENT:
+    case kWakerWakeEvent:
       if (target) {
         static_cast<pal::WakeEvent *>(target)->Signal();
       }
       break;
-    case UMX_WAKER_ADAPTER_POSIX_EVENTFD: {
+    case kWakerPosixEventfd: {
 #if defined(__linux__)
       const uint64_t one = 1u;
       const ssize_t wr = ::write(static_cast<int>(extra), &one, sizeof(one));
@@ -326,35 +326,35 @@ void NotifyHub::InvokeDirectAdapter(uint8_t kind, void *target,
 #endif
       break;
     }
-    case UMX_WAKER_ADAPTER_POSIX_SEM:
+    case kWakerPosixSem:
 #if !defined(__APPLE__) && !(defined(UMX_PAL_RTX5) && UMX_PAL_RTX5)
       if (target) {
         (void)sem_post(static_cast<sem_t *>(target));
       }
 #endif
       break;
-    case UMX_WAKER_ADAPTER_RTX5_SEM:
+    case kWakerRtx5Sem:
 #if defined(UMX_PAL_RTX5) && UMX_PAL_RTX5
       if (target) {
         (void)osSemaphoreRelease(static_cast<osSemaphoreId_t>(target));
       }
 #endif
       break;
-    case UMX_WAKER_ADAPTER_RTX5_EVFLAGS:
+    case kWakerRtx5Evflags:
 #if defined(UMX_PAL_RTX5) && UMX_PAL_RTX5
       if (target) {
         (void)osEventFlagsSet(static_cast<osEventFlagsId_t>(target), extra);
       }
 #endif
       break;
-    case UMX_WAKER_ADAPTER_ZEPHYR_SEM:
+    case kWakerZephyrSem:
 #if defined(__ZEPHYR__)
       if (target) {
         k_sem_give(static_cast<struct k_sem *>(target));
       }
 #endif
       break;
-    case UMX_WAKER_ADAPTER_ZEPHYR_POLL:
+    case kWakerZephyrPoll:
 #if defined(__ZEPHYR__)
       if (target) {
         (void)k_poll_signal_raise(static_cast<struct k_poll_signal *>(target),
@@ -517,12 +517,14 @@ void NotifyHub::HandleStartFailureLocked() noexcept {
     const uint32_t idx = (ctrl_head_ + i) % kCtrlRingCap;
     WatcherNode *n = ctrl_ring_[idx].node;
     if (n && n->wake_on_add) {
-      if (n->waker.adapter_kind == UMX_WAKER_ADAPTER_CALLBACK) {
-        if (n->waker.on_ready) {
-          n->waker.on_ready(n->waker.ctx, n->waker.sub_token);
+      if (n->waker.priv_kind_ == kWakerCallback) {
+        if (n->waker.priv_on_ready_) {
+          n->waker.priv_on_ready_(n->waker.priv_ctx_,
+                                  n->waker.priv_sub_token_);
         }
       } else {
-        InvokeDirectAdapter(n->waker.adapter_kind, n->waker.ctx, n->waker.extra);
+        InvokeDirectAdapter(n->waker.priv_kind_, n->waker.priv_ctx_,
+                            n->waker.priv_extra_);
       }
     }
   }
@@ -706,16 +708,16 @@ umx_err NotifyHub::RegisterWatcher(ChannelHotHeader *hot, WatcherNode *node,
   if (!hot || !node || node->registered) {
     return UMX_ERR_INVALID;
   }
-  if (waker.adapter_kind == UMX_WAKER_ADAPTER_CALLBACK) {
-    if (!waker.on_ready) {
+  if (waker.priv_kind_ == kWakerCallback) {
+    if (!waker.priv_on_ready_) {
       return UMX_ERR_INVALID;
     }
   } else {
-    if (waker.adapter_kind == UMX_WAKER_ADAPTER_POSIX_EVENTFD) {
-      if (static_cast<int>(waker.extra) < 0) {
+    if (waker.priv_kind_ == kWakerPosixEventfd) {
+      if (static_cast<int>(waker.priv_extra_) < 0) {
         return UMX_ERR_INVALID;
       }
-    } else if (!waker.ctx) {
+    } else if (!waker.priv_ctx_) {
       return UMX_ERR_INVALID;
     }
   }
@@ -738,12 +740,12 @@ umx_err NotifyHub::RegisterWatcher(ChannelHotHeader *hot, WatcherNode *node,
   }
 
   // Try vetted single-slot direct fast path first.
-  if (waker.adapter_kind != UMX_WAKER_ADAPTER_CALLBACK) {
+  if (waker.priv_kind_ != kWakerCallback) {
     pal::LockGuard<pal::Mutex> dlk(direct_mu_);
     if (slot->direct_state.load(std::memory_order_acquire) == 0u) {
-      slot->direct_kind = waker.adapter_kind;
-      slot->direct_target = waker.ctx;
-      slot->direct_extra = waker.extra;
+      slot->direct_kind = waker.priv_kind_;
+      slot->direct_target = waker.priv_ctx_;
+      slot->direct_extra = waker.priv_extra_;
       slot->direct_state.store(1u, std::memory_order_release);
       hot->notify_flags.fetch_or(ChannelHotHeader::kFlagHasDirect,
                                  std::memory_order_seq_cst);
@@ -962,13 +964,14 @@ void NotifyHub::DrainControlQueue() noexcept {
       const uint32_t cur_ep =
           slot->dispatch_epoch.load(std::memory_order_acquire);
       if (n->wake_on_add || cur_ep != cmd.epoch_snap) {
-        if (n->waker.adapter_kind == UMX_WAKER_ADAPTER_CALLBACK) {
-          if (n->waker.on_ready) {
-            n->waker.on_ready(n->waker.ctx, n->waker.sub_token);
+        if (n->waker.priv_kind_ == kWakerCallback) {
+          if (n->waker.priv_on_ready_) {
+            n->waker.priv_on_ready_(n->waker.priv_ctx_,
+                                    n->waker.priv_sub_token_);
           }
         } else {
-          InvokeDirectAdapter(n->waker.adapter_kind, n->waker.ctx,
-                              n->waker.extra);
+          InvokeDirectAdapter(n->waker.priv_kind_, n->waker.priv_ctx_,
+                              n->waker.priv_extra_);
         }
       }
     } else if (cmd.kind == ControlCmd::kRemove) {
@@ -1007,12 +1010,13 @@ void NotifyHub::DispatchTopic(uint32_t topic_id) noexcept {
   while (w != nullptr) {
     cur_iter_next_ = w->next;
     const umx_waker_t waker = w->waker;
-    if (waker.adapter_kind == UMX_WAKER_ADAPTER_CALLBACK) {
-      if (waker.on_ready) {
-        waker.on_ready(waker.ctx, waker.sub_token);
+    if (waker.priv_kind_ == kWakerCallback) {
+      if (waker.priv_on_ready_) {
+        waker.priv_on_ready_(waker.priv_ctx_, waker.priv_sub_token_);
       }
     } else {
-      InvokeDirectAdapter(waker.adapter_kind, waker.ctx, waker.extra);
+      InvokeDirectAdapter(waker.priv_kind_, waker.priv_ctx_,
+                          waker.priv_extra_);
     }
     w = cur_iter_next_;
     cur_iter_next_ = nullptr;

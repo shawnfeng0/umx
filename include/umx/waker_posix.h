@@ -15,11 +15,11 @@ extern "C" {
 
 static inline umx_waker_t umx_waker_eventfd(int efd) {
   umx_waker_t w;
-  w.on_ready = NULL;
-  w.ctx = NULL;
-  w.sub_token = NULL;
-  w.extra = (uint32_t)efd;
-  w.adapter_kind = (uint8_t)UMX_WAKER_ADAPTER_POSIX_EVENTFD;
+  w.priv_on_ready_ = NULL;
+  w.priv_ctx_ = NULL;
+  w.priv_sub_token_ = NULL;
+  w.priv_extra_ = (uint32_t)efd;
+  w.priv_kind_ = 2u;
   return w;
 }
 
@@ -37,11 +37,11 @@ extern "C" {
 
 static inline umx_waker_t umx_waker_posix_sem(sem_t *sem) {
   umx_waker_t w;
-  w.on_ready = NULL;
-  w.ctx = (void *)sem;
-  w.sub_token = NULL;
-  w.extra = 0u;
-  w.adapter_kind = (uint8_t)UMX_WAKER_ADAPTER_POSIX_SEM;
+  w.priv_on_ready_ = NULL;
+  w.priv_ctx_ = (void *)sem;
+  w.priv_sub_token_ = NULL;
+  w.priv_extra_ = 0u;
+  w.priv_kind_ = 3u;
   return w;
 }
 

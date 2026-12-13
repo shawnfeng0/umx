@@ -12,8 +12,34 @@
 
 #include <umx/types.h>
 
+#ifndef UMX_DISPATCHER_PRIORITY_DEFAULT
+#if defined(UMX_PAL_RTX5) && UMX_PAL_RTX5
+#define UMX_DISPATCHER_PRIORITY_DEFAULT 24 /* osPriorityNormal */
+#elif defined(UMX_PAL_FREERTOS) && UMX_PAL_FREERTOS
+#define UMX_DISPATCHER_PRIORITY_DEFAULT (configMAX_PRIORITIES / 2)
+#elif defined(__ZEPHYR__)
+#define UMX_DISPATCHER_PRIORITY_DEFAULT 5
+#elif defined(__NuttX__) || defined(UMX_RTOS_NUTTX)
+#define UMX_DISPATCHER_PRIORITY_DEFAULT 100
+#else
+#define UMX_DISPATCHER_PRIORITY_DEFAULT 0 /* explicit SCHED_OTHER */
+#endif
+#endif
+
+#ifndef UMX_DISPATCHER_STACK_BYTES_DEFAULT
+#if defined(UMX_PAL_RTX5) && UMX_PAL_RTX5
+#define UMX_DISPATCHER_STACK_BYTES_DEFAULT 2048u
+#elif defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
+    defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
+    defined(__ARM_ARCH_8M_MAIN__) || \
+    (defined(UMX_SINGLE_CORE_MCU) && UMX_SINGLE_CORE_MCU)
+#define UMX_DISPATCHER_STACK_BYTES_DEFAULT 1536u
+#else
+#define UMX_DISPATCHER_STACK_BYTES_DEFAULT 0u
+#endif
+#endif
+
 #ifdef __cplusplus
-#include <umx_pal/pal.h>
 extern "C" {
 #endif
 
@@ -39,23 +65,12 @@ typedef struct {
 
 typedef void (*umx_ready_fn)(void *ctx, void *sub_token);
 
-typedef enum {
-  UMX_WAKER_ADAPTER_CALLBACK = 0,      /**< General user callback (runs ONLY on dispatcher thread) */
-  UMX_WAKER_ADAPTER_WAKE_EVENT = 1,    /**< Internal umx::pal::WakeEvent* (ISR/publisher direct OK) */
-  UMX_WAKER_ADAPTER_POSIX_EVENTFD = 2, /**< Linux eventfd fd (ISR/publisher direct OK) */
-  UMX_WAKER_ADAPTER_POSIX_SEM = 3,     /**< POSIX sem_t* (ISR/publisher direct OK) */
-  UMX_WAKER_ADAPTER_RTX5_SEM = 4,      /**< Keil RTX5 osSemaphoreId_t (ISR/publisher direct OK) */
-  UMX_WAKER_ADAPTER_RTX5_EVFLAGS = 5,  /**< Keil RTX5 osEventFlagsId_t + flags (ISR/publisher direct OK) */
-  UMX_WAKER_ADAPTER_ZEPHYR_SEM = 6,    /**< Zephyr struct k_sem* (ISR/publisher direct OK) */
-  UMX_WAKER_ADAPTER_ZEPHYR_POLL = 7,   /**< Zephyr struct k_poll_signal* (ISR/publisher direct OK) */
-} umx_waker_adapter_kind_t;
-
 typedef struct {
-  umx_ready_fn on_ready;
-  void *ctx;
-  void *sub_token;
-  uint32_t extra;
-  uint8_t adapter_kind;
+  umx_ready_fn priv_on_ready_;
+  void *priv_ctx_;
+  void *priv_sub_token_;
+  uint32_t priv_extra_;
+  uint8_t priv_kind_;
 } umx_waker_t;
 
 /// Construct a user callback waker (always dispatched on dispatcher context,
@@ -63,11 +78,11 @@ typedef struct {
 static inline umx_waker_t umx_waker_callback(umx_ready_fn fn, void *ctx,
                                              void *sub_token) {
   umx_waker_t w;
-  w.on_ready = fn;
-  w.ctx = ctx;
-  w.sub_token = sub_token;
-  w.extra = 0u;
-  w.adapter_kind = (uint8_t)UMX_WAKER_ADAPTER_CALLBACK;
+  w.priv_on_ready_ = fn;
+  w.priv_ctx_ = ctx;
+  w.priv_sub_token_ = sub_token;
+  w.priv_extra_ = 0u;
+  w.priv_kind_ = 0u;
   return w;
 }
 
@@ -98,17 +113,6 @@ struct NotifyStats {
 inline umx_waker_t MakeCallbackWaker(umx_ready_fn fn, void *ctx,
                                      void *sub_token = nullptr) noexcept {
   return umx_waker_callback(fn, ctx, sub_token);
-}
-
-inline umx_waker_t MakeDirectWakeEventWaker(pal::WakeEvent *ev,
-                                            void *sub_token = nullptr) noexcept {
-  umx_waker_t w{};
-  w.on_ready = nullptr;
-  w.ctx = ev;
-  w.sub_token = sub_token;
-  w.extra = 0u;
-  w.adapter_kind = static_cast<uint8_t>(UMX_WAKER_ADAPTER_WAKE_EVENT);
-  return w;
 }
 
 }  // namespace umx

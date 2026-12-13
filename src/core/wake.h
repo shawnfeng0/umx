@@ -11,36 +11,40 @@
 
 #include <atomic>
 
-#include <umx/detail/channel_header.h>
+#include "core/channel_header.h"
 #include <umx/types.h>
 
 namespace umx {
+
+class WaitItem;
+
 namespace detail {
 
-constexpr size_t kMaxWaitAnyChannels = 128u;
+struct ChannelBacking;
+class SubscriberBase;
 
-struct WakeOptions {
-  uint32_t spin_iters{32u};
-  bool shared{false};
-};
+constexpr size_t kMaxWaitAnyChannels = 128u;
 
 struct WaitChannelItem {
   ChannelHotHeader *hot{nullptr};
   bool (*pred)(void *ctx){nullptr};
   void *ctx{nullptr};
-  bool shared{false};
 };
 
-/// Vyukov Eventcount fast-path notification.
-/// When `hot->waiters == 0`, performs ZERO atomic RMWs, ZERO cache-line writes,
-/// and ZERO syscalls. Otherwise increments `hot->bell` and wakes parked waiters.
-void NotifyChannel(ChannelHotHeader *hot, bool shared = false) noexcept;
+WaitChannelItem MakeWaitChannelItem(const SubscriberBase &sub) noexcept;
+WaitChannelItem MakeWaitChannelItem(const WaitItem &item) noexcept;
+ChannelHotHeader *GetHotHeader(const WaitItem &item) noexcept;
+void RetainChannelBacking(ChannelBacking *b) noexcept;
+ChannelBacking *RetainChannelBackingForWaitItem(const WaitItem &item) noexcept;
+void ReleaseChannelBacking(ChannelBacking *b) noexcept;
+
+/// Notification fast-path: zero atomic RMWs when no watchers or DirectSlot exist.
+void NotifyChannel(ChannelHotHeader *hot) noexcept;
 
 /// Wait until `pred(ctx)` returns true, `timeout_ns` expires, or interrupted by
 /// signal (`EINTR`) / `*cancel == true`.
 umx_err WaitChannelBell(ChannelHotHeader *hot, bool (*pred)(void *ctx),
                         void *ctx, int64_t timeout_ns,
-                        const WakeOptions &opts = WakeOptions{},
                         const std::atomic<bool> *cancel = nullptr) noexcept;
 
 /// Wait on up to `kMaxWaitAnyChannels` channels simultaneously on a single thread.

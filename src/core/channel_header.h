@@ -1,15 +1,11 @@
 /**
  * @file channel_header.h
- * Internal compact binary contract, wakeup hot header, and optional on-demand
- * 24-byte metadata envelope for UMX channels.
+ * Internal compact 16-byte wakeup hot header for UMX channels.
  *
  * Strict embedded & 32-bit MCU guarantees:
- *   - All fields use fixed-width integers (no size_t, long, or bool)
- *   - ChannelContractHeader is 24 bytes; ChannelHotHeader is 16 bytes
+ *   - ChannelHotHeader is exactly 16 bytes
  *   - All hot atomic fields are 32-bit std::atomic<uint32_t> so ARMv7-M
  *     (Cortex-M3/M4) and 32-bit RISC-V execute lock-free single instructions
- *   - CompactMetaHeader (24B) is stored ONLY when enable_meta == true or
- *     Scope::kExportable; default topics store 0 bytes of metadata.
  */
 
 #pragma once
@@ -24,40 +20,6 @@
 
 namespace umx {
 namespace detail {
-
-/// Optional 24-byte on-demand wire metadata header prepended to payloads ONLY
-/// when `enable_meta == true` or `Scope::kExportable`.
-struct alignas(8) CompactMetaHeader {
-  uint64_t published_ns;  // +0:  monotonic publish timestamp (used by Lifespan)
-  uint64_t stamp_ns;      // +8:  application / sensor timestamp
-  uint32_t source_id;     // +16: publisher Node source_id
-  uint16_t flags;         // +20: UMX_FLAG_* bitmask (KEYFRAME, EOS, REMOTE, ...)
-  uint16_t reserved;      // +22: explicit zero padding
-};
-
-static_assert(sizeof(CompactMetaHeader) == 24,
-              "CompactMetaHeader must be exactly 24 bytes");
-
-// ============================================================================
-// Compact Immutable Contract Header (24 bytes)
-// ============================================================================
-
-struct alignas(4) ChannelContractHeader {
-  uint32_t type_hash;       // +0:  wire type FNV-1a hash
-  uint32_t payload_size;    // +4:  fixed payload size (or max_payload_size for kBytes)
-  uint32_t payload_align;   // +8:  required payload alignment (power of 2)
-  uint32_t queue_depth;     // +12: logical queue depth (power of 2)
-  uint8_t payload_kind;     // +16: PayloadKind (kFixed / kBytes)
-  uint8_t topic_mode;       // +17: TopicMode (kBroadcast / kStream / kQueue)
-  uint8_t history;          // +18: resolved History (kNone / kLatest / kAll)
-  uint8_t scope;            // +19: Scope (kProcess / kExportable)
-  uint8_t encoding;         // +20: Encoding (used by umx_link wire framing)
-  uint8_t enable_meta;      // +21: 1 if CompactMetaHeader prepended, 0 if bare payload
-  uint16_t reserved;        // +22: explicit zero padding
-};
-
-static_assert(sizeof(ChannelContractHeader) == 24,
-              "ChannelContractHeader must be exactly 24 bytes");
 
 // ============================================================================
 // Compact Wakeup & Endpoint Hot Header (16 bytes, all 32-bit atomics)

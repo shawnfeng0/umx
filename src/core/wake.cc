@@ -1,10 +1,10 @@
-#include <umx/detail/wake.h>
+#include "core/wake.h"
 
 #include <climits>
 #include <cstdint>
 #include <new>
 
-#include <umx/detail/dispatcher.h>
+#include "core/dispatcher.h"
 #include <umx/waker.h>
 #include <umx_pal/pal.h>
 
@@ -117,7 +117,7 @@ struct MultiWatcherGuard {
 
 }  // namespace
 
-void NotifyChannel(ChannelHotHeader *hot, bool /*shared*/) noexcept {
+void NotifyChannel(ChannelHotHeader *hot) noexcept {
   if (!hot) {
     return;
   }
@@ -125,9 +125,8 @@ void NotifyChannel(ChannelHotHeader *hot, bool /*shared*/) noexcept {
 }
 
 umx_err WaitChannelBell(ChannelHotHeader *hot, bool (*pred)(void *ctx), void *ctx,
-                        int64_t timeout_ns, const WakeOptions &opts,
+                        int64_t timeout_ns,
                         const std::atomic<bool> *cancel) noexcept {
-  (void)opts;
   if (!hot || !pred) {
     return UMX_ERR_INVALID;
   }

@@ -14,8 +14,6 @@
 #include <type_traits>
 #include <utility>
 
-#include <umx/detail/channel_header.h>
-#include <umx/detail/wake.h>
 #include <umx/node.h>
 #include <umx/types.h>
 #include <umx_pal/pal.h>
@@ -29,13 +27,6 @@ struct EventHandle {
   explicit operator bool() const noexcept { return valid(); }
   bool operator==(const EventHandle &rhs) const noexcept { return id == rhs.id; }
   bool operator!=(const EventHandle &rhs) const noexcept { return id != rhs.id; }
-};
-
-struct GroupWatchOptions {
-  bool latest_only{false};                            ///< true => TryRecvLatest per member
-  SubscribeOptions sub_opts{};                        ///< Per-member SubscribeOptions
-  uint64_t poll_interval_ns{200ULL * pal::kNsPerMs};  ///< 0 => scan once at attach only
-  uint64_t max_age_ns{0u};                            ///< Optional Lifespan per member
 };
 
 namespace detail {
@@ -171,28 +162,37 @@ class Callback<Ret(Args...)> {
   bool is_heap_{false};
 };
 
-// SFINAE dispatch helpers supporting both 1-arg and 2-arg data callbacks.
-template <typename Fn, typename T>
-auto InvokeTypedCbImpl(Fn &fn, const T &msg, const SampleMeta &meta, int)
-    -> decltype(fn(msg, meta), void()) {
-  fn(msg, meta);
-}
-
-template <typename Fn, typename T>
-void InvokeTypedCbImpl(Fn &fn, const T &msg, const SampleMeta & /*meta*/,
-                       long) {
-  fn(msg);
-}
-
-template <typename Fn>
-auto InvokeBytesCbImpl(Fn &fn, BytesView &view, int)
-    -> decltype(fn(view, view.meta()), void()) {
-  fn(view, view.meta());
+// C++17 dispatch helpers supporting POD, non-trivial copyable, and move-only T.
+template <typename T, typename Fn>
+void DispatchTypedCb(Fn &fn, T &msg, const SampleMeta &meta) {
+  if constexpr (std::is_copy_constructible_v<T> &&
+                std::is_invocable_v<Fn &, const T &, const SampleMeta &>) {
+    fn(static_cast<const T &>(msg), meta);
+  } else if constexpr (std::is_copy_constructible_v<T> &&
+                       std::is_invocable_v<Fn &, const T &>) {
+    fn(static_cast<const T &>(msg));
+  } else if constexpr (std::is_invocable_v<Fn &, T &&, const SampleMeta &>) {
+    fn(static_cast<T &&>(msg), meta);
+  } else {
+    fn(static_cast<T &&>(msg));
+  }
 }
 
 template <typename Fn>
-void InvokeBytesCbImpl(Fn &fn, BytesView &view, long) {
-  fn(static_cast<BytesView &&>(view));
+void DispatchBytesCb(Fn &fn, BytesView &view) {
+  if constexpr (std::is_invocable_v<Fn &, BytesView &, const SampleMeta &>) {
+    fn(view, view.meta());
+  } else if constexpr (std::is_invocable_v<Fn &, const BytesView &,
+                                           const SampleMeta &>) {
+    fn(static_cast<const BytesView &>(view), view.meta());
+  } else if constexpr (std::is_invocable_v<Fn &, BytesView &&,
+                                           const SampleMeta &>) {
+    fn(static_cast<BytesView &&>(view), view.meta());
+  } else if constexpr (std::is_invocable_v<Fn &, BytesView &&>) {
+    fn(static_cast<BytesView &&>(view));
+  } else {
+    fn(view);
+  }
 }
 
 template <typename T, typename Fn>
@@ -202,14 +202,19 @@ struct TypedSubDispatch {
   bool latest_only;
 
   int operator()() {
-    T msg{};
+    alignas(T) uint8_t storage[sizeof(T)];
+    T *ptr = reinterpret_cast<T *>(storage);
     SampleMeta meta{};
-    const umx_err rc = latest_only ? sub->TryRecvLatest(&msg, &meta)
-                                   : sub->TryRecv(&msg, &meta);
+    const umx_err rc =
+        NodeAccess::TryRecvConstruct(*sub, ptr, &meta, latest_only);
     if (rc != UMX_OK) {
       return 0;
     }
-    InvokeTypedCbImpl(fn, msg, meta, 0);
+    struct Guard {
+      T *p;
+      ~Guard() noexcept { p->~T(); }
+    } guard{ptr};
+    DispatchTypedCb(fn, *ptr, meta);
     return latest_only ? 2 : 1;
   }
 };
@@ -227,7 +232,7 @@ struct BytesSubDispatch {
     if (rc != UMX_OK) {
       return 0;
     }
-    InvokeBytesCbImpl(fn, view, 0);
+    DispatchBytesCb(fn, view);
     return latest_only ? 2 : 1;
   }
 };
@@ -243,217 +248,6 @@ struct RawSubDispatch {
     }
     fn(*sub);
     return 2;  // Invoke once per tick; user controls consumption.
-  }
-};
-
-// SFINAE dispatch helpers for EventLoop::OnGroupData / OnGroupRawData.
-template <typename Fn, typename T>
-auto InvokeGroupTypedCbImpl(Fn &fn, const char *key, const T &msg,
-                            const SampleMeta &meta, int)
-    -> decltype(fn(key, msg, meta), void()) {
-  fn(key, msg, meta);
-}
-
-template <typename Fn, typename T>
-void InvokeGroupTypedCbImpl(Fn &fn, const char *key, const T &msg,
-                            const SampleMeta & /*meta*/, long) {
-  fn(key, msg);
-}
-
-template <typename Fn>
-auto InvokeGroupBytesCbImpl(Fn &fn, const char *key, BytesView &view, int)
-    -> decltype(fn(key, view, view.meta()), void()) {
-  fn(key, view, view.meta());
-}
-
-template <typename Fn>
-void InvokeGroupBytesCbImpl(Fn &fn, const char *key, BytesView &view, long) {
-  fn(key, static_cast<BytesView &&>(view));
-}
-
-template <typename Fn>
-auto InvokeGroupRawCbImpl(Fn &fn, const char * /*topic*/, RawSubscriber &sub,
-                          int) -> decltype(fn(sub.Info(), sub), void()) {
-  const TopicInfo info = sub.Info();
-  fn(info, sub);
-}
-
-template <typename Fn>
-void InvokeGroupRawCbImpl(Fn &fn, const char *topic, RawSubscriber &sub, long) {
-  fn(topic, sub);
-}
-
-template <typename Obj>
-void DestroyPalObject(void *p) {
-  pal::Delete(static_cast<Obj *>(p));
-}
-
-struct GroupMemberAttach {
-  void *owned_sub{nullptr};
-  void (*destroy_sub)(void *){nullptr};
-  WaitChannelItem wait_item{};
-  Callback<int()> dispatch{};
-};
-
-using GroupAttachCb = Callback<bool(const TopicInfo &, const char *,
-                                    const char *, GroupMemberAttach *)>;
-
-template <typename T, typename Fn>
-struct GroupTypedMemberDispatch {
-  Subscriber<T> *sub;
-  const char *key;
-  Fn *fn;
-  bool latest_only;
-
-  int operator()() {
-    T msg{};
-    SampleMeta meta{};
-    const umx_err rc = latest_only ? sub->TryRecvLatest(&msg, &meta)
-                                   : sub->TryRecv(&msg, &meta);
-    if (rc != UMX_OK) {
-      return 0;
-    }
-    InvokeGroupTypedCbImpl(*fn, key, msg, meta, 0);
-    return latest_only ? 2 : 1;
-  }
-};
-
-template <typename Fn>
-struct GroupBytesMemberDispatch {
-  RawSubscriber *sub;
-  const char *key;
-  Fn *fn;
-  bool latest_only;
-
-  int operator()() {
-    BytesView view;
-    const umx_err rc = latest_only ? sub->TryRecvLatestView(&view)
-                                   : sub->TryRecvView(&view);
-    if (rc != UMX_OK) {
-      return 0;
-    }
-    InvokeGroupBytesCbImpl(*fn, key, view, 0);
-    return latest_only ? 2 : 1;
-  }
-};
-
-template <typename Fn>
-struct GroupRawMemberDispatch {
-  RawSubscriber *sub;
-  const char *topic;
-  Fn *fn;
-
-  int operator()() {
-    if (!sub->HasData()) {
-      return 0;
-    }
-    InvokeGroupRawCbImpl(*fn, topic, *sub, 0);
-    return 2;
-  }
-};
-
-template <typename T, typename Fn>
-struct GroupTypedAttacher {
-  Node *node;
-  uint32_t expected_hash;
-  SubscribeOptions sub_opts;
-  bool latest_only;
-  uint64_t max_age_ns;
-  Fn *fn;
-
-  bool operator()(const TopicInfo &info, const char * /*full_topic*/,
-                  const char *key, GroupMemberAttach *out) const {
-    if (info.payload_kind != PayloadKind::kFixed ||
-        info.payload_size != sizeof(T)) {
-      return false;
-    }
-    if (expected_hash != 0u && info.type_hash != expected_hash) {
-      return false;
-    }
-    TopicConfig cfg{};
-    cfg.queue_depth = info.queue_depth;
-    cfg.mode = info.mode;
-    cfg.history = info.history;
-    cfg.scope = info.scope;
-    cfg.enable_meta = info.enable_meta;
-
-    Topic<T> concrete(info.topic, cfg,
-                      expected_hash != 0u ? expected_hash : info.type_hash);
-    Subscriber<T> sub = node->Subscribe(concrete, sub_opts);
-    if (!sub) return false;
-    if (max_age_ns > 0u) sub.SetMaxAgeNs(max_age_ns);
-
-    auto *owned = pal::New<Subscriber<T>>(static_cast<Subscriber<T> &&>(sub));
-    if (!owned) return false;
-
-    out->owned_sub = owned;
-    out->destroy_sub = &DestroyPalObject<Subscriber<T>>;
-    out->wait_item = owned->MakeWaitItem();
-    out->dispatch = Callback<int()>(
-        GroupTypedMemberDispatch<T, Fn>{owned, key, fn, latest_only});
-    return out->dispatch.valid();
-  }
-};
-
-template <typename Fn>
-struct GroupBytesAttacher {
-  Node *node;
-  uint32_t expected_hash;
-  SubscribeOptions sub_opts;
-  bool latest_only;
-  uint64_t max_age_ns;
-  Fn *fn;
-
-  bool operator()(const TopicInfo &info, const char * /*full_topic*/,
-                  const char *key, GroupMemberAttach *out) const {
-    if (info.payload_kind != PayloadKind::kBytes) {
-      return false;
-    }
-    if (expected_hash != 0u && info.type_hash != expected_hash) {
-      return false;
-    }
-    RawSubscriber sub = node->SubscribeRaw(info.topic, sub_opts);
-    if (!sub) return false;
-    if (max_age_ns > 0u) sub.SetMaxAgeNs(max_age_ns);
-
-    auto *owned = pal::New<RawSubscriber>(static_cast<RawSubscriber &&>(sub));
-    if (!owned) return false;
-
-    out->owned_sub = owned;
-    out->destroy_sub = &DestroyPalObject<RawSubscriber>;
-    out->wait_item = owned->MakeWaitItem();
-    out->dispatch = Callback<int()>(
-        GroupBytesMemberDispatch<Fn>{owned, key, fn, latest_only});
-    return out->dispatch.valid();
-  }
-};
-
-template <typename Fn>
-struct GroupRawAttacher {
-  Node *node;
-  SubscribeOptions sub_opts;
-  uint64_t max_age_ns;
-  bool exportable_only;
-  Fn *fn;
-
-  bool operator()(const TopicInfo &info, const char *full_topic,
-                  const char * /*key*/, GroupMemberAttach *out) const {
-    if (exportable_only && info.scope != Scope::kExportable) {
-      return false;
-    }
-    RawSubscriber sub = node->SubscribeRaw(info.topic, sub_opts);
-    if (!sub) return false;
-    if (max_age_ns > 0u) sub.SetMaxAgeNs(max_age_ns);
-
-    auto *owned = pal::New<RawSubscriber>(static_cast<RawSubscriber &&>(sub));
-    if (!owned) return false;
-
-    out->owned_sub = owned;
-    out->destroy_sub = &DestroyPalObject<RawSubscriber>;
-    out->wait_item = owned->MakeWaitItem();
-    out->dispatch =
-        Callback<int()>(GroupRawMemberDispatch<Fn>{owned, full_topic, fn});
-    return out->dispatch.valid();
   }
 };
 
@@ -484,7 +278,7 @@ class EventLoop {
     using Decayed = typename std::decay<Fn>::type;
     detail::Callback<int()> dispatch(detail::TypedSubDispatch<T, Decayed>{
         &sub, std::forward<Fn>(on_data), latest_only});
-    return AddWatcher(sub.MakeWaitItem(), std::move(dispatch), 0u,
+    return AddWatcher(WaitItem(sub), std::move(dispatch), 0u,
                       detail::Callback<void()>{});
   }
 
@@ -495,7 +289,7 @@ class EventLoop {
     using Decayed = typename std::decay<Fn>::type;
     detail::Callback<int()> dispatch(detail::BytesSubDispatch<Decayed>{
         &sub, std::forward<Fn>(on_data), latest_only});
-    return AddWatcher(sub.MakeWaitItem(), std::move(dispatch), 0u,
+    return AddWatcher(WaitItem(sub), std::move(dispatch), 0u,
                       detail::Callback<void()>{});
   }
 
@@ -505,7 +299,7 @@ class EventLoop {
     using Decayed = typename std::decay<Fn>::type;
     detail::Callback<int()> dispatch(
         detail::RawSubDispatch<Decayed>{&sub, std::forward<Fn>(on_data)});
-    return AddWatcher(sub.MakeWaitItem(), std::move(dispatch), 0u,
+    return AddWatcher(WaitItem(sub), std::move(dispatch), 0u,
                       detail::Callback<void()>{});
   }
 
@@ -520,7 +314,7 @@ class EventLoop {
     detail::Callback<int()> dispatch(detail::TypedSubDispatch<T, DecayedData>{
         &sub, std::forward<DataFn>(on_data), latest_only});
     detail::Callback<void()> timeout_cb(std::forward<TimeoutFn>(on_timeout));
-    return AddWatcher(sub.MakeWaitItem(), std::move(dispatch), deadline_ns,
+    return AddWatcher(WaitItem(sub), std::move(dispatch), deadline_ns,
                       std::move(timeout_cb));
   }
 
@@ -533,7 +327,7 @@ class EventLoop {
     detail::Callback<int()> dispatch(detail::BytesSubDispatch<DecayedData>{
         &sub, std::forward<DataFn>(on_data), latest_only});
     detail::Callback<void()> timeout_cb(std::forward<TimeoutFn>(on_timeout));
-    return AddWatcher(sub.MakeWaitItem(), std::move(dispatch), deadline_ns,
+    return AddWatcher(WaitItem(sub), std::move(dispatch), deadline_ns,
                       std::move(timeout_cb));
   }
 
@@ -546,7 +340,7 @@ class EventLoop {
     detail::Callback<int()> dispatch(detail::RawSubDispatch<DecayedData>{
         &sub, std::forward<DataFn>(on_data)});
     detail::Callback<void()> timeout_cb(std::forward<TimeoutFn>(on_timeout));
-    return AddWatcher(sub.MakeWaitItem(), std::move(dispatch), deadline_ns,
+    return AddWatcher(WaitItem(sub), std::move(dispatch), deadline_ns,
                       std::move(timeout_cb));
   }
 
@@ -557,56 +351,6 @@ class EventLoop {
     if (period_ns == 0u) return EventHandle{};
     detail::Callback<void()> cb(std::forward<Fn>(on_tick));
     return AddTimer(period_ns, std::move(cb));
-  }
-
-  // ---- 4. Dynamic Hot-Discovery Group Subscription: OnGroupData ----
-
-  template <typename T, typename Fn>
-  EventHandle OnGroupData(
-      Node &node, const TopicGroup<T> &group, Fn &&on_data,
-      const GroupWatchOptions &opts = GroupWatchOptions{}) noexcept {
-    if (!node.valid() || !group.prefix) return EventHandle{};
-    using Decayed = typename std::decay<Fn>::type;
-    auto *cb_storage = pal::New<Decayed>(std::forward<Fn>(on_data));
-    if (!cb_storage) return EventHandle{};
-    detail::GroupAttachCb attach(detail::GroupTypedAttacher<T, Decayed>{
-        &node, group.type_hash, opts.sub_opts, opts.latest_only,
-        opts.max_age_ns, cb_storage});
-    return AddGroup(&node, group.prefix, opts.poll_interval_ns,
-                    std::move(attach), cb_storage,
-                    &detail::DestroyPalObject<Decayed>);
-  }
-
-  template <typename Fn>
-  EventHandle OnGroupData(
-      Node &node, const BytesTopicGroup &group, Fn &&on_data,
-      const GroupWatchOptions &opts = GroupWatchOptions{}) noexcept {
-    if (!node.valid() || !group.prefix) return EventHandle{};
-    using Decayed = typename std::decay<Fn>::type;
-    auto *cb_storage = pal::New<Decayed>(std::forward<Fn>(on_data));
-    if (!cb_storage) return EventHandle{};
-    detail::GroupAttachCb attach(detail::GroupBytesAttacher<Decayed>{
-        &node, group.type_hash, opts.sub_opts, opts.latest_only,
-        opts.max_age_ns, cb_storage});
-    return AddGroup(&node, group.prefix, opts.poll_interval_ns,
-                    std::move(attach), cb_storage,
-                    &detail::DestroyPalObject<Decayed>);
-  }
-
-  template <typename Fn>
-  EventHandle OnGroupRawData(
-      Node &node, const char *prefix, Fn &&on_data,
-      const GroupWatchOptions &opts = GroupWatchOptions{},
-      bool exportable_only = false) noexcept {
-    if (!node.valid()) return EventHandle{};
-    using Decayed = typename std::decay<Fn>::type;
-    auto *cb_storage = pal::New<Decayed>(std::forward<Fn>(on_data));
-    if (!cb_storage) return EventHandle{};
-    detail::GroupAttachCb attach(detail::GroupRawAttacher<Decayed>{
-        &node, opts.sub_opts, opts.max_age_ns, exportable_only, cb_storage});
-    return AddGroup(&node, prefix ? prefix : "/", opts.poll_interval_ns,
-                    std::move(attach), cb_storage,
-                    &detail::DestroyPalObject<Decayed>);
   }
 
   bool Remove(EventHandle handle) noexcept;
@@ -623,26 +367,16 @@ class EventLoop {
  private:
   struct WatcherEntry;
   struct TimerEntry;
-  struct GroupMember;
-  struct GroupEntry;
 
   void SignalWakeup() noexcept;
-  EventHandle AddWatcher(const detail::WaitChannelItem &item,
+  EventHandle AddWatcher(const WaitItem &item,
                          detail::Callback<int()> &&dispatch,
                          uint64_t deadline_ns,
                          detail::Callback<void()> &&on_timeout) noexcept;
   EventHandle AddTimer(uint64_t period_ns,
                        detail::Callback<void()> &&on_tick) noexcept;
-  EventHandle AddGroup(Node *node, const char *prefix,
-                       uint64_t poll_interval_ns,
-                       detail::GroupAttachCb &&attach_cb, void *user_cb_ptr,
-                       void (*destroy_user_cb)(void *)) noexcept;
-  void ScanGroup(GroupEntry *group) noexcept;
-  void DestroyGroup(GroupEntry *group, bool already_removed_children) noexcept;
-  void CleanupPendingGroups() noexcept;
   void UnlinkWatcherLocked(WatcherEntry *target) noexcept;
   void UnlinkTimerLocked(TimerEntry *target) noexcept;
-  void UnlinkGroupLocked(GroupEntry *target) noexcept;
   size_t DispatchWatchers(uint32_t round_epoch) noexcept;
   size_t DispatchTimers(uint32_t round_epoch) noexcept;
 
@@ -658,19 +392,11 @@ class EventLoop {
   size_t watcher_count_{0u};
   WatcherEntry *watchers_head_{nullptr};
   TimerEntry *timers_head_{nullptr};
-  GroupEntry *groups_head_{nullptr};
 };
 
 // ============================================================================
 // AsyncDispatcher (Optional Explicit Single-Thread Background EventLoop)
 // ============================================================================
-
-struct AsyncDispatcherOptions {
-  size_t stack_bytes{0u};
-  void *stack_buf{nullptr};
-  int priority{0};
-  const char *name{nullptr};
-};
 
 class AsyncDispatcher {
  public:
@@ -682,8 +408,7 @@ class AsyncDispatcher {
   AsyncDispatcher &operator=(const AsyncDispatcher &) = delete;
   AsyncDispatcher &operator=(AsyncDispatcher &&) = delete;
 
-  umx_err Start(
-      const AsyncDispatcherOptions &opts = AsyncDispatcherOptions{}) noexcept;
+  umx_err Start(const DispatcherOptions &opts = DispatcherOptions{}) noexcept;
   void Stop() noexcept;
 
   bool running() const noexcept {
@@ -693,69 +418,19 @@ class AsyncDispatcher {
   EventLoop &loop() noexcept { return loop_; }
   const EventLoop &loop() const noexcept { return loop_; }
 
-  template <typename T, typename Fn>
-  EventHandle OnData(Subscriber<T> &sub, Fn &&on_data,
-                     bool latest_only = false) noexcept {
-    return loop_.OnData(sub, std::forward<Fn>(on_data), latest_only);
+  template <typename Sub, typename... Args>
+  EventHandle OnData(Sub &sub, Args &&...args) noexcept {
+    return loop_.OnData(sub, std::forward<Args>(args)...);
   }
 
-  template <typename Fn>
-  EventHandle OnData(BytesSubscriber &sub, Fn &&on_data,
-                     bool latest_only = false) noexcept {
-    return loop_.OnData(sub, std::forward<Fn>(on_data), latest_only);
-  }
-
-  template <typename Fn>
-  EventHandle OnData(RawSubscriber &sub, Fn &&on_data) noexcept {
-    return loop_.OnData(sub, std::forward<Fn>(on_data));
-  }
-
-  template <typename T, typename DataFn, typename TimeoutFn>
-  EventHandle OnDataWithDeadline(Subscriber<T> &sub, uint64_t deadline_ns,
-                                 DataFn &&on_data, TimeoutFn &&on_timeout,
-                                 bool latest_only = false) noexcept {
-    return loop_.OnDataWithDeadline(sub, deadline_ns,
-                                    std::forward<DataFn>(on_data),
-                                    std::forward<TimeoutFn>(on_timeout),
-                                    latest_only);
-  }
-
-  template <typename DataFn, typename TimeoutFn>
-  EventHandle OnDataWithDeadline(BytesSubscriber &sub, uint64_t deadline_ns,
-                                 DataFn &&on_data, TimeoutFn &&on_timeout,
-                                 bool latest_only = false) noexcept {
-    return loop_.OnDataWithDeadline(sub, deadline_ns,
-                                    std::forward<DataFn>(on_data),
-                                    std::forward<TimeoutFn>(on_timeout),
-                                    latest_only);
+  template <typename Sub, typename... Args>
+  EventHandle OnDataWithDeadline(Sub &sub, Args &&...args) noexcept {
+    return loop_.OnDataWithDeadline(sub, std::forward<Args>(args)...);
   }
 
   template <typename Fn>
   EventHandle AddPeriodic(uint64_t period_ns, Fn &&on_tick) noexcept {
     return loop_.AddPeriodic(period_ns, std::forward<Fn>(on_tick));
-  }
-
-  template <typename T, typename Fn>
-  EventHandle OnGroupData(
-      Node &node, const TopicGroup<T> &group, Fn &&on_data,
-      const GroupWatchOptions &opts = GroupWatchOptions{}) noexcept {
-    return loop_.OnGroupData(node, group, std::forward<Fn>(on_data), opts);
-  }
-
-  template <typename Fn>
-  EventHandle OnGroupData(
-      Node &node, const BytesTopicGroup &group, Fn &&on_data,
-      const GroupWatchOptions &opts = GroupWatchOptions{}) noexcept {
-    return loop_.OnGroupData(node, group, std::forward<Fn>(on_data), opts);
-  }
-
-  template <typename Fn>
-  EventHandle OnGroupRawData(
-      Node &node, const char *prefix, Fn &&on_data,
-      const GroupWatchOptions &opts = GroupWatchOptions{},
-      bool exportable_only = false) noexcept {
-    return loop_.OnGroupRawData(node, prefix, std::forward<Fn>(on_data), opts,
-                                exportable_only);
   }
 
   bool Remove(EventHandle handle) noexcept { return loop_.Remove(handle); }

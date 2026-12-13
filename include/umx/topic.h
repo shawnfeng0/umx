@@ -1,7 +1,7 @@
 /**
  * @file topic.h
- * Compile-time Topic<T>, TopicGroup<T>, BytesTopic, TopicConfig, BytesTopicConfig,
- * TypeHash<T>, and pluggable Codec<T> declarations for UMX (zero heap, zero RTTI).
+ * Unified Topic / TopicGroup / BytesTopic / TopicConfig definitions and
+ * pluggable Codec<T> declarations for UMX (zero heap, zero RTTI, C++17).
  */
 
 #pragma once
@@ -12,487 +12,386 @@
 
 #include <type_traits>
 
+#include <umx/detail/object_ops.h>
+#include <umx/topic_macros.h>
 #include <umx/type_traits.h>
 #include <umx/types.h>
 
 namespace umx {
 
 // ============================================================================
-// Compile-Time Deterministic TypeHash<T> (GCC & Clang Normalized + SFINAE)
-// ============================================================================
-
-namespace detail {
-
-constexpr uint32_t Fnv1aMixByte(uint32_t h, uint8_t b) noexcept {
-  return (h ^ static_cast<uint32_t>(b)) * 16777619u;
-}
-
-constexpr uint32_t Fnv1aMixU32(uint32_t h, uint32_t v) noexcept {
-  h = Fnv1aMixByte(h, static_cast<uint8_t>(v & 0xFFu));
-  h = Fnv1aMixByte(h, static_cast<uint8_t>((v >> 8u) & 0xFFu));
-  h = Fnv1aMixByte(h, static_cast<uint8_t>((v >> 16u) & 0xFFu));
-  h = Fnv1aMixByte(h, static_cast<uint8_t>((v >> 24u) & 0xFFu));
-  return h;
-}
-
-constexpr uint32_t Fnv1aMixStr(uint32_t h, const char *s, size_t len) noexcept {
-  for (size_t i = 0; i < len; ++i) {
-    h = Fnv1aMixByte(h, static_cast<uint8_t>(s[i]));
-  }
-  return h;
-}
-
-constexpr uint32_t Fnv1aMixCStr(uint32_t h, const char *s) noexcept {
-  if (!s) return h;
-  while (*s != '\0') {
-    h = Fnv1aMixByte(h, static_cast<uint8_t>(*s));
-    ++s;
-  }
-  return h;
-}
-
-template <typename T>
-constexpr const char *RawPrettyTypeName() noexcept {
-#if defined(__clang__) || defined(__GNUC__)
-  return __PRETTY_FUNCTION__;
-#else
-  return "";
-#endif
-}
-
-constexpr bool StartsWithAt(const char *s, size_t pos, size_t end,
-                            const char *prefix, size_t plen) noexcept {
-  if (pos + plen > end) return false;
-  for (size_t i = 0; i < plen; ++i) {
-    if (s[pos + i] != prefix[i]) return false;
-  }
-  return true;
-}
-
-constexpr uint32_t HashNormalizedPrettyName(uint32_t h,
-                                            const char *pretty) noexcept {
-  size_t len = 0u;
-  while (pretty[len] != '\0') {
-    ++len;
-  }
-  // Locate "T = " (common to both GCC "[with T = ...]" and Clang "[T = ...]").
-  size_t start = 0u;
-  bool found = false;
-  for (size_t i = 0; i + 4u <= len; ++i) {
-    if (pretty[i] == 'T' && pretty[i + 1] == ' ' && pretty[i + 2] == '=' &&
-        pretty[i + 3] == ' ') {
-      start = i + 4u;
-      found = true;
-      break;
-    }
-  }
-  if (!found) {
-    return Fnv1aMixStr(h, pretty, len);
-  }
-  size_t end = start;
-  while (end < len && pretty[end] != ']' && pretty[end] != ';') {
-    ++end;
-  }
-  while (start < end && pretty[start] == ' ') {
-    ++start;
-  }
-  while (end > start && pretty[end - 1] == ' ') {
-    --end;
-  }
-  if (StartsWithAt(pretty, start, end, "struct ", 7u)) {
-    start += 7u;
-  } else if (StartsWithAt(pretty, start, end, "class ", 6u)) {
-    start += 6u;
-  } else if (StartsWithAt(pretty, start, end, "enum ", 5u)) {
-    start += 5u;
-  }
-  return Fnv1aMixStr(h, pretty + start, end - start);
-}
-
-template <typename...>
-struct VoidT {
-  using type = void;
-};
-
-template <typename T, typename = void>
-struct SchemaVersionTraits {
-  static constexpr uint32_t value = 0u;
-};
-
-template <typename T>
-struct SchemaVersionTraits<
-    T, typename VoidT<decltype(T::kSchemaVersion)>::type> {
-  static constexpr uint32_t value = static_cast<uint32_t>(T::kSchemaVersion);
-};
-
-template <typename T, typename = void>
-struct CustomTypeNameTraits {
-  static constexpr uint32_t MixName(uint32_t h) noexcept {
-    return HashNormalizedPrettyName(h, RawPrettyTypeName<T>());
-  }
-};
-
-template <typename T>
-struct CustomTypeNameTraits<T, typename VoidT<decltype(T::kTypeName)>::type> {
-  static constexpr uint32_t MixName(uint32_t h) noexcept {
-    return Fnv1aMixCStr(h, T::kTypeName);
-  }
-};
-
-template <typename T>
-struct TypeHashEval {
-  static constexpr uint32_t Compute() noexcept {
-    uint32_t h = 2166136261u;
-    h = Fnv1aMixU32(h, static_cast<uint32_t>(sizeof(T)));
-    h = Fnv1aMixU32(h, static_cast<uint32_t>(alignof(T)));
-    h = Fnv1aMixU32(h, SchemaVersionTraits<T>::value);
-    h = CustomTypeNameTraits<T>::MixName(h);
-    return h == 0u ? 1u : h;
-  }
-  enum : uint32_t { kValue = Compute() };
-};
-
-}  // namespace detail
-
-/// Compute deterministic non-zero 32-bit wire type hash for POD struct `T`.
-/// Mixes sizeof(T), alignof(T), optional `T::kSchemaVersion`, and canonicalized
-/// type name (or optional `T::kTypeName`). Always evaluated at compile time.
-template <typename T>
-constexpr uint32_t TypeHash() noexcept {
-  return detail::TypeHashEval<T>::kValue;
-}
-
-// ============================================================================
-// TopicConfig & BytesTopicConfig (De-DDS-ified Channel Configurations)
+// Minimal Orthogonal Topic Configuration Aggregates
 // ============================================================================
 
 struct TopicConfig {
-  uint32_t queue_depth{8u};
-  TopicMode mode{TopicMode::kBroadcast};
-  History history{History::kDefault};
-  Scope scope{Scope::kProcess};
-  bool enable_meta{false};
+  uint32_t depth{0u};
+  uint32_t flags{0u}; /**< 0 = overwrite broadcast, UMX_BACKPRESSURE, or UMX_LOSSLESS */
 
-  /// 2-slot double-buffered latest-value channel (Rust `tokio::sync::watch` style).
-  static constexpr TopicConfig Watch() noexcept {
-    return TopicConfig{2u, TopicMode::kBroadcast, History::kLatest,
-                       Scope::kProcess, false};
-  }
-
-  /// Lock-free 0-spin overwrite broadcast ring (`SlotPubSubRingCore`).
-  static constexpr TopicConfig Broadcast(
-      uint32_t depth = 8u, History hist = History::kLatest) noexcept {
-    return TopicConfig{depth, TopicMode::kBroadcast, hist,
-                       Scope::kProcess, false};
-  }
-
-  /// Multi-cursor stream supporting mixed `kOverwrite`/`kBackpressure` & groups.
-  static constexpr TopicConfig Stream(
-      uint32_t depth = 8u, History hist = History::kLatest) noexcept {
-    return TopicConfig{depth, TopicMode::kStream, hist,
-                       Scope::kProcess, false};
-  }
-
-  /// Strict lossless bounded queue with 0-subscriber retention & backpressure.
-  static constexpr TopicConfig Queue(uint32_t depth = 8u) noexcept {
-    return TopicConfig{depth, TopicMode::kQueue, History::kAll,
-                       Scope::kProcess, false};
+  constexpr bool valid() const noexcept {
+    return depth >= 1u &&
+           (flags == 0u || flags == UMX_BACKPRESSURE || flags == UMX_LOSSLESS);
   }
 };
 
 struct BytesTopicConfig {
-  size_t arena_bytes{65536u};
-  uint32_t payload_align{64u};
-  uint32_t max_payload_size{0u};
-  TopicMode mode{TopicMode::kBroadcast};
-  History history{History::kDefault};
-  Scope scope{Scope::kProcess};
-  bool enable_meta{false};
+  size_t arena_bytes{0u};
+  uint32_t flags{0u}; /**< 0 = overwrite broadcast, UMX_BACKPRESSURE, or UMX_LOSSLESS */
+  uint32_t align{8u}; /**< Default payload alignment (8 B; power of 2 in [1, 4096]) */
 
-  static constexpr BytesTopicConfig Broadcast(
-      size_t arena = 65536u, uint32_t align = 64u,
-      History hist = History::kLatest) noexcept {
-    return BytesTopicConfig{arena, align, 0u, TopicMode::kBroadcast, hist,
-                            Scope::kProcess, false};
+  constexpr bool is_pow2_align() const noexcept {
+    return align >= 1u && align <= 4096u && (align & (align - 1u)) == 0u;
   }
 
-  static constexpr BytesTopicConfig Stream(
-      size_t arena = 65536u, uint32_t align = 64u,
-      History hist = History::kLatest) noexcept {
-    return BytesTopicConfig{arena, align, 0u, TopicMode::kStream, hist,
-                            Scope::kProcess, false};
-  }
-
-  static constexpr BytesTopicConfig Queue(
-      size_t arena = 65536u, uint32_t align = 64u) noexcept {
-    return BytesTopicConfig{arena, align, 0u, TopicMode::kQueue,
-                            History::kAll, Scope::kProcess, false};
+  constexpr bool valid() const noexcept {
+    return arena_bytes > 0u && arena_bytes <= (1u << 29u) &&
+           (flags == 0u || flags == UMX_BACKPRESSURE || flags == UMX_LOSSLESS) &&
+           is_pow2_align();
   }
 };
 
 // ============================================================================
-// Stack-Allocated TopicPath (Zero Heap Allocation for TopicGroup::operator[])
+// Bounded Topic Path Helpers (Zero Heap)
 // ============================================================================
 
 struct TopicPath {
   char buf[kMaxTopicLength + 1u]{};
-  bool ok{false};
 
   const char *c_str() const noexcept { return buf; }
-  bool valid() const noexcept { return ok; }
-
-  static TopicPath MakeFromIndex(const char *prefix, uint32_t index) noexcept {
-    TopicPath out{};
-    if (!prefix) return out;
-    size_t plen = ::strlen(prefix);
-    while (plen > 1u && prefix[plen - 1u] == '/') {
-      --plen;
-    }
-    char num_rev[16];
-    size_t nlen = 0u;
-    uint32_t v = index;
-    do {
-      num_rev[nlen++] = static_cast<char>('0' + (v % 10u));
-      v /= 10u;
-    } while (v != 0u);
-
-    const size_t total = plen + 1u + nlen;
-    if (total > kMaxTopicLength) {
-      return out;
-    }
-    ::memcpy(out.buf, prefix, plen);
-    out.buf[plen] = '/';
-    for (size_t i = 0; i < nlen; ++i) {
-      out.buf[plen + 1u + i] = num_rev[nlen - 1u - i];
-    }
-    out.buf[total] = '\0';
-    out.ok = ValidateTopicName(out.buf);
-    return out;
-  }
-
-  static TopicPath MakeFromKey(const char *prefix, const char *key) noexcept {
-    TopicPath out{};
-    if (!prefix || !key || key[0] == '\0') return out;
-    size_t plen = ::strlen(prefix);
-    while (plen > 1u && prefix[plen - 1u] == '/') {
-      --plen;
-    }
-    const size_t klen = ::strlen(key);
-    const size_t total = plen + 1u + klen;
-    if (total > kMaxTopicLength) {
-      return out;
-    }
-    ::memcpy(out.buf, prefix, plen);
-    out.buf[plen] = '/';
-    ::memcpy(out.buf + plen + 1u, key, klen);
-    out.buf[total] = '\0';
-    out.ok = ValidateTopicName(out.buf);
-    return out;
-  }
-};
-
-// ============================================================================
-// Typed Fixed-Size Topic<T> & TopicGroup<T>
-// ============================================================================
-
-template <typename T>
-struct Topic {
-  static_assert(
-      IsWireSafePod<T>::value,
-      "umx::Topic<T> requires wire-safe POD struct T without pointers or "
-      "function pointers (use <umx/codec_stl.h> for serializable non-trivial "
-      "types, or <umx/local_channel.h> for process-local non-serializable "
-      "objects)");
-
-  using MessageType = T;
-
-  const char *path;
-  TopicConfig config;
-  uint32_t type_hash;
-
-  constexpr explicit Topic(const char *p, TopicConfig cfg = TopicConfig{},
-                           uint32_t hash = TypeHash<T>()) noexcept
-      : path(p), config(cfg), type_hash(hash) {}
-};
-
-/// Stack-bound concrete sub-topic produced by `TopicGroup<T>::operator[]`.
-/// Inherits from `Topic<T>` so all `const Topic<T>&` APIs accept `group[i]`
-/// directly via standard C++ template deduction with zero overload duplication.
-template <typename T>
-struct BoundTopic : Topic<T> {
-  TopicPath path_buf;
-
-  BoundTopic(const TopicPath &p, const TopicConfig &cfg,
-             uint32_t hash) noexcept
-      : Topic<T>(nullptr, cfg, hash), path_buf(p) {
-    this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
-  }
-
-  BoundTopic(const BoundTopic &other) noexcept
-      : Topic<T>(nullptr, other.config, other.type_hash),
-        path_buf(other.path_buf) {
-    this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
-  }
-
-  BoundTopic &operator=(const BoundTopic &other) noexcept {
-    if (this != &other) {
-      this->config = other.config;
-      this->type_hash = other.type_hash;
-      path_buf = other.path_buf;
-      this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
-    }
-    return *this;
-  }
-
-  const char *c_str() const noexcept { return path_buf.c_str(); }
-  bool valid() const noexcept { return path_buf.valid(); }
+  operator const char *() const noexcept { return buf; }
+  bool empty() const noexcept { return buf[0] == '\0'; }
+  bool valid() const noexcept { return ValidateTopicName(buf); }
 };
 
 namespace detail {
 
-template <typename Int,
-          typename std::enable_if<std::is_signed<Int>::value, int>::type = 0>
-inline bool ToTopicIndex(Int v, uint32_t *out) noexcept {
-  if (v < 0) return false;
-  const uint64_t uv = static_cast<uint64_t>(v);
-  if (uv > UINT32_MAX) return false;
-  *out = static_cast<uint32_t>(uv);
-  return true;
+inline TopicPath FormatGroupSuffixPath(const char *prefix,
+                                       const char *suffix) noexcept {
+  TopicPath out{};
+  if (!prefix || !suffix || prefix[0] != '/' || suffix[0] == '\0') {
+    return out;
+  }
+  const size_t plen = ::strlen(prefix);
+  const size_t slen = ::strlen(suffix);
+  const bool need_sep = !(plen == 1u && prefix[0] == '/');
+  const size_t total = plen + (need_sep ? 1u : 0u) + slen;
+  if (total > kMaxTopicLength) {
+    return out;
+  }
+  for (size_t i = 0u; i < slen; ++i) {
+    if (suffix[i] == '/') {
+      return out;
+    }
+  }
+  ::memcpy(out.buf, prefix, plen);
+  size_t pos = plen;
+  if (need_sep) {
+    out.buf[pos++] = '/';
+  }
+  ::memcpy(out.buf + pos, suffix, slen);
+  out.buf[total] = '\0';
+  if (!ValidateTopicName(out.buf)) {
+    out.buf[0] = '\0';
+  }
+  return out;
 }
 
-template <typename Int,
-          typename std::enable_if<!std::is_signed<Int>::value, int>::type = 0>
-inline bool ToTopicIndex(Int v, uint32_t *out) noexcept {
-  const uint64_t uv = static_cast<uint64_t>(v);
-  if (uv > UINT32_MAX) return false;
-  *out = static_cast<uint32_t>(uv);
-  return true;
+inline TopicPath FormatGroupIndexPath(const char *prefix,
+                                      uint32_t index) noexcept {
+  char digits[16]{};
+  size_t n = 0u;
+  uint32_t v = index;
+  do {
+    digits[n++] = static_cast<char>('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0u);
+
+  char rev[16]{};
+  for (size_t i = 0u; i < n; ++i) {
+    rev[i] = digits[n - 1u - i];
+  }
+  rev[n] = '\0';
+  return FormatGroupSuffixPath(prefix, rev);
 }
 
 }  // namespace detail
 
+// ============================================================================
+// Unified Typed Topic<T> & Dynamic TopicGroup<T>
+// ============================================================================
+
+class Node;
+
+namespace detail {
+struct TopicAccess;
+}  // namespace detail
+
 template <typename T>
-struct TopicGroup {
-  static_assert(
-      IsWireSafePod<T>::value,
-      "umx::TopicGroup<T> requires wire-safe POD struct T without pointers or "
-      "function pointers");
+struct Topic {
+  static_assert(std::is_destructible<T>::value,
+                "umx::Topic<T> requires destructible T");
+
+ public:
+  using MessageType = T;
+
+  static constexpr bool kIsWirePod = IsWireSafePod<T>::value;
+  static constexpr PayloadKind kPayloadKind =
+      kIsWirePod ? PayloadKind::kFixed : PayloadKind::kObject;
+  static constexpr size_t kPayloadSize = sizeof(T);
+  static constexpr size_t kPayloadAlign = alignof(T);
+  static constexpr uint32_t kDefaultTypeHash = TypeHash<T>();
+
+  constexpr Topic(const char *p, TopicConfig cfg,
+                  uint32_t hash = kDefaultTypeHash) noexcept
+      : static_meta_(nullptr), path_(p), config_(cfg), type_hash_(hash) {}
+
+  const char *name() const noexcept {
+    return static_meta_ ? static_meta_->name : path_;
+  }
+
+  TopicConfig effective_config() const noexcept {
+    if (static_meta_) {
+      return TopicConfig{
+          static_meta_->depth,
+          static_cast<uint32_t>(static_meta_->flags) &
+              detail::kPublicTopicFlagMask};
+    }
+    return config_;
+  }
+
+  uint32_t effective_type_hash() const noexcept {
+    return static_meta_ ? static_meta_->type_hash : type_hash_;
+  }
+
+  constexpr Topic<T> WithTypeHash(uint32_t custom_hash) const noexcept {
+    return static_meta_
+               ? Topic<T>(static_meta_)
+               : Topic<T>(path_, config_, custom_hash);
+  }
+
+ private:
+  friend class Node;
+  friend struct detail::TopicAccess;
+  friend struct detail::StaticTopicSelector<T>;
+
+  constexpr explicit Topic(const umx_topic_meta_t *meta) noexcept
+      : static_meta_(meta),
+        path_(nullptr),
+        config_{},
+        type_hash_(kDefaultTypeHash) {}
+
+  umx_init_fn_t init_fn() const noexcept {
+    return static_meta_ ? static_meta_->init_fn : nullptr;
+  }
+
+  const umx_topic_meta_t *static_meta_{nullptr};
+  const char *path_{nullptr};
+  TopicConfig config_{};
+  uint32_t type_hash_{kDefaultTypeHash};
+};
+
+template <typename T>
+struct BoundTopic {
+  static_assert(std::is_destructible<T>::value,
+                "umx::BoundTopic<T> requires destructible T");
 
   using MessageType = T;
 
-  const char *prefix;
-  TopicConfig config;
-  uint32_t type_hash;
+  static constexpr bool kIsWirePod = IsWireSafePod<T>::value;
+  static constexpr PayloadKind kPayloadKind =
+      kIsWirePod ? PayloadKind::kFixed : PayloadKind::kObject;
+  static constexpr size_t kPayloadSize = sizeof(T);
+  static constexpr size_t kPayloadAlign = alignof(T);
 
-  constexpr explicit TopicGroup(const char *pfx,
-                                TopicConfig cfg = TopicConfig{},
-                                uint32_t hash = TypeHash<T>()) noexcept
+  TopicPath path{};
+  TopicConfig config{};
+  uint32_t type_hash{TypeHash<T>()};
+
+  const char *c_str() const noexcept { return path.c_str(); }
+  const char *name() const noexcept { return path.c_str(); }
+  bool valid() const noexcept { return path.valid() && config.valid(); }
+
+  operator Topic<T>() const noexcept {
+    return Topic<T>(path.c_str(), config, type_hash);
+  }
+};
+
+template <typename T>
+struct TopicGroup {
+  static_assert(std::is_destructible<T>::value,
+                "umx::TopicGroup<T> requires destructible T");
+
+  using MessageType = T;
+
+  static constexpr bool kIsWirePod = IsWireSafePod<T>::value;
+  static constexpr PayloadKind kPayloadKind =
+      kIsWirePod ? PayloadKind::kFixed : PayloadKind::kObject;
+  static constexpr size_t kPayloadSize = sizeof(T);
+  static constexpr size_t kPayloadAlign = alignof(T);
+  static constexpr uint32_t kDefaultTypeHash = TypeHash<T>();
+
+  const char *prefix{nullptr};
+  TopicConfig config{};
+  uint32_t type_hash{kDefaultTypeHash};
+
+  constexpr TopicGroup(const char *pfx, TopicConfig cfg,
+                       uint32_t hash = kDefaultTypeHash) noexcept
       : prefix(pfx), config(cfg), type_hash(hash) {}
 
-  template <typename Int,
-            typename std::enable_if<std::is_integral<Int>::value &&
-                                        !std::is_same<Int, bool>::value,
-                                    int>::type = 0>
-  BoundTopic<T> operator[](Int index) const noexcept {
-    uint32_t idx = 0u;
-    if (!detail::ToTopicIndex(index, &idx)) {
-      return BoundTopic<T>(TopicPath{}, config, type_hash);
-    }
-    return BoundTopic<T>(TopicPath::MakeFromIndex(prefix, idx), config,
-                         type_hash);
+  BoundTopic<T> operator[](uint32_t index) const noexcept {
+    return BoundTopic<T>{detail::FormatGroupIndexPath(prefix, index), config,
+                         type_hash};
   }
 
-  BoundTopic<T> operator[](const char *key) const noexcept {
-    return BoundTopic<T>(TopicPath::MakeFromKey(prefix, key), config,
-                         type_hash);
+  BoundTopic<T> operator[](int index) const noexcept {
+    return (*this)[index < 0 ? 0u : static_cast<uint32_t>(index)];
+  }
+
+  BoundTopic<T> operator[](const char *suffix) const noexcept {
+    return BoundTopic<T>{detail::FormatGroupSuffixPath(prefix, suffix), config,
+                         type_hash};
   }
 };
 
 // ============================================================================
-// Variable-Length / Zero-Copy BytesTopic & BytesTopicGroup
+// Variable-Length Zero-Copy BytesTopic & BytesTopicGroup
 // ============================================================================
 
 struct BytesTopic {
-  const char *path;
-  BytesTopicConfig config;
-  uint32_t type_hash;
+ public:
+  constexpr BytesTopic(const char *p, BytesTopicConfig cfg,
+                       uint32_t hash = 0u) noexcept
+      : static_meta_(nullptr), path_(p), config_(cfg), type_hash_(hash) {}
 
-  constexpr explicit BytesTopic(
-      const char *p, BytesTopicConfig cfg = BytesTopicConfig{},
-      uint32_t hash = 0u) noexcept
-      : path(p), config(cfg), type_hash(hash) {}
+  const char *name() const noexcept {
+    return static_meta_ ? static_meta_->name : path_;
+  }
+
+  BytesTopicConfig effective_config() const noexcept {
+    if (static_meta_) {
+      return BytesTopicConfig{
+          static_meta_->depth,
+          static_cast<uint32_t>(static_meta_->flags) &
+              detail::kPublicTopicFlagMask,
+          static_meta_->payload_align != 0u ? static_meta_->payload_align : 8u};
+    }
+    return config_;
+  }
+
+  uint32_t effective_type_hash() const noexcept {
+    return static_meta_ ? static_meta_->type_hash : type_hash_;
+  }
+
+  constexpr BytesTopic WithTypeHash(uint32_t custom_hash) const noexcept {
+    return static_meta_ ? BytesTopic(static_meta_)
+                        : BytesTopic(path_, config_, custom_hash);
+  }
+
+ private:
+  friend class Node;
+  friend struct detail::TopicAccess;
+  friend struct detail::StaticTopicSelector<detail::BytesTopicTag>;
+
+  constexpr explicit BytesTopic(const umx_topic_meta_t *meta) noexcept
+      : static_meta_(meta), path_(nullptr), config_{}, type_hash_(0u) {}
+
+  const umx_topic_meta_t *static_meta_{nullptr};
+  const char *path_{nullptr};
+  BytesTopicConfig config_{};
+  uint32_t type_hash_{0u};
 };
 
-struct BoundBytesTopic : BytesTopic {
-  TopicPath path_buf;
+struct BoundBytesTopic {
+  TopicPath path{};
+  BytesTopicConfig config{};
+  uint32_t type_hash{0u};
 
-  BoundBytesTopic(const TopicPath &p, const BytesTopicConfig &cfg,
-                  uint32_t hash) noexcept
-      : BytesTopic(nullptr, cfg, hash), path_buf(p) {
-    this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
+  const char *c_str() const noexcept { return path.c_str(); }
+  const char *name() const noexcept { return path.c_str(); }
+  bool valid() const noexcept { return path.valid() && config.valid(); }
+
+  operator BytesTopic() const noexcept {
+    return BytesTopic(path.c_str(), config, type_hash);
   }
-
-  BoundBytesTopic(const BoundBytesTopic &other) noexcept
-      : BytesTopic(nullptr, other.config, other.type_hash),
-        path_buf(other.path_buf) {
-    this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
-  }
-
-  BoundBytesTopic &operator=(const BoundBytesTopic &other) noexcept {
-    if (this != &other) {
-      this->config = other.config;
-      this->type_hash = other.type_hash;
-      path_buf = other.path_buf;
-      this->path = path_buf.valid() ? path_buf.c_str() : nullptr;
-    }
-    return *this;
-  }
-
-  const char *c_str() const noexcept { return path_buf.c_str(); }
-  bool valid() const noexcept { return path_buf.valid(); }
 };
 
 struct BytesTopicGroup {
-  const char *prefix;
-  BytesTopicConfig config;
-  uint32_t type_hash;
+  const char *prefix{nullptr};
+  BytesTopicConfig config{};
+  uint32_t type_hash{0u};
 
-  constexpr explicit BytesTopicGroup(
-      const char *pfx, BytesTopicConfig cfg = BytesTopicConfig{},
-      uint32_t hash = 0u) noexcept
+  constexpr BytesTopicGroup(const char *pfx, BytesTopicConfig cfg,
+                            uint32_t hash = 0u) noexcept
       : prefix(pfx), config(cfg), type_hash(hash) {}
 
-  template <typename Int,
-            typename std::enable_if<std::is_integral<Int>::value &&
-                                        !std::is_same<Int, bool>::value,
-                                    int>::type = 0>
-  BoundBytesTopic operator[](Int index) const noexcept {
-    uint32_t idx = 0u;
-    if (!detail::ToTopicIndex(index, &idx)) {
-      return BoundBytesTopic(TopicPath{}, config, type_hash);
-    }
-    return BoundBytesTopic(TopicPath::MakeFromIndex(prefix, idx), config,
-                           type_hash);
+  BoundBytesTopic operator[](uint32_t index) const noexcept {
+    return BoundBytesTopic{detail::FormatGroupIndexPath(prefix, index),
+                           config, type_hash};
   }
 
-  BoundBytesTopic operator[](const char *key) const noexcept {
-    return BoundBytesTopic(TopicPath::MakeFromKey(prefix, key), config,
-                           type_hash);
+  BoundBytesTopic operator[](int index) const noexcept {
+    return (*this)[index < 0 ? 0u : static_cast<uint32_t>(index)];
+  }
+
+  BoundBytesTopic operator[](const char *suffix) const noexcept {
+    return BoundBytesTopic{detail::FormatGroupSuffixPath(prefix, suffix),
+                           config, type_hash};
   }
 };
 
 // ============================================================================
-// Pluggable Codec<T> Trait (Protobuf / Nanopb / FlatBuffers / MessagePack)
+// Static Macro Type Selector Bindings (Matches topic_macros.h)
+// ============================================================================
+
+namespace detail {
+
+struct TopicAccess {
+  template <typename T>
+  static constexpr const umx_topic_meta_t *StaticMeta(
+      const Topic<T> &t) noexcept {
+    return t.static_meta_;
+  }
+
+  static constexpr const umx_topic_meta_t *StaticMeta(
+      const BytesTopic &t) noexcept {
+    return t.static_meta_;
+  }
+
+  template <typename T>
+  static umx_init_fn_t InitFn(const Topic<T> &t) noexcept {
+    return t.init_fn();
+  }
+
+  static constexpr BytesTopic MakeBytesTopic(
+      const umx_topic_meta_t *m) noexcept {
+    return BytesTopic(m);
+  }
+};
+
+template <typename T>
+constexpr Topic<T> StaticTopicSelector<T>::Make(
+    const umx_topic_meta_t *m) noexcept {
+  return Topic<T>(m);
+}
+
+inline constexpr BytesTopic StaticTopicSelector<BytesTopicTag>::Make(
+    const umx_topic_meta_t *m) noexcept {
+  return BytesTopic(m);
+}
+
+}  // namespace detail
+
+// ============================================================================
+// Pluggable Codec<T> Trait (Protobuf / Nanopb / FlatBuffers / STL / UMX POD)
 // ============================================================================
 
 /// Specialize `umx::Codec<MyType>` for zero-extra-copy in-place encoding over
 /// `BytesPublisher::PublishEncoded<MyType>` and `BytesSubscriber::TryRecvDecoded<MyType>`.
-/// Required static members in user specialization:
-///   - static constexpr Encoding kEncoding = ...;
-///   - static constexpr uint32_t kTypeHash = ...;
-///   - static size_t MaxEncodedSize(const MyType &msg) noexcept;
-///   - static bool Encode(const MyType &msg, void *dst, size_t cap, uint32_t *out_len) noexcept;
-///   - static bool Decode(const void *src, size_t len, MyType *out_msg) noexcept;
+/// Required members:
+///   static constexpr Encoding kEncoding = ...;
+///   static constexpr uint32_t kTypeHash = ...;
+///   static size_t MaxEncodedSize(const T &msg) noexcept;
+///   static bool Encode(const T &msg, void *dst, size_t cap, uint32_t *out_len) noexcept;
+///   static bool Decode(const void *src, size_t len, T *out_msg) noexcept;
 template <typename T, typename Enable>
 struct Codec;
 

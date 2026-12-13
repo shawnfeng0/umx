@@ -16,22 +16,22 @@ extern "C" {
 
 static inline umx_waker_t umx_waker_rtx5_sem(osSemaphoreId_t sem) {
   umx_waker_t w;
-  w.on_ready = NULL;
-  w.ctx = (void *)sem;
-  w.sub_token = NULL;
-  w.extra = 0u;
-  w.adapter_kind = (uint8_t)UMX_WAKER_ADAPTER_RTX5_SEM;
+  w.priv_on_ready_ = NULL;
+  w.priv_ctx_ = (void *)sem;
+  w.priv_sub_token_ = NULL;
+  w.priv_extra_ = 0u;
+  w.priv_kind_ = 4u;
   return w;
 }
 
 static inline umx_waker_t umx_waker_rtx5_evflags(osEventFlagsId_t ef,
                                                  uint32_t flags) {
   umx_waker_t w;
-  w.on_ready = NULL;
-  w.ctx = (void *)ef;
-  w.sub_token = NULL;
-  w.extra = flags;
-  w.adapter_kind = (uint8_t)UMX_WAKER_ADAPTER_RTX5_EVFLAGS;
+  w.priv_on_ready_ = NULL;
+  w.priv_ctx_ = (void *)ef;
+  w.priv_sub_token_ = NULL;
+  w.priv_extra_ = flags;
+  w.priv_kind_ = 5u;
   return w;
 }
 
@@ -48,22 +48,22 @@ extern "C" {
 
 static inline umx_waker_t umx_waker_zephyr_sem(struct k_sem *sem) {
   umx_waker_t w;
-  w.on_ready = NULL;
-  w.ctx = (void *)sem;
-  w.sub_token = NULL;
-  w.extra = 0u;
-  w.adapter_kind = (uint8_t)UMX_WAKER_ADAPTER_ZEPHYR_SEM;
+  w.priv_on_ready_ = NULL;
+  w.priv_ctx_ = (void *)sem;
+  w.priv_sub_token_ = NULL;
+  w.priv_extra_ = 0u;
+  w.priv_kind_ = 6u;
   return w;
 }
 
 static inline umx_waker_t umx_waker_zephyr_poll_signal(
     struct k_poll_signal *sig, int result) {
   umx_waker_t w;
-  w.on_ready = NULL;
-  w.ctx = (void *)sig;
-  w.sub_token = NULL;
-  w.extra = (uint32_t)result;
-  w.adapter_kind = (uint8_t)UMX_WAKER_ADAPTER_ZEPHYR_POLL;
+  w.priv_on_ready_ = NULL;
+  w.priv_ctx_ = (void *)sig;
+  w.priv_sub_token_ = NULL;
+  w.priv_extra_ = (uint32_t)result;
+  w.priv_kind_ = 7u;
   return w;
 }
 

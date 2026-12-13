@@ -1,21 +1,65 @@
+/**
+ * @file node.cc
+ * Core UMX runtime: DomainContext, ProcessRegistry, lean 5-engine split
+ * ChannelBacking hierarchy, single-contiguous static/dynamic allocation,
+ * lazy UMX_INIT seeding, and unified lock-free Pub/Sub/Get implementations.
+ */
+
 #include <umx/node.h>
 
-#include <new>
 #include <stdlib.h>
 #include <string.h>
 
-#include "core/region.h"
+#include <algorithm>
+#include <atomic>
+#include <new>
+#include <type_traits>
 
+#include "core/channel_header.h"
+#include "core/dispatcher.h"
+#include "core/wake.h"
+#include <umx/detail/object_ops.h>
+#include <umx_pal/pal.h>
+
+#include <zeroring/core/config.h>
+#include <zeroring/core/frame_common.h>
 #include <zeroring/detail/mpmc_core.h>
 #include <zeroring/slot_pubsub_ring.h>
 
 namespace umx {
 
+using detail::LoanBase;
+using detail::PublisherBase;
+using detail::RawChannelConfig;
+using detail::SubscriberBase;
+
 namespace {
 
+// ============================================================================
+// Compile-Time / Constant Limits & Helpers
+// ============================================================================
+
+#if UMX_SINGLE_CORE_MCU
+constexpr uint32_t kDefaultEventRingCap = 64u;
 constexpr uint32_t kStaticMpmcReaderPoolCount = 4u;
+#else
+constexpr uint32_t kDefaultEventRingCap = 512u;
+constexpr uint32_t kStaticMpmcReaderPoolCount = 8u;
+#endif
 
-uint32_t RoundUpPow2U32(uint32_t v) noexcept {
+constexpr uint32_t kSnapNoActive = 0xFFFFFFFFu;
+constexpr uint32_t kSnapSeqValidBit = 0x80000000u;
+
+inline constexpr size_t AlignUpSize(size_t v, size_t a) noexcept {
+  return (v + (a - 1u)) & ~(a - 1u);
+}
+
+inline uintptr_t AlignUpAddr(uintptr_t v, size_t a) noexcept {
+  return (v + static_cast<uintptr_t>(a - 1u)) &
+         ~static_cast<uintptr_t>(a - 1u);
+}
+
+inline uint32_t RoundUpPow2U32(uint32_t v) noexcept {
   if (v <= 1u) return 1u;
   --v;
   v |= v >> 1u;
@@ -26,42 +70,26 @@ uint32_t RoundUpPow2U32(uint32_t v) noexcept {
   return v + 1u;
 }
 
-size_t RoundUpPow2Size(size_t v) noexcept {
-  if (v <= 1u) return 1u;
-  --v;
-  v |= v >> 1u;
-  v |= v >> 2u;
-  v |= v >> 4u;
-  v |= v >> 8u;
-  v |= v >> 16u;
-#if SIZE_MAX > 0xFFFFFFFFu
-  v |= v >> 32u;
-#endif
-  return v + 1u;
+inline bool IsPow2In(uint32_t v, uint32_t lo, uint32_t hi) noexcept {
+  return v >= lo && v <= hi && (v & (v - 1u)) == 0u;
 }
 
-constexpr bool IsPow2U32(uint32_t v) noexcept {
-  return v != 0u && (v & (v - 1u)) == 0u;
+inline bool IsValidPublicFlags(uint32_t flags) noexcept {
+  return flags == 0u || flags == UMX_BACKPRESSURE || flags == UMX_LOSSLESS;
 }
 
-constexpr uint32_t AlignUpU32(uint32_t v, uint32_t align) noexcept {
-  return (v + align - 1u) & ~(align - 1u);
-}
-
-void OnChannelPublished(void *ctx) noexcept {
-  auto *hot = static_cast<detail::ChannelHotHeader *>(ctx);
-#if defined(__SANITIZE_THREAD__)
-  hot->published_count.fetch_add(1u, std::memory_order_seq_cst);
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-  hot->published_count.fetch_add(1u, std::memory_order_seq_cst);
-#endif
-#endif
-  detail::NotifyChannel(hot, /*shared=*/false);
+inline uint32_t BumpSnapSeq(detail::ChannelHotHeader *hot) noexcept {
+  uint32_t cur = hot->published_count.load(std::memory_order_relaxed);
+  uint32_t next = 0u;
+  do {
+    next = (cur + 1u) | kSnapSeqValidBit;
+  } while (!hot->published_count.compare_exchange_weak(
+      cur, next, std::memory_order_release, std::memory_order_relaxed));
+  return next;
 }
 
 #if ZERORING_HAS_PMR
-class PalMemoryResource final : public std::pmr::memory_resource {
+class PalMemoryResource final : public zeroring::MemoryResource {
  protected:
   void *do_allocate(size_t bytes, size_t alignment) override {
     return pal::AllocAligned(bytes, alignment);
@@ -70,18 +98,18 @@ class PalMemoryResource final : public std::pmr::memory_resource {
     pal::FreeAligned(p);
   }
   bool do_is_equal(
-      const std::pmr::memory_resource &other) const noexcept override {
+      const zeroring::MemoryResource &other) const noexcept override {
     return this == &other;
   }
 };
 
 struct GlobalPalMr {
   std::atomic<uint32_t> init_state{0u};
-  alignas(PalMemoryResource) uint8_t raw[sizeof(PalMemoryResource)];
+  alignas(PalMemoryResource) uint8_t raw[sizeof(PalMemoryResource)]{};
 
   zeroring::MemoryResource *Get() noexcept {
     if (UMX_LIKELY(init_state.load(std::memory_order_acquire) == 2u)) {
-      return reinterpret_cast<PalMemoryResource *>(raw);
+      return std::launder(reinterpret_cast<PalMemoryResource *>(raw));
     }
     uint32_t expected = 0u;
     if (init_state.compare_exchange_strong(expected, 1u,
@@ -89,12 +117,12 @@ struct GlobalPalMr {
                                            std::memory_order_acquire)) {
       ::new (raw) PalMemoryResource();
       init_state.store(2u, std::memory_order_release);
-      return reinterpret_cast<PalMemoryResource *>(raw);
+      return std::launder(reinterpret_cast<PalMemoryResource *>(raw));
     }
     while (init_state.load(std::memory_order_acquire) != 2u) {
       pal::CpuRelax();
     }
-    return reinterpret_cast<PalMemoryResource *>(raw);
+    return std::launder(reinterpret_cast<PalMemoryResource *>(raw));
   }
 };
 
@@ -109,837 +137,1603 @@ zeroring::MemoryResource *GetUmxMemoryResource() noexcept {
 #endif
 }
 
-zeroring::SubscribeStart ResolveSubscribeStart(
-    History req_hist, History topic_hist) noexcept {
-  const History eff = (req_hist != History::kDefault) ? req_hist : topic_hist;
-  if (eff == History::kNone) {
-    return zeroring::SubscribeStart::kTail;
-  }
-  if (eff == History::kAll) {
-    return zeroring::SubscribeStart::kOldestAvailable;
-  }
-  return zeroring::SubscribeStart::kLatestSample;
-}
-
-struct ComputedGeometry {
-  TopicMode mode{TopicMode::kBroadcast};
-  History resolved_history{History::kLatest};
-  Scope eff_scope{Scope::kProcess};
-  uint8_t enable_meta{0u};
-  uint32_t payload_align{8u};
-  uint32_t wire_align{8u};
-  uint32_t meta_stride{0u};
-  uint32_t queue_depth_pow2{8u};
-  // For TopicMode::kBroadcast (SlotPubSubRingCore):
-  zeroring::detail::SlotPubSubRingCore::Layout slot_layout{};
-  uint32_t fixed_wire_bytes{0u};
-  // For TopicMode::kStream / kQueue (MpmcRingCore):
-  uint32_t mpmc_elem_size{1u};
-  uint32_t mpmc_frame_align{4u};
-  uint32_t mpmc_payload_off{4u};
-  uint32_t mpmc_cap_bytes{0u};
-  uint32_t max_user_bytes{0u};
+// Mirror of zeroring::detail::SlotPubSubSubscriberCore {core, next_seq, dropped}
+// allowing SubscriberBase to stay 20 B (M3) / 32 B (x64).
+struct SlotSubMirror {
+  zeroring::detail::SlotPubSubRingCore *core;
+  uint32_t next_seq;
+  uint32_t dropped;
 };
 
-bool ComputeChannelGeometry(const RawChannelConfig &cfg,
-                            ComputedGeometry *out) noexcept {
-  if (!out) return false;
-  if (cfg.mode != TopicMode::kBroadcast && cfg.mode != TopicMode::kStream &&
-      cfg.mode != TopicMode::kQueue) {
-    return false;
-  }
+static_assert(sizeof(SlotSubMirror) ==
+                  sizeof(zeroring::detail::SlotPubSubSubscriberCore),
+              "SlotSubMirror size mismatch");
+static_assert(
+    std::is_trivially_destructible<zeroring::detail::SlotPubSubSubscriberCore>::value &&
+        std::is_standard_layout<zeroring::detail::SlotPubSubSubscriberCore>::value,
+    "SlotPubSubSubscriberCore must remain trivially destructible and standard-layout");
 
-  const uint32_t raw_qd = (cfg.queue_depth == 0u) ? 8u : cfg.queue_depth;
-  if (raw_qd > (1u << 24u)) return false;
-
-  const uint32_t p_align =
-      (cfg.payload_align == 0u)
-          ? ((cfg.payload_kind == PayloadKind::kBytes) ? 64u : 8u)
-          : cfg.payload_align;
-  if (!IsPow2U32(p_align) || p_align > 4096u) return false;
-
-  ComputedGeometry g{};
-  g.mode = cfg.mode;
-  g.resolved_history = ResolveTopicHistory(cfg.mode, cfg.history);
-  g.eff_scope =
-      (cfg.scope == Scope::kExportable) ? Scope::kExportable : Scope::kProcess;
-  g.enable_meta =
-      (cfg.enable_meta || g.eff_scope == Scope::kExportable) ? 1u : 0u;
-  g.payload_align = p_align;
-  const uint32_t min_wire_align = (g.enable_meta != 0u) ? 8u : 4u;
-  g.wire_align = (p_align > min_wire_align) ? p_align : min_wire_align;
-  g.meta_stride =
-      (g.enable_meta != 0u)
-          ? AlignUpU32(static_cast<uint32_t>(sizeof(detail::CompactMetaHeader)),
-                       p_align)
-          : 0u;
-  g.queue_depth_pow2 = RoundUpPow2U32(raw_qd < 2u ? 2u : raw_qd);
-
-  if (cfg.payload_kind == PayloadKind::kFixed) {
-    if (cfg.payload_size == 0u || cfg.payload_size > (1u << 26u)) return false;
-    g.fixed_wire_bytes = g.meta_stride + cfg.payload_size;
-    g.max_user_bytes = cfg.payload_size;
-
-    if (g.mode == TopicMode::kBroadcast) {
-      zeroring::SlotPubSubOptions sopt{};
-      sopt.capacity = g.queue_depth_pow2;
-      g.slot_layout = zeroring::detail::SlotPubSubRingCore::ComputeLayout(
-          sopt, g.fixed_wire_bytes, g.wire_align, /*var_len=*/false);
-    } else {
-      g.mpmc_frame_align = g.wire_align;
-      g.mpmc_payload_off = g.wire_align;
-      const uint32_t raw_fb =
-          zeroring::detail::FrameBytesRuntime(1u, g.fixed_wire_bytes,
-                                              g.mpmc_frame_align,
-                                              g.mpmc_payload_off);
-      const uint32_t stride_fb = RoundUpPow2U32(raw_fb);
-      if (static_cast<uint64_t>(stride_fb) * g.queue_depth_pow2 >
-          zeroring::detail::MpmcRingCore::kMaxBufferBytes) {
-        return false;
-      }
-      g.mpmc_elem_size = stride_fb - g.mpmc_payload_off;
-      g.mpmc_cap_bytes = stride_fb * g.queue_depth_pow2;
-    }
-    *out = g;
-    return true;
-  }
-
-  if (cfg.payload_kind == PayloadKind::kBytes) {
-    const size_t req_arena = (cfg.arena_bytes == 0u) ? 65536u : cfg.arena_bytes;
-    if (req_arena > zeroring::detail::MpmcRingCore::kMaxBufferBytes) {
-      return false;
-    }
-
-    if (g.mode == TopicMode::kBroadcast) {
-      const uint32_t gran = (g.wire_align > 32u) ? g.wire_align : 32u;
-      size_t slots_by_arena = (req_arena + gran - 1u) / gran;
-      if (slots_by_arena < 4u) slots_by_arena = 4u;
-      const size_t slot_cnt = RoundUpPow2Size(slots_by_arena);
-      if (slot_cnt > zeroring::detail::SlotPubSubRingCore::kMaxSlots) {
-        return false;
-      }
-      g.queue_depth_pow2 = static_cast<uint32_t>(slot_cnt);
-      zeroring::SlotPubSubOptions sopt{};
-      sopt.capacity = slot_cnt;
-      sopt.granule_bytes = gran;
-      g.slot_layout = zeroring::detail::SlotPubSubRingCore::ComputeLayout(
-          sopt, 1u, g.wire_align, /*var_len=*/true);
-      const size_t max_var_wire =
-          (static_cast<size_t>(g.slot_layout.slot_count >> 1u) *
-           g.slot_layout.granule_size) -
-          sizeof(uint32_t);
-      if (max_var_wire <= g.meta_stride) return false;
-      const uint32_t max_possible =
-          static_cast<uint32_t>(max_var_wire - g.meta_stride);
-      if (cfg.payload_size > 0u && cfg.payload_size > max_possible) {
-        return false;
-      }
-      g.max_user_bytes =
-          (cfg.payload_size > 0u) ? cfg.payload_size : max_possible;
-    } else {
-      g.mpmc_elem_size = 1u;
-      g.mpmc_frame_align = g.wire_align;
-      g.mpmc_payload_off = g.wire_align;
-      const size_t min_cap =
-          static_cast<size_t>(g.mpmc_frame_align) * 4u > req_arena
-              ? static_cast<size_t>(g.mpmc_frame_align) * 4u
-              : req_arena;
-      const size_t pow2_cap = RoundUpPow2Size(min_cap);
-      if (pow2_cap > zeroring::detail::MpmcRingCore::kMaxBufferBytes) {
-        return false;
-      }
-      g.mpmc_cap_bytes = static_cast<uint32_t>(pow2_cap);
-      if (g.mpmc_cap_bytes <= g.mpmc_payload_off + g.meta_stride) {
-        return false;
-      }
-      const uint32_t max_possible =
-          g.mpmc_cap_bytes - g.mpmc_payload_off - g.meta_stride;
-      if (cfg.payload_size > 0u && cfg.payload_size > max_possible) {
-        return false;
-      }
-      g.max_user_bytes =
-          (cfg.payload_size > 0u) ? cfg.payload_size : max_possible;
-      g.queue_depth_pow2 =
-          g.mpmc_cap_bytes /
-          (g.mpmc_frame_align > 32u ? g.mpmc_frame_align : 32u);
-    }
-    *out = g;
-    return true;
-  }
-
-  return false;
+inline void SaveSlotSub(const zeroring::detail::SlotPubSubSubscriberCore &sub,
+                        uint32_t *out_next_seq, uint32_t *out_dropped) noexcept {
+  SlotSubMirror m{};
+  ::memcpy(&m, &sub, sizeof(m));
+  *out_next_seq = m.next_seq;
+  *out_dropped = m.dropped;
 }
 
-bool MatchesTopicPrefix(const char *topic, const char *prefix) noexcept {
-  if (!topic) return false;
-  if (!prefix || prefix[0] == '\0' ||
-      (prefix[0] == '/' && prefix[1] == '\0')) {
-    return true;
-  }
-  const size_t plen = ::strlen(prefix);
-  if (::strncmp(topic, prefix, plen) != 0) {
-    return false;
-  }
-  if (prefix[plen - 1u] == '/') {
-    return true;
-  }
-  return topic[plen] == '\0' || topic[plen] == '/';
+inline zeroring::detail::SlotPubSubSubscriberCore RestoreSlotSub(
+    zeroring::detail::SlotPubSubRingCore *core, uint32_t next_seq,
+    uint32_t dropped) noexcept {
+  zeroring::detail::SlotPubSubSubscriberCore sub(core,
+                                                 zeroring::SubscribeStart::kTail);
+  SlotSubMirror m{core, next_seq, dropped};
+  ::memcpy(static_cast<void *>(&sub), &m, sizeof(m));
+  return sub;
 }
 
-void FillTopicInfoFromHeaders(const char *topic,
-                              const detail::ChannelContractHeader *c,
-                              const detail::ChannelHotHeader *h,
-                              TopicInfo *out) noexcept {
-  *out = TopicInfo{};
-  const size_t tlen = ::strlen(topic);
-  const size_t copy_len = tlen > kMaxTopicLength ? kMaxTopicLength : tlen;
-  ::memcpy(out->topic, topic, copy_len);
-  out->topic[copy_len] = '\0';
-  out->payload_kind = static_cast<PayloadKind>(c->payload_kind);
-  out->mode = static_cast<TopicMode>(c->topic_mode);
-  out->history = static_cast<History>(c->history);
-  out->scope = static_cast<Scope>(c->scope);
-  out->encoding = static_cast<Encoding>(c->encoding);
-  out->type_hash = c->type_hash;
-  out->payload_size = c->payload_size;
-  out->queue_depth = c->queue_depth;
-  out->active_pubs = h->active_pubs();
-  out->active_subs = h->active_subs();
-  out->enable_meta = (c->enable_meta != 0u);
+inline zeroring::SubscribeStart ResolveSubscribeStart(
+    History req, History topic_default) noexcept {
+  const History eff = (req != History::kDefault) ? req : topic_default;
+  switch (eff) {
+    case History::kNone:
+      return zeroring::SubscribeStart::kTail;
+    case History::kLatest:
+      return zeroring::SubscribeStart::kLatestSample;
+    case History::kAll:
+      return zeroring::SubscribeStart::kOldestAvailable;
+    case History::kDefault:
+    default:
+      return zeroring::SubscribeStart::kLatestSample;
+  }
 }
 
-void WriteMetaHeader(void *base, uint32_t source_id, uint64_t stamp_ns,
-                     uint16_t flags) noexcept {
-  const uint64_t now_ns = pal::MonotonicTimeNs();
-  detail::CompactMetaHeader hdr{};
-  hdr.published_ns = now_ns;
-  hdr.stamp_ns = (stamp_ns != 0u) ? stamp_ns : now_ns;
-  hdr.source_id = source_id;
-  hdr.flags = flags;
-  hdr.reserved = 0u;
-  ::memcpy(base, &hdr, sizeof(hdr));
-}
-
-void ReadMetaHeader(const void *base, uint32_t payload_len,
-                    SampleMeta *out) noexcept {
-  detail::CompactMetaHeader hdr{};
-  ::memcpy(&hdr, base, sizeof(hdr));
-  *out = SampleMeta{};
-  out->published_ns = hdr.published_ns;
-  out->stamp_ns = hdr.stamp_ns;
-  out->source_id = hdr.source_id;
-  out->payload_len = payload_len;
-  out->flags = hdr.flags;
-}
+struct MpmcReaderState {
+  zeroring::detail::MpmcRingCore::GroupSlot embedded_group{};
+  zeroring::detail::MpmcRingCore::GroupSlot *group{nullptr};
+  zeroring::detail::HazardPinTable::PinSlot *primary_pin{nullptr};
+  bool is_strict{false};
+  bool from_static_pool{false};
+  std::atomic<bool> pool_in_use{false};
+};
 
 }  // namespace
 
 namespace detail {
 
-struct MpmcReaderState {
-  zeroring::detail::MpmcRingCore::GroupSlot embedded_group{};
-  zeroring::detail::MpmcRingCore::GroupSlot *group{nullptr};
-  zeroring::detail::MpmcRingCore::PinSlot *primary_pin{nullptr};
-  zeroring::detail::MpmcCompactPendingFrame pending{};
-  uint32_t group_id{0u};
-  zeroring::DeliveryMode delivery_mode{zeroring::DeliveryMode::kAuto};
-  zeroring::ConsumePolicy consume_policy{zeroring::ConsumePolicy::kSequential};
-  bool is_strict{false};
-  bool is_subscriber{false};
-  bool from_static_pool{false};
-  std::atomic<uint32_t> pool_in_use{0u};
+// ============================================================================
+// Lean Non-Virtual Base & 5 Engine Types
+// ============================================================================
+
+enum class EngineKind : uint8_t {
+  kSnapU32 = 0u,
+  kSnapPod = 1u,
+  kSnapObj = 2u,
+  kSlotRing = 3u,
+  kMpmcRing = 4u,
 };
 
-struct DomainContext {
-  std::atomic<uint32_t> refcount{1u};
-  char domain[kMaxDomainLength + 1u]{};
-  bool is_default{false};
-  bool owned_hub_inited{false};
-  uint32_t hub_id{0u};
-  alignas(NotifyHub) uint8_t owned_hub_raw[sizeof(NotifyHub)]{};
-  DomainContext *next{nullptr};
-
-  NotifyHub *hub() noexcept {
-    if (is_default) {
-      return DefaultNotifyHub();
-    }
-    return owned_hub_inited ? reinterpret_cast<NotifyHub *>(owned_hub_raw)
-                            : nullptr;
-  }
-
-  ~DomainContext() noexcept {
-    if (!is_default && owned_hub_inited) {
-      auto *h = reinterpret_cast<NotifyHub *>(owned_hub_raw);
-      h->Shutdown();
-      h->~NotifyHub();
-      owned_hub_inited = false;
-    }
-  }
-};
-
-void RetainDomain(DomainContext *dc) noexcept;
-void ReleaseDomain(DomainContext *dc) noexcept;
+constexpr uint8_t kBackingStatic = (1u << 0);
+constexpr uint8_t kBackingOwnsMeta = (1u << 1);
 
 struct ChannelBacking {
   std::atomic<uint32_t> refcount{1u};
-  bool in_process_registry{false};
-  bool is_static{false};
-  bool has_slot_core{false};
-  bool has_mpmc_core{false};
-
-  DomainContext *domain_ctx{nullptr};
-  ChannelContractHeader contract{};
-  ChannelHotHeader hot{};
-  zeroring::NotifyHooks notify_hooks{};
-
-  uint32_t wire_align{8u};
-  uint32_t meta_stride{0u};
-  uint32_t fixed_wire_bytes{0u};
-  uint32_t max_user_bytes{0u};
-
-  char domain[kMaxDomainLength + 1u]{};
-  char topic[kMaxTopicLength + 1u]{};
-
-  StaticRegion static_reg{};
-  HeapRegion heap_reg{};
-
-  union EngineStorage {
-    EngineStorage() noexcept {}
-    ~EngineStorage() noexcept {}
-    zeroring::detail::SlotPubSubRingCore slot_core;
-    zeroring::detail::MpmcRingCore mpmc_core;
-  } engine;
-
-  zeroring::detail::MpmcRingCore::GroupSlot inline_groups[2]{};
-  MpmcReaderState *static_reader_pool{nullptr};
-  uint32_t static_reader_pool_count{0u};
-
-  // Protects TopicMode::kQueue 0-reader floor holder (`default_group` g0) transitions
-  pal::Mutex floor_mu{};
-  uint32_t active_strict_readers{0u};
-  bool uses_g0_queue_floor{false};
-  bool g0_floor_attached{false};
-
+  EngineKind engine_kind{EngineKind::kSnapU32};
+  uint8_t encoding{0u};
+  uint8_t backing_flags{0u};
+  uint8_t reserved{0u};
+  const umx_topic_meta_t *meta{nullptr};
+  DomainContext *domain{nullptr};
   ChannelBacking *next{nullptr};
+  ChannelHotHeader hot{};
 
-  ~ChannelBacking() noexcept {
-    if (static_reader_pool) {
-      for (uint32_t i = 0u; i < static_reader_pool_count; ++i) {
-        static_reader_pool[i].~MpmcReaderState();
-      }
-      static_reader_pool = nullptr;
+  bool is_static() const noexcept {
+    return (backing_flags & kBackingStatic) != 0u;
+  }
+
+  uint32_t public_flags() const noexcept {
+    return meta ? (static_cast<uint32_t>(meta->flags) & kPublicTopicFlagMask)
+                : 0u;
+  }
+
+  PayloadKind payload_kind() const noexcept {
+    return meta ? static_cast<PayloadKind>(meta->payload_kind)
+                : PayloadKind::kFixed;
+  }
+};
+
+static_assert(!std::is_polymorphic<ChannelBacking>::value,
+              "ChannelBacking must have zero vptr overhead");
+static_assert(sizeof(ChannelBacking) == (sizeof(void *) == 4u ? 36u : 48u),
+              "ChannelBacking must be 36 B (M3) / 48 B (x86-64)");
+
+// 1. SnapU32Channel (depth==1, !bp && !lossless, POD size<=4 && align<=4)
+struct SnapU32Channel {
+  ChannelBacking base{};
+  std::atomic<uint32_t> value{0u};
+};
+
+static_assert(sizeof(SnapU32Channel) == (sizeof(void *) == 4u ? 40u : 56u),
+              "SnapU32Channel must be 40 B (M3) / 56 B (x86-64)");
+
+// 2. SnapPodChannel (depth==1, !bp && !lossless, POD size>4 || align>4)
+struct SnapPodChannel {
+  static constexpr uint32_t kSlots = UMX_SINGLE_CORE_MCU ? 3u : 4u;
+  static constexpr uint32_t kVerWriting = 0x80000000u;
+  static constexpr uint32_t kVerActive = 0x40000000u;
+  static constexpr uint32_t kVerSeqMask = 0x3FFFFFFFu;
+
+  ChannelBacking base{};
+  std::atomic<uint32_t> active_idx{kSnapNoActive};
+  std::atomic<uint32_t> ver[kSlots]{};
+  uint32_t payload_size{0u};
+  uint32_t slot_stride{0u};
+  uint32_t word_count{0u};
+  uint8_t *slots_base{nullptr};
+
+  std::atomic<uint32_t> *SlotWords(uint32_t idx) const noexcept {
+    return reinterpret_cast<std::atomic<uint32_t> *>(
+        slots_base + static_cast<size_t>(idx) * slot_stride);
+  }
+
+  void WriteSlotWords(uint32_t idx, const void *src) noexcept {
+    auto *dst_words = SlotWords(idx);
+    const auto *src_bytes = static_cast<const uint8_t *>(src);
+    const uint32_t full_words = payload_size / 4u;
+    for (uint32_t w = 0u; w < full_words; ++w) {
+      uint32_t v = 0u;
+      ::memcpy(&v, src_bytes + w * 4u, 4u);
+      dst_words[w].store(v, std::memory_order_relaxed);
     }
-    if (has_mpmc_core) {
-      if (g0_floor_attached) {
-        engine.mpmc_core.detach_group(&engine.mpmc_core.groups().default_group(),
-                                      /*is_subscriber=*/false);
-        g0_floor_attached = false;
-      }
-      engine.mpmc_core.~MpmcRingCore();
-      has_mpmc_core = false;
-    }
-    if (has_slot_core) {
-      engine.slot_core.~SlotPubSubRingCore();
-      has_slot_core = false;
-    }
-    if (domain_ctx) {
-      NotifyHub *h = domain_ctx->hub();
-      if (h) {
-        h->UnbindTopicSlot(&hot);
-      }
-      ReleaseDomain(domain_ctx);
-      domain_ctx = nullptr;
-    } else {
-      UnbindHotHeader(&hot);
+    const uint32_t rem = payload_size & 3u;
+    if (rem != 0u) {
+      uint32_t v = 0u;
+      ::memcpy(&v, src_bytes + full_words * 4u, rem);
+      dst_words[full_words].store(v, std::memory_order_relaxed);
     }
   }
 
-  umx_err Init(const RawChannelConfig &cfg, const ComputedGeometry &g,
-               void *static_buf, size_t static_bytes) noexcept {
-    contract.type_hash = cfg.type_hash;
-    contract.payload_size =
-        (cfg.payload_kind == PayloadKind::kFixed) ? cfg.payload_size
-                                                  : g.max_user_bytes;
-    contract.payload_align = g.payload_align;
-    contract.queue_depth = g.queue_depth_pow2;
-    contract.payload_kind = static_cast<uint8_t>(cfg.payload_kind);
-    contract.topic_mode = static_cast<uint8_t>(g.mode);
-    contract.history = static_cast<uint8_t>(g.resolved_history);
-    contract.scope = static_cast<uint8_t>(g.eff_scope);
-    contract.encoding = static_cast<uint8_t>(cfg.encoding);
-    contract.enable_meta = g.enable_meta;
-    contract.reserved = 0u;
+  void ReadSlotWords(uint32_t idx, void *dst) const noexcept {
+    const auto *src_words = SlotWords(idx);
+    auto *dst_bytes = static_cast<uint8_t *>(dst);
+    const uint32_t full_words = payload_size / 4u;
+    for (uint32_t w = 0u; w < full_words; ++w) {
+      const uint32_t v = src_words[w].load(std::memory_order_relaxed);
+      ::memcpy(dst_bytes + w * 4u, &v, 4u);
+    }
+    const uint32_t rem = payload_size & 3u;
+    if (rem != 0u) {
+      const uint32_t v = src_words[full_words].load(std::memory_order_relaxed);
+      ::memcpy(dst_bytes + full_words * 4u, &v, rem);
+    }
+  }
 
-    wire_align = g.wire_align;
-    meta_stride = g.meta_stride;
-    fixed_wire_bytes = g.fixed_wire_bytes;
-    max_user_bytes = g.max_user_bytes;
-
-    const uint32_t hid = domain_ctx ? domain_ctx->hub_id : 0u;
-    hot.notify_flags.store(0u, std::memory_order_relaxed);
-    hot.notify_topic_id.store(ChannelHotHeader::PackNotifyId(hid, 0u),
-                              std::memory_order_relaxed);
-
-    notify_hooks.ctx = &hot;
-    notify_hooks.on_publish = &OnChannelPublished;
-
-    if (g.mode == TopicMode::kBroadcast) {
-      const size_t req_align =
-          g.slot_layout.data_align > 64u ? g.slot_layout.data_align : 64u;
-      void *ext_ptr = nullptr;
-      size_t ext_len = 0u;
-
-      if (static_buf != nullptr) {
-        const umx_err src =
-            static_reg.Attach(static_buf, static_bytes, 1u, /*zero_init=*/true);
-        if (src != UMX_OK) return src;
-        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(static_buf);
-        const uintptr_t aligned_addr =
-            (base_addr + req_align - 1u) & ~(static_cast<uintptr_t>(req_align - 1u));
-        const size_t pad = static_cast<size_t>(aligned_addr - base_addr);
-        if (static_bytes < pad ||
-            (static_bytes - pad) < g.slot_layout.total_bytes) {
-          return UMX_ERR_NO_MEM;
+  bool AcquireWriteSlot(uint32_t *out_idx, uint32_t *out_claimed_ver) noexcept {
+    for (uint32_t attempt = 0u; attempt < kSlots * 2u; ++attempt) {
+      const uint32_t cur_act = active_idx.load(std::memory_order_acquire);
+      for (uint32_t i = 0u; i < kSlots; ++i) {
+        if (i == cur_act) continue;
+        uint32_t v = ver[i].load(std::memory_order_acquire);
+        if ((v & (kVerWriting | kVerActive)) != 0u) continue;
+        const uint32_t next_seq = (v + 1u) & kVerSeqMask;
+        const uint32_t writing_v = kVerWriting | next_seq;
+        if (ver[i].compare_exchange_strong(v, writing_v,
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+          *out_idx = i;
+          *out_claimed_ver = writing_v;
+          return true;
         }
-        ext_ptr = reinterpret_cast<void *>(aligned_addr);
-        ext_len = static_bytes - pad;
-        is_static = true;
-      } else {
-        const umx_err arc =
-            heap_reg.Allocate(g.slot_layout.total_bytes, req_align);
-        if (arc != UMX_OK) return arc;
-        ext_ptr = heap_reg.data();
-        ext_len = heap_reg.size();
-      }
-
-      zeroring::SlotPubSubOptions sopt{};
-      sopt.capacity = g.slot_layout.slot_count;
-      sopt.granule_bytes = g.slot_layout.granule_size;
-      sopt.notify_hooks = &notify_hooks;
-      sopt.external_buffer = ext_ptr;
-      sopt.external_bytes = ext_len;
-      sopt.memory = GetUmxMemoryResource();
-
-      const uint32_t elem_sz =
-          (cfg.payload_kind == PayloadKind::kFixed) ? g.fixed_wire_bytes : 1u;
-      ::new (&engine.slot_core) zeroring::detail::SlotPubSubRingCore(
-          sopt, elem_sz, g.wire_align, cfg.payload_kind == PayloadKind::kBytes);
-      has_slot_core = true;
-      return UMX_OK;
-    }
-
-    // TopicMode::kStream or TopicMode::kQueue -> zeroring::detail::MpmcRingCore
-    const bool is_queue = (g.mode == TopicMode::kQueue);
-    zeroring::MpmcOptions mopt{};
-    mopt.capacity_bytes = g.mpmc_cap_bytes;
-    mopt.overflow_policy = is_queue
-                               ? zeroring::OverflowPolicy::kWaitAllReaders
-                               : zeroring::OverflowPolicy::kDropOldest;
-    mopt.retention_policy = zeroring::RetentionPolicy::kDefault;
-    mopt.drop_when_no_readers = false;
-    mopt.notify_hooks = &notify_hooks;
-    mopt.memory = GetUmxMemoryResource();
-
-    if (static_buf != nullptr) {
-      const umx_err src =
-          static_reg.Attach(static_buf, static_bytes, 1u, /*zero_init=*/true);
-      if (src != UMX_OK) return src;
-      const size_t arena_align =
-          g.mpmc_frame_align > 64u ? g.mpmc_frame_align : 64u;
-      const uintptr_t base_addr = reinterpret_cast<uintptr_t>(static_buf);
-      const uintptr_t arena_addr =
-          (base_addr + arena_align - 1u) & ~(static_cast<uintptr_t>(arena_align - 1u));
-      const size_t pad1 = static_cast<size_t>(arena_addr - base_addr);
-      if (static_bytes < pad1 || (static_bytes - pad1) < g.mpmc_cap_bytes) {
-        return UMX_ERR_NO_MEM;
-      }
-      const uintptr_t after_arena = arena_addr + g.mpmc_cap_bytes;
-      const uintptr_t pool_addr =
-          (after_arena + alignof(MpmcReaderState) - 1u) &
-          ~(static_cast<uintptr_t>(alignof(MpmcReaderState) - 1u));
-      const size_t pool_bytes =
-          kStaticMpmcReaderPoolCount * sizeof(MpmcReaderState);
-      if ((static_bytes - static_cast<size_t>(pool_addr - base_addr)) <
-          pool_bytes) {
-        return UMX_ERR_NO_MEM;
-      }
-
-      mopt.external_buffer = reinterpret_cast<void *>(arena_addr);
-      mopt.external_bytes = g.mpmc_cap_bytes;
-      is_static = true;
-
-      static_reader_pool = reinterpret_cast<MpmcReaderState *>(pool_addr);
-      static_reader_pool_count = kStaticMpmcReaderPoolCount;
-      for (uint32_t i = 0u; i < kStaticMpmcReaderPoolCount; ++i) {
-        ::new (&static_reader_pool[i]) MpmcReaderState();
-        static_reader_pool[i].from_static_pool = true;
-      }
-    } else {
-#if !ZERORING_HAS_PMR
-      const size_t arena_align =
-          g.mpmc_frame_align > 64u ? g.mpmc_frame_align : 64u;
-      const umx_err arc = heap_reg.Allocate(g.mpmc_cap_bytes, arena_align);
-      if (arc != UMX_OK) return arc;
-      mopt.external_buffer = heap_reg.data();
-      mopt.external_bytes = heap_reg.size();
-#endif
-    }
-
-    ::new (&engine.mpmc_core) zeroring::detail::MpmcRingCore(
-        mopt, g.mpmc_elem_size, g.mpmc_frame_align, g.mpmc_payload_off,
-        /*is_trivially_copyable=*/true, /*is_copy_assignable=*/true,
-        /*destroy_fn=*/nullptr, inline_groups, 2u);
-    has_mpmc_core = true;
-
-    if (engine.mpmc_core.arena().data() == nullptr) {
-      return UMX_ERR_NO_MEM;
-    }
-
-    if (is_queue) {
-      uses_g0_queue_floor = true;
-      if (engine.mpmc_core.attach_consumer_group(
-              0u, zeroring::SubscribeStart::kOldestAvailable, /*is_strict=*/true,
-              /*attach_pin=*/nullptr) != nullptr) {
-        g0_floor_attached = true;
       }
     }
-
-    return UMX_OK;
+    return false;
   }
 
-  umx_err VerifyMatch(const RawChannelConfig &cfg, const ComputedGeometry &g,
-                      bool is_subscribe) const noexcept {
-    if (contract.payload_kind != static_cast<uint8_t>(cfg.payload_kind)) {
-      return UMX_ERR_MODE_MISMATCH;
+  void CommitSlot(uint32_t idx, uint32_t claimed_ver, bool notify) noexcept {
+    std::atomic_thread_fence(std::memory_order_release);
+    const uint32_t ready_v = kVerActive | (claimed_ver & kVerSeqMask);
+    ver[idx].store(ready_v, std::memory_order_release);
+    const uint32_t prev = active_idx.exchange(idx, std::memory_order_acq_rel);
+    if (prev != kSnapNoActive && prev != idx) {
+      ver[prev].fetch_and(~kVerActive, std::memory_order_acq_rel);
     }
-    if (cfg.type_hash != 0u && contract.type_hash != 0u &&
-        cfg.type_hash != contract.type_hash) {
-      return UMX_ERR_TYPE_MISMATCH;
+    (void)BumpSnapSeq(&base.hot);
+    if (notify) {
+      NotifyChannel(&base.hot);
     }
-    if (cfg.payload_kind == PayloadKind::kFixed) {
-      if (cfg.payload_size != contract.payload_size ||
-          g.payload_align > contract.payload_align) {
-        return UMX_ERR_TYPE_MISMATCH;
-      }
-    } else {
-      if (g.payload_align > contract.payload_align) {
-        return UMX_ERR_MODE_MISMATCH;
-      }
-    }
-
-    if (!is_subscribe) {
-      // Publisher attach: topic_mode must match; if publisher explicitly demands
-      // metadata or Exportable scope, the existing channel must support it.
-      if (contract.topic_mode != static_cast<uint8_t>(g.mode)) {
-        return UMX_ERR_MODE_MISMATCH;
-      }
-      if (g.enable_meta != 0u && contract.enable_meta == 0u) {
-        return UMX_ERR_MODE_MISMATCH;
-      }
-      if (g.eff_scope == Scope::kExportable &&
-          contract.scope != static_cast<uint8_t>(Scope::kExportable)) {
-        return UMX_ERR_MODE_MISMATCH;
-      }
-      return UMX_OK;
-    }
-
-    // Subscriber attach (`iceoryx2` minimum-capability matching):
-    // Existing topic_mode must be >= subscriber's requested TopicConfig mode
-    // (kQueue [2] >= kStream [1] >= kBroadcast [0]). Physical buffer capacities
-    // (queue_depth, arena_bytes, enable_meta, scope, history) do not reject attach.
-    if (contract.topic_mode < static_cast<uint8_t>(g.mode)) {
-      return UMX_ERR_MODE_MISMATCH;
-    }
-    return UMX_OK;
   }
 
-  MpmcReaderState *AllocMpmcReader() noexcept {
-    for (uint32_t i = 0u; i < static_reader_pool_count; ++i) {
-      uint32_t expected = 0u;
-      if (static_reader_pool[i].pool_in_use.compare_exchange_strong(
-              expected, 1u, std::memory_order_acq_rel,
-              std::memory_order_relaxed)) {
-        MpmcReaderState *s = &static_reader_pool[i];
-        s->group = nullptr;
-        s->primary_pin = nullptr;
-        s->pending = {};
-        s->group_id = 0u;
-        s->is_strict = false;
-        s->is_subscriber = false;
-        return s;
-      }
-    }
-    if (is_static) return nullptr;
-    return pal::New<MpmcReaderState>();
+  void DiscardSlot(uint32_t idx, uint32_t claimed_ver) noexcept {
+    uint32_t expected = claimed_ver;
+    (void)ver[idx].compare_exchange_strong(expected, claimed_ver & kVerSeqMask,
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_relaxed);
   }
 
-  void FreeMpmcReader(MpmcReaderState *s) noexcept {
-    if (!s) return;
-    if (s->from_static_pool) {
-      s->pool_in_use.store(0u, std::memory_order_release);
-    } else {
-      pal::Delete(s);
+  bool ReadLatest(void *dst) const noexcept {
+    for (uint32_t spin = 0u;; ++spin) {
+      const uint32_t idx = active_idx.load(std::memory_order_acquire);
+      if (idx == kSnapNoActive || idx >= kSlots) {
+        return false;
+      }
+      const uint32_t v1 = ver[idx].load(std::memory_order_acquire);
+      if ((v1 & kVerWriting) != 0u) {
+        if ((spin & 7u) == 7u) pal::PauseOrYield();
+        continue;
+      }
+      ReadSlotWords(idx, dst);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      const uint32_t v2 = ver[idx].load(std::memory_order_acquire);
+      if (v1 == v2 && (v2 & kVerWriting) == 0u) {
+        return true;
+      }
+      if ((spin & 7u) == 7u) {
+        pal::PauseOrYield();
+      }
     }
   }
 };
+
+// 3. SnapObjChannel (depth==1, !bp && !lossless, non-trivial copyable T)
+struct SnapObjChannel {
+  static constexpr uint32_t kInlineSlots = UMX_SINGLE_CORE_MCU ? 3u : 4u;
+#if !UMX_SINGLE_CORE_MCU
+  static constexpr uint32_t kOverflowCount = 60u;
+#else
+  static constexpr uint32_t kOverflowCount = 0u;
+#endif
+  static constexpr uint32_t kWriting = 0x80000000u;
+  static constexpr uint32_t kActive = 0x40000000u;
+  static constexpr uint32_t kHasObj = 0x20000000u;
+  static constexpr uint32_t kRefMask = 0x1FFFFFFFu;
+
+  struct ObjSlotCtrl {
+    std::atomic<uint32_t> state{0u};
+  };
+
+  ChannelBacking base{};
+  std::atomic<uint32_t> active_idx{kSnapNoActive};
+  ObjSlotCtrl inline_ctrl[kInlineSlots]{};
+  const ObjectTypeOps *ops{nullptr};
+  uint32_t payload_size{0u};
+  uint32_t payload_align{1u};
+  uint32_t slot_stride{0u};
+  uint8_t *inline_slots_base{nullptr};
+#if !UMX_SINGLE_CORE_MCU
+  std::atomic<void *> overflow_blocks[kOverflowCount]{};
+  uint32_t overflow_payload_off{0u};
+#endif
+
+  ObjSlotCtrl *CtrlAt(uint32_t idx) const noexcept {
+    if (idx < kInlineSlots) {
+      return const_cast<ObjSlotCtrl *>(&inline_ctrl[idx]);
+    }
+#if !UMX_SINGLE_CORE_MCU
+    const uint32_t ov = idx - kInlineSlots;
+    if (ov < kOverflowCount) {
+      void *blk = overflow_blocks[ov].load(std::memory_order_acquire);
+      return static_cast<ObjSlotCtrl *>(blk);
+    }
+#endif
+    return nullptr;
+  }
+
+  void *PayloadAt(uint32_t idx) const noexcept {
+    if (idx < kInlineSlots) {
+      return inline_slots_base + static_cast<size_t>(idx) * slot_stride;
+    }
+#if !UMX_SINGLE_CORE_MCU
+    const uint32_t ov = idx - kInlineSlots;
+    if (ov < kOverflowCount) {
+      void *blk = overflow_blocks[ov].load(std::memory_order_acquire);
+      return blk ? static_cast<uint8_t *>(blk) + overflow_payload_off : nullptr;
+    }
+#endif
+    return nullptr;
+  }
+
+  bool AcquireWriteSlot(uint32_t *out_idx) noexcept {
+    const uint32_t max_scan =
+        (base.is_static() || kOverflowCount == 0u)
+            ? kInlineSlots
+            : (kInlineSlots + kOverflowCount);
+    for (uint32_t i = 0u; i < max_scan; ++i) {
+      if (i == active_idx.load(std::memory_order_acquire)) continue;
+      ObjSlotCtrl *ctrl = CtrlAt(i);
+      if (!ctrl) {
+#if !UMX_SINGLE_CORE_MCU
+        if (!base.is_static() && i >= kInlineSlots) {
+          const uint32_t ov = i - kInlineSlots;
+          const size_t blk_align =
+              std::max<size_t>(alignof(ObjSlotCtrl), payload_align);
+          const size_t blk_size = overflow_payload_off + slot_stride;
+          void *blk = pal::AllocAligned(blk_size, blk_align);
+          if (!blk) return false;
+          auto *ov_ctrl = ::new (blk) ObjSlotCtrl();
+          ov_ctrl->state.store(kWriting, std::memory_order_relaxed);
+          void *expected = nullptr;
+          if (overflow_blocks[ov].compare_exchange_strong(
+                  expected, blk, std::memory_order_acq_rel,
+                  std::memory_order_acquire)) {
+            *out_idx = i;
+            return true;
+          }
+          pal::FreeAligned(blk);
+          // Retry newly installed slot controlled by peer below:
+          ctrl = CtrlAt(i);
+          if (!ctrl) continue;
+        } else {
+          continue;
+        }
+#else
+        continue;
+#endif
+      }
+      uint32_t s = ctrl->state.load(std::memory_order_acquire);
+      if ((s & (kWriting | kActive | kRefMask)) != 0u) continue;
+      if (ctrl->state.compare_exchange_strong(s, s | kWriting,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+        if ((s & kHasObj) != 0u && ops && ops->destroy) {
+          ops->destroy(PayloadAt(i));
+          ctrl->state.store(kWriting, std::memory_order_release);
+        }
+        *out_idx = i;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void RetireSlot(uint32_t idx) noexcept {
+    ObjSlotCtrl *ctrl = CtrlAt(idx);
+    if (!ctrl) return;
+    uint32_t cur = ctrl->state.load(std::memory_order_acquire);
+    for (;;) {
+      const uint32_t cleared = cur & ~kActive;
+      if ((cleared & (kWriting | kRefMask)) == 0u &&
+          (cleared & kHasObj) != 0u) {
+        const uint32_t claim = cleared | kWriting;
+        if (ctrl->state.compare_exchange_weak(cur, claim,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+          if (ops && ops->destroy) {
+            ops->destroy(PayloadAt(idx));
+          }
+          ctrl->state.store(0u, std::memory_order_release);
+          return;
+        }
+      } else {
+        if (ctrl->state.compare_exchange_weak(cur, cleared,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+          return;
+        }
+      }
+    }
+  }
+
+  void PublishSlot(uint32_t idx, bool notify) noexcept {
+    ObjSlotCtrl *ctrl = CtrlAt(idx);
+    ctrl->state.store(kActive | kHasObj, std::memory_order_release);
+    const uint32_t prev = active_idx.exchange(idx, std::memory_order_acq_rel);
+    if (prev != kSnapNoActive && prev != idx) {
+      RetireSlot(prev);
+    }
+    (void)BumpSnapSeq(&base.hot);
+    if (notify) {
+      NotifyChannel(&base.hot);
+    }
+  }
+
+  bool AcquireReadPin(uint32_t *out_idx) noexcept {
+    for (uint32_t spin = 0u;; ++spin) {
+      const uint32_t idx = active_idx.load(std::memory_order_acquire);
+      if (idx == kSnapNoActive) return false;
+      ObjSlotCtrl *ctrl = CtrlAt(idx);
+      if (!ctrl) continue;
+      uint32_t s = ctrl->state.load(std::memory_order_acquire);
+      while ((s & (kActive | kHasObj)) == (kActive | kHasObj) &&
+             (s & kWriting) == 0u && (s & kRefMask) < kRefMask) {
+        if (ctrl->state.compare_exchange_weak(s, s + 1u,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+          *out_idx = idx;
+          return true;
+        }
+      }
+      if ((spin & 7u) == 7u) {
+        pal::PauseOrYield();
+      }
+    }
+  }
+
+  void UnpinSlot(uint32_t idx) noexcept {
+    ObjSlotCtrl *ctrl = CtrlAt(idx);
+    if (!ctrl) return;
+    uint32_t cur = ctrl->state.load(std::memory_order_acquire);
+    for (;;) {
+      const uint32_t refs = cur & kRefMask;
+      const uint32_t dec = (cur & ~kRefMask) | (refs > 0u ? (refs - 1u) : 0u);
+      if ((dec & (kActive | kWriting | kRefMask)) == 0u &&
+          (dec & kHasObj) != 0u) {
+        const uint32_t claim = dec | kWriting;
+        if (ctrl->state.compare_exchange_weak(cur, claim,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+          if (ops && ops->destroy) {
+            ops->destroy(PayloadAt(idx));
+          }
+          ctrl->state.store(0u, std::memory_order_release);
+          return;
+        }
+      } else {
+        if (ctrl->state.compare_exchange_weak(cur, dec,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+          return;
+        }
+      }
+    }
+  }
+
+  void DiscardSlot(uint32_t idx, bool constructed) noexcept {
+    ObjSlotCtrl *ctrl = CtrlAt(idx);
+    if (!ctrl) return;
+    if (constructed && ops && ops->destroy) {
+      ops->destroy(PayloadAt(idx));
+    }
+    ctrl->state.store(0u, std::memory_order_release);
+  }
+
+  ~SnapObjChannel() noexcept {
+    for (uint32_t i = 0u; i < kInlineSlots; ++i) {
+      if ((inline_ctrl[i].state.load(std::memory_order_acquire) & kHasObj) !=
+              0u &&
+          ops && ops->destroy) {
+        ops->destroy(PayloadAt(i));
+      }
+    }
+#if !UMX_SINGLE_CORE_MCU
+    for (uint32_t ov = 0u; ov < kOverflowCount; ++ov) {
+      void *blk = overflow_blocks[ov].load(std::memory_order_acquire);
+      if (blk) {
+        auto *ctrl = static_cast<ObjSlotCtrl *>(blk);
+        if ((ctrl->state.load(std::memory_order_acquire) & kHasObj) != 0u &&
+            ops && ops->destroy) {
+          ops->destroy(static_cast<uint8_t *>(blk) + overflow_payload_off);
+        }
+        pal::FreeAligned(blk);
+      }
+    }
+#endif
+  }
+};
+
+// 4. SlotRingChannel (depth>1 or kBytes, flags==0, POD)
+struct SlotRingChannel {
+  ChannelBacking base{};
+  zeroring::detail::SlotPubSubRingCore slot_core;
+  uint32_t max_user_bytes{0u};
+
+  SlotRingChannel(const zeroring::SlotPubSubOptions &sopt, uint32_t elem_sz,
+                  uint32_t elem_align, bool var_len, uint32_t max_bytes) noexcept
+      : slot_core(sopt, elem_sz, elem_align, var_len),
+        max_user_bytes(max_bytes) {}
+};
+
+// 5. MpmcRingChannel (kFixed/kBytes/kObject, queued or UMX_BACKPRESSURE/UMX_LOSSLESS)
+struct MpmcRingChannel {
+  ChannelBacking base{};
+  zeroring::detail::MpmcRingCore::GroupSlot inline_groups[2]{};
+  zeroring::detail::MpmcRingCore mpmc_core;
+  const ObjectTypeOps *ops{nullptr};
+  MpmcReaderState *static_reader_pool{nullptr};
+  uint32_t static_reader_pool_count{0u};
+  std::atomic<uint32_t> active_move_sub{0u};
+  uint32_t active_strict_readers{0u};
+  uint32_t max_user_bytes{0u};
+  bool uses_g0_floor{false};
+  bool g0_floor_attached{false};
+
+  MpmcRingChannel(const zeroring::MpmcOptions &mopt, uint32_t elem_sz,
+                  uint32_t frame_align, uint32_t payload_off,
+                  const ObjectTypeOps *type_ops) noexcept
+      : mpmc_core(mopt, elem_sz, frame_align, payload_off,
+                  /*is_trivially_copyable=*/(type_ops == nullptr),
+                  type_ops ? type_ops->is_copyable : true,
+                  type_ops ? type_ops->destroy_range : nullptr, inline_groups,
+                  2u),
+        ops(type_ops) {}
+};
+
+// ============================================================================
+// Domain & Process-Wide Registry
+// ============================================================================
+
+struct DomainContext {
+  char name[kMaxDomainLength + 1u]{};
+  std::atomic<uint32_t> node_refcount{1u};
+  std::atomic<uint32_t> live_refcount{1u};
+  ChannelBacking *channels_head{nullptr};
+  NotifyHub *notify_hub{nullptr};
+  uint32_t hub_id{0u};
+  DispatcherMode dispatcher_mode{DispatcherMode::kLazy};
+  bool owns_hub{false};
+  DomainContext *next{nullptr};
+};
+
+}  // namespace detail
 
 namespace {
 
+using namespace detail;
+
 struct ProcessRegistry {
-  std::atomic<uint32_t> init_state{0u};
-  alignas(pal::Mutex) uint8_t mu_raw[sizeof(pal::Mutex)];
-  ChannelBacking *head{nullptr};
+  pal::Mutex mu{};
   DomainContext *domains_head{nullptr};
-
-  pal::Mutex &Mu() noexcept {
-    if (UMX_LIKELY(init_state.load(std::memory_order_acquire) == 2u)) {
-      return *reinterpret_cast<pal::Mutex *>(mu_raw);
-    }
-    uint32_t expected = 0u;
-    if (init_state.compare_exchange_strong(expected, 1u,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire)) {
-      ::new (mu_raw) pal::Mutex();
-      head = nullptr;
-      domains_head = nullptr;
-      init_state.store(2u, std::memory_order_release);
-      return *reinterpret_cast<pal::Mutex *>(mu_raw);
-    }
-    while (init_state.load(std::memory_order_acquire) != 2u) {
-      pal::CpuRelax();
-    }
-    return *reinterpret_cast<pal::Mutex *>(mu_raw);
-  }
-
-  ChannelBacking *FindLocked(const char *domain,
-                             const char *topic) const noexcept {
-    for (ChannelBacking *cur = head; cur != nullptr; cur = cur->next) {
-      if (::strcmp(cur->domain, domain) == 0 &&
-          ::strcmp(cur->topic, topic) == 0) {
-        return cur;
-      }
-    }
-    return nullptr;
-  }
-
-  void InsertLocked(ChannelBacking *b) noexcept {
-    b->in_process_registry = true;
-    b->next = head;
-    head = b;
-  }
-
-  void UnlinkLocked(ChannelBacking *b) noexcept {
-    ChannelBacking **pp = &head;
-    while (*pp != nullptr) {
-      if (*pp == b) {
-        *pp = b->next;
-        b->next = nullptr;
-        b->in_process_registry = false;
-        return;
-      }
-      pp = &((*pp)->next);
-    }
-  }
-
-  DomainContext *FindDomainLocked(const char *domain) const noexcept {
-    for (DomainContext *cur = domains_head; cur != nullptr; cur = cur->next) {
-      if (::strcmp(cur->domain, domain) == 0) {
-        return cur;
-      }
-    }
-    return nullptr;
-  }
-
-  void InsertDomainLocked(DomainContext *dc) noexcept {
-    dc->next = domains_head;
-    domains_head = dc;
-  }
-
-  void UnlinkDomainLocked(DomainContext *dc) noexcept {
-    DomainContext **pp = &domains_head;
-    while (*pp != nullptr) {
-      if (*pp == dc) {
-        *pp = dc->next;
-        dc->next = nullptr;
-        return;
-      }
-      pp = &((*pp)->next);
-    }
-  }
 };
 
-ProcessRegistry g_proc_reg;
+ProcessRegistry g_registry;
 
-bool MpmcReaderHasData(const zeroring::detail::MpmcRingCore &c,
-                       const MpmcReaderState &rs) noexcept {
-  if (rs.pending) return true;
-  if (!rs.group) return false;
-  const uint32_t cp = rs.group->cons_pos.load(std::memory_order_acquire);
-  const uint32_t wp = c.load_write_pos_acquire();
-  if (cp == wp) return false;
-  const uint32_t dist = wp - cp;
-  if (dist > c.capacity_bytes()) return true;
+struct DefaultNodeStorage {
+  std::atomic<uint32_t> state{0u};  // 0=uninit, 1=initing, 2=ready, 3=destroyed
+  alignas(Node) uint8_t buf[sizeof(Node)]{};
+};
 
-  uint32_t scan = cp;
-  while ((scan - cp) < dist) {
-    const uint32_t hdr = c.load_header(scan & c.mask(), std::memory_order_acquire);
-    const uint32_t kind = hdr & zeroring::detail::MpmcRingCore::kKindMask;
-    if (zeroring::detail::IsFrameDataKind(kind)) {
+DefaultNodeStorage g_default_node;
+
+#if !UMX_SINGLE_CORE_MCU
+void AtExitDestroyDefaultNode() noexcept {
+  uint32_t st = g_default_node.state.load(std::memory_order_acquire);
+  if (st == 2u && g_default_node.state.compare_exchange_strong(
+                      st, 3u, std::memory_order_acq_rel,
+                      std::memory_order_acquire)) {
+    reinterpret_cast<Node *>(g_default_node.buf)->~Node();
+  }
+}
+#endif
+
+// ============================================================================
+// Allocation, Retain, Destruction & MpmcReader Pool Helpers
+// ============================================================================
+
+inline void RetainDomainStorage(DomainContext *d) noexcept {
+  if (d) {
+    d->live_refcount.fetch_add(1u, std::memory_order_relaxed);
+  }
+}
+
+void ReleaseDomainStorage(DomainContext *d) noexcept {
+  if (!d) return;
+  if (d->live_refcount.fetch_sub(1u, std::memory_order_acq_rel) != 1u) {
+    return;
+  }
+  NotifyHub *hub = d->owns_hub ? d->notify_hub : nullptr;
+  if (hub) {
+    hub->Shutdown();
+    pal::Delete(hub);
+  }
+  pal::Delete(d);
+}
+
+inline void RetainBacking(ChannelBacking *b) noexcept {
+  if (b) {
+    b->refcount.fetch_add(1u, std::memory_order_relaxed);
+  }
+}
+
+void DestroyChannelBacking(ChannelBacking *b) noexcept {
+  if (!b) return;
+  DomainContext *dom = b->domain;
+  if (dom && dom->notify_hub) {
+    dom->notify_hub->UnbindTopicSlot(&b->hot);
+  }
+  const bool is_static = b->is_static();
+  switch (b->engine_kind) {
+    case EngineKind::kSnapU32:
+      reinterpret_cast<SnapU32Channel *>(b)->~SnapU32Channel();
+      break;
+    case EngineKind::kSnapPod:
+      reinterpret_cast<SnapPodChannel *>(b)->~SnapPodChannel();
+      break;
+    case EngineKind::kSnapObj:
+      reinterpret_cast<SnapObjChannel *>(b)->~SnapObjChannel();
+      break;
+    case EngineKind::kSlotRing:
+      reinterpret_cast<SlotRingChannel *>(b)->~SlotRingChannel();
+      break;
+    case EngineKind::kMpmcRing:
+      reinterpret_cast<MpmcRingChannel *>(b)->~MpmcRingChannel();
+      break;
+  }
+  if (!is_static) {
+    pal::FreeAligned(b);
+  }
+  if (dom) {
+    ReleaseDomainStorage(dom);
+  }
+}
+
+inline void ReleaseBacking(ChannelBacking *b) noexcept {
+  if (b && b->refcount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+    DestroyChannelBacking(b);
+  }
+}
+
+inline zeroring::detail::MpmcRingCore *GetMpmcCore(ChannelBacking *b) noexcept {
+  if (!b || b->engine_kind != EngineKind::kMpmcRing) return nullptr;
+  return &reinterpret_cast<MpmcRingChannel *>(b)->mpmc_core;
+}
+
+MpmcReaderState *AllocMpmcReader(ChannelBacking *b) noexcept {
+  auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+  if (b->is_static() && m->static_reader_pool != nullptr) {
+    for (uint32_t i = 0u; i < m->static_reader_pool_count; ++i) {
+      bool expected = false;
+      if (m->static_reader_pool[i].pool_in_use.compare_exchange_strong(
+              expected, true, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        MpmcReaderState *rs = &m->static_reader_pool[i];
+        rs->group = nullptr;
+        rs->primary_pin = nullptr;
+        rs->is_strict = false;
+        rs->from_static_pool = true;
+        return rs;
+      }
+    }
+    return nullptr;
+  }
+  auto *rs = pal::New<MpmcReaderState>();
+  if (rs) {
+    rs->from_static_pool = false;
+  }
+  return rs;
+}
+
+void FreeMpmcReader(MpmcReaderState *rs) noexcept {
+  if (!rs) return;
+  if (rs->from_static_pool) {
+    rs->group = nullptr;
+    rs->primary_pin = nullptr;
+    rs->pool_in_use.store(false, std::memory_order_release);
+  } else {
+    pal::Delete(rs);
+  }
+}
+
+// ============================================================================
+// Single Contiguous Engine Layout Computation & Construction
+// ============================================================================
+
+struct EngineLayoutPlan {
+  EngineKind kind{EngineKind::kSnapU32};
+  size_t block_align{8u};
+  size_t data_off{0u};
+  size_t pool_off{0u};
+  size_t meta_off{0u};
+  size_t name_off{0u};
+  size_t total_bytes{0u};
+
+  uint32_t max_user_bytes{0u};
+  uint32_t snap_slot_stride{0u};
+  uint32_t snap_word_count{0u};
+
+  zeroring::SlotPubSubOptions slot_opt{};
+  size_t slot_ext_bytes{0u};
+
+  uint32_t mpmc_cap_bytes{0u};
+  uint32_t mpmc_elem_size{0u};
+  uint32_t mpmc_frame_align{0u};
+  uint32_t mpmc_payload_off{0u};
+#if !UMX_SINGLE_CORE_MCU
+  uint32_t obj_ov_payload_off{0u};
+#endif
+};
+
+umx_err ValidateRawConfig(const char *path, const RawChannelConfig &cfg) noexcept {
+  if (!path || !ValidateTopicName(path)) return UMX_ERR_INVALID;
+  if (cfg.depth == 0u) return UMX_ERR_INVALID;
+  if (!IsValidPublicFlags(cfg.flags)) return UMX_ERR_INVALID;
+  if (!IsPow2In(cfg.payload_align, 1u, 4096u)) return UMX_ERR_INVALID;
+
+  if (cfg.payload_kind == PayloadKind::kBytes) {
+    if (cfg.payload_size != 0u || cfg.depth > (1u << 29u)) {
+      return UMX_ERR_INVALID;
+    }
+  } else if (cfg.payload_kind == PayloadKind::kFixed) {
+    if (cfg.payload_size == 0u) return UMX_ERR_INVALID;
+  } else if (cfg.payload_kind == PayloadKind::kObject) {
+    if (cfg.payload_size == 0u || !cfg.object_ops) return UMX_ERR_INVALID;
+    if (cfg.depth == 1u && cfg.flags == 0u && !cfg.object_ops->is_copyable) {
+      return UMX_ERR_UNSUPPORTED;
+    }
+  } else {
+    return UMX_ERR_INVALID;
+  }
+  return UMX_OK;
+}
+
+EngineKind SelectEngineKind(const RawChannelConfig &cfg) noexcept {
+  if (cfg.payload_kind == PayloadKind::kObject) {
+    return (cfg.depth == 1u && cfg.flags == 0u) ? EngineKind::kSnapObj
+                                                : EngineKind::kMpmcRing;
+  }
+  if (cfg.payload_kind == PayloadKind::kFixed) {
+    if (cfg.depth == 1u && cfg.flags == 0u) {
+      return (cfg.payload_size <= 4u && cfg.payload_align <= 4u)
+                 ? EngineKind::kSnapU32
+                 : EngineKind::kSnapPod;
+    }
+    return (cfg.flags == 0u) ? EngineKind::kSlotRing : EngineKind::kMpmcRing;
+  }
+  // kBytes
+  return (cfg.flags == 0u) ? EngineKind::kSlotRing : EngineKind::kMpmcRing;
+}
+
+bool BuildEngineLayoutPlan(const RawChannelConfig &cfg, bool is_static,
+                           size_t path_buf_len, EngineLayoutPlan *out) noexcept {
+  EngineLayoutPlan p{};
+  p.kind = SelectEngineKind(cfg);
+  size_t cur = 0u;
+  size_t align = 1u;
+
+  switch (p.kind) {
+    case EngineKind::kSnapU32: {
+      align = alignof(SnapU32Channel);
+      cur = sizeof(SnapU32Channel);
+      p.max_user_bytes = cfg.payload_size;
+      break;
+    }
+    case EngineKind::kSnapPod: {
+      const uint32_t slot_align =
+          cfg.payload_align < 4u ? 4u : cfg.payload_align;
+      p.snap_word_count = (cfg.payload_size + 3u) / 4u;
+      const size_t raw_slot =
+          static_cast<size_t>(p.snap_word_count) * sizeof(std::atomic<uint32_t>);
+      p.snap_slot_stride =
+          static_cast<uint32_t>(AlignUpSize(raw_slot, slot_align));
+      align = std::max(alignof(SnapPodChannel), static_cast<size_t>(slot_align));
+      cur = AlignUpSize(sizeof(SnapPodChannel), slot_align);
+      p.data_off = cur;
+      cur += static_cast<size_t>(SnapPodChannel::kSlots) * p.snap_slot_stride;
+      p.max_user_bytes = cfg.payload_size;
+      break;
+    }
+    case EngineKind::kSnapObj: {
+      const uint32_t slot_align = cfg.payload_align;
+      p.snap_slot_stride =
+          static_cast<uint32_t>(AlignUpSize(cfg.payload_size, slot_align));
+      align = std::max(alignof(SnapObjChannel), static_cast<size_t>(slot_align));
+      cur = AlignUpSize(sizeof(SnapObjChannel), slot_align);
+      p.data_off = cur;
+      cur += static_cast<size_t>(SnapObjChannel::kInlineSlots) *
+             p.snap_slot_stride;
+      p.max_user_bytes = cfg.payload_size;
+#if !UMX_SINGLE_CORE_MCU
+      p.obj_ov_payload_off = static_cast<uint32_t>(
+          AlignUpSize(sizeof(SnapObjChannel::ObjSlotCtrl), slot_align));
+#endif
+      break;
+    }
+    case EngineKind::kSlotRing: {
+      const bool is_bytes = (cfg.payload_kind == PayloadKind::kBytes);
+      if (is_bytes) {
+        uint32_t gran = cfg.payload_align < 32u ? 32u : cfg.payload_align;
+        gran = RoundUpPow2U32(gran);
+        uint32_t caps = static_cast<uint32_t>((cfg.depth + gran - 1u) / gran);
+        if (caps < 4u) caps = 4u;
+        p.slot_opt.capacity = RoundUpPow2U32(caps);
+        p.slot_opt.granule_bytes = gran;
+      } else {
+        p.slot_opt.capacity = cfg.depth < 2u ? 2u : RoundUpPow2U32(cfg.depth);
+      }
+      p.slot_opt.enable_notify = false;
+      p.slot_opt.notify_hooks = nullptr;
+
+      const uint32_t elem_sz = is_bytes ? 1u : cfg.payload_size;
+      const auto layout = zeroring::detail::SlotPubSubRingCore::ComputeLayout(
+          p.slot_opt, elem_sz, cfg.payload_align, is_bytes);
+      const size_t ext_align = std::max(
+          std::max<size_t>(alignof(void *),
+                           std::max<size_t>(cfg.payload_align, layout.data_align)),
+          static_cast<size_t>(zeroring::kCacheLineSize));
+      align = std::max(alignof(SlotRingChannel), ext_align);
+      cur = AlignUpSize(sizeof(SlotRingChannel), ext_align);
+      p.data_off = cur;
+      p.slot_ext_bytes = layout.total_bytes;
+      cur += p.slot_ext_bytes;
+      p.max_user_bytes =
+          is_bytes ? (((p.slot_opt.capacity >> 1u) * p.slot_opt.granule_bytes) -
+                      static_cast<uint32_t>(sizeof(uint32_t)))
+                   : cfg.payload_size;
+      break;
+    }
+    case EngineKind::kMpmcRing: {
+      const bool is_bytes = (cfg.payload_kind == PayloadKind::kBytes);
+      p.mpmc_frame_align = std::max<uint32_t>(
+          cfg.payload_align,
+          static_cast<uint32_t>(zeroring::kDefaultFrameAlign));
+      p.mpmc_payload_off = p.mpmc_frame_align;
+
+      if (is_bytes) {
+        p.mpmc_elem_size = 1u;
+        const size_t min_cap = std::max<size_t>(
+            static_cast<size_t>(p.mpmc_frame_align) * 4u, cfg.depth);
+        zeroring::MpmcOptions mopt{};
+        mopt.capacity_bytes = min_cap;
+        p.mpmc_cap_bytes = zeroring::detail::MpmcRingCore::NormalizeCapacityBytes(
+            mopt, 1u, p.mpmc_frame_align, p.mpmc_payload_off);
+        p.max_user_bytes =
+            static_cast<uint32_t>(p.mpmc_cap_bytes - p.mpmc_payload_off);
+      } else {
+        const uint32_t qd_pow2 =
+            RoundUpPow2U32(cfg.depth < 2u ? 2u : cfg.depth);
+        const uint32_t raw_fb = zeroring::detail::FrameBytesRuntime(
+            1u, cfg.payload_size, p.mpmc_frame_align, p.mpmc_payload_off);
+        const uint32_t stride_fb = RoundUpPow2U32(raw_fb);
+        if (static_cast<uint64_t>(stride_fb) * qd_pow2 >
+            zeroring::detail::MpmcRingCore::kMaxBufferBytes) {
+          return false;
+        }
+        p.mpmc_elem_size = stride_fb - p.mpmc_payload_off;
+        p.mpmc_cap_bytes = stride_fb * qd_pow2;
+        p.max_user_bytes = cfg.payload_size;
+      }
+
+#if ZERORING_HAS_PMR
+      const bool embed_arena = is_static;
+#else
+      const bool embed_arena = true;
+#endif
+      const size_t base_struct_sz = sizeof(MpmcRingChannel);
+      const size_t base_struct_al = alignof(MpmcRingChannel);
+      align = base_struct_al;
+      cur = base_struct_sz;
+      if (embed_arena) {
+        const size_t arena_al = std::max<size_t>(
+            std::max<size_t>(p.mpmc_frame_align, alignof(std::max_align_t)),
+            static_cast<size_t>(zeroring::kCacheLineSize));
+        align = std::max(align, arena_al);
+        cur = AlignUpSize(cur, arena_al);
+        p.data_off = cur;
+        cur += p.mpmc_cap_bytes;
+      }
+
+      if (is_static) {
+        cur = AlignUpSize(cur, alignof(MpmcReaderState));
+        p.pool_off = cur;
+        cur += kStaticMpmcReaderPoolCount * sizeof(MpmcReaderState);
+        align = std::max(align, alignof(MpmcReaderState));
+      }
+      break;
+    }
+  }
+
+  if (cfg.static_meta == nullptr) {
+    cur = AlignUpSize(cur, alignof(umx_topic_meta_t));
+    p.meta_off = cur;
+    cur += sizeof(umx_topic_meta_t);
+    p.name_off = cur;
+    cur += path_buf_len;
+    align = std::max(align, alignof(umx_topic_meta_t));
+  }
+
+  p.block_align = align;
+  p.total_bytes = cur;
+  *out = p;
+  return true;
+}
+
+bool SeedInitialValue(ChannelBacking *b, umx_init_fn_t init_fn,
+                      const RawChannelConfig &cfg) noexcept {
+  if (!init_fn) return true;
+
+  switch (b->engine_kind) {
+    case EngineKind::kSnapU32: {
+      auto *s = reinterpret_cast<SnapU32Channel *>(b);
+      uint32_t val = 0u;
+      init_fn(&val);
+      s->value.store(val, std::memory_order_release);
+      (void)BumpSnapSeq(&b->hot);
       return true;
     }
-    if (kind == zeroring::detail::MpmcRingCore::kKindSkip) {
-      const uint32_t step = hdr & zeroring::detail::MpmcRingCore::kPayloadMask;
-      if (step == 0u || step > dist - (scan - cp)) break;
-      scan += step;
-      continue;
+    case EngineKind::kSnapPod: {
+      auto *s = reinterpret_cast<SnapPodChannel *>(b);
+      uint32_t idx = 0u;
+      uint32_t cver = 0u;
+      if (!s->AcquireWriteSlot(&idx, &cver)) return false;
+      alignas(16) uint8_t sbo[128]{};
+      void *tmp = sbo;
+      void *heap_tmp = nullptr;
+      if (cfg.payload_size > sizeof(sbo) || cfg.payload_align > 16u) {
+        heap_tmp = pal::AllocAligned(cfg.payload_size, cfg.payload_align);
+        if (!heap_tmp) {
+          s->DiscardSlot(idx, cver);
+          return false;
+        }
+        ::memset(heap_tmp, 0, cfg.payload_size);
+        tmp = heap_tmp;
+      }
+      init_fn(tmp);
+      s->WriteSlotWords(idx, tmp);
+      if (heap_tmp) pal::FreeAligned(heap_tmp);
+      s->CommitSlot(idx, cver, /*notify=*/false);
+      return true;
     }
-    break;
+    case EngineKind::kSnapObj: {
+      auto *s = reinterpret_cast<SnapObjChannel *>(b);
+      uint32_t idx = 0u;
+      if (!s->AcquireWriteSlot(&idx)) return false;
+      init_fn(s->PayloadAt(idx));
+      s->PublishSlot(idx, /*notify=*/false);
+      return true;
+    }
+    case EngineKind::kSlotRing: {
+      auto *r = reinterpret_cast<SlotRingChannel *>(b);
+      alignas(16) uint8_t sbo[128]{};
+      void *tmp = sbo;
+      void *heap_tmp = nullptr;
+      if (cfg.payload_size > sizeof(sbo) || cfg.payload_align > 16u) {
+        heap_tmp = pal::AllocAligned(cfg.payload_size, cfg.payload_align);
+        if (!heap_tmp) return false;
+        ::memset(heap_tmp, 0, cfg.payload_size);
+        tmp = heap_tmp;
+      }
+      init_fn(tmp);
+      const bool ok = r->slot_core.try_publish_fixed_raw(tmp, cfg.payload_size);
+      if (heap_tmp) pal::FreeAligned(heap_tmp);
+      return ok;
+    }
+    case EngineKind::kMpmcRing: {
+      auto *c = GetMpmcCore(b);
+      uint32_t pos = 0u;
+      uint32_t fb = 0u;
+      if (!c->try_reserve_raw(1u, pos, fb)) return false;
+      const uint32_t frame_off = pos & c->mask();
+      init_fn(c->payload_ptr(frame_off));
+      c->store_header(frame_off, zeroring::detail::kFrameKindData | 1u,
+                      std::memory_order_release);
+      c->on_frame_committed(1u);
+      return true;
+    }
   }
   return false;
 }
 
-}  // namespace
+ChannelBacking *CreateEngineChannel(DomainContext *domain, const char *path,
+                                    const RawChannelConfig &cfg,
+                                    void *static_buf, size_t static_bytes,
+                                    umx_err *out_err) noexcept {
+  const bool is_static = (static_buf != nullptr);
+  const size_t path_len = ::strlen(path);
 
-void RetainDomain(DomainContext *dc) noexcept {
-  if (dc) {
-    dc->refcount.fetch_add(1u, std::memory_order_acq_rel);
+  EngineLayoutPlan plan{};
+  if (!BuildEngineLayoutPlan(cfg, is_static, path_len + 1u, &plan)) {
+    if (out_err) *out_err = UMX_ERR_INVALID;
+    return nullptr;
   }
-}
 
-void ReleaseDomain(DomainContext *dc) noexcept {
-  if (!dc) {
-    return;
-  }
-  uint32_t cur = dc->refcount.load(std::memory_order_acquire);
-  while (cur > 1u) {
-    if (dc->refcount.compare_exchange_weak(cur, cur - 1u,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire)) {
-      return;
+  void *base_mem = nullptr;
+  if (is_static) {
+    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(static_buf);
+    const uintptr_t aligned_addr = AlignUpAddr(raw_addr, plan.block_align);
+    const size_t align_pad = static_cast<size_t>(aligned_addr - raw_addr);
+    if (static_bytes < align_pad ||
+        (static_bytes - align_pad) < plan.total_bytes) {
+      if (out_err) *out_err = UMX_ERR_NO_MEM;
+      return nullptr;
     }
-  }
-
-  bool should_delete = false;
-  {
-    pal::LockGuard<pal::Mutex> lk(g_proc_reg.Mu());
-    if (dc->refcount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-      g_proc_reg.UnlinkDomainLocked(dc);
-      should_delete = true;
-    }
-  }
-  if (should_delete) {
-    pal::Delete(dc);
-  }
-}
-
-umx_err AcquireOrCreateDomain(const char *domain, const NodeOptions &opts,
-                              DomainContext **out) noexcept {
-  if (!domain || !out) {
-    return UMX_ERR_INVALID;
-  }
-  *out = nullptr;
-  pal::LockGuard<pal::Mutex> lk(g_proc_reg.Mu());
-  DomainContext *existing = g_proc_reg.FindDomainLocked(domain);
-  if (existing) {
-    RetainDomain(existing);
-    *out = existing;
-    return UMX_OK;
-  }
-
-  auto *dc = pal::New<DomainContext>();
-  if (!dc) {
-    return UMX_ERR_NO_MEM;
-  }
-  const size_t dlen = ::strlen(domain);
-  ::memcpy(dc->domain, domain, dlen + 1u);
-
-  if (::strcmp(domain, "default") == 0) {
-    dc->is_default = true;
-    dc->hub_id = 0u;
-    if (!DefaultNotifyHub()) {
-      pal::Delete(dc);
-      return UMX_ERR_NO_MEM;
-    }
+    base_mem = reinterpret_cast<void *>(aligned_addr);
+    ::memset(base_mem, 0, plan.total_bytes);
   } else {
-    dc->is_default = false;
-    auto *h = ::new (static_cast<void *>(dc->owned_hub_raw)) NotifyHub(0u);
-    dc->owned_hub_inited = true;
-    const umx_err crc = h->Configure(opts.dispatcher, opts.dispatcher_mode,
-                                     opts.event_ring_capacity);
-    if (crc != UMX_OK) {
-      pal::Delete(dc);
-      return crc;
+    base_mem = pal::AllocAligned(plan.total_bytes, plan.block_align);
+    if (!base_mem) {
+      if (out_err) *out_err = UMX_ERR_NO_MEM;
+      return nullptr;
     }
-    if (!RegisterDynamicHub(h, &dc->hub_id)) {
-      pal::Delete(dc);
-      return UMX_ERR_NO_MEM;
+    ::memset(base_mem, 0, plan.total_bytes);
+  }
+
+  auto *raw_bytes = static_cast<uint8_t *>(base_mem);
+  const umx_topic_meta_t *meta_ptr = cfg.static_meta;
+  uint8_t bflags = is_static ? kBackingStatic : 0u;
+  if (!meta_ptr) {
+    auto *dyn_meta =
+        reinterpret_cast<umx_topic_meta_t *>(raw_bytes + plan.meta_off);
+    char *name_dst = reinterpret_cast<char *>(raw_bytes + plan.name_off);
+    ::memcpy(name_dst, path, path_len + 1u);
+    dyn_meta->name = name_dst;
+    dyn_meta->type_hash = cfg.type_hash;
+    dyn_meta->payload_size = cfg.payload_size;
+    dyn_meta->depth = cfg.depth;
+    dyn_meta->payload_align = static_cast<uint16_t>(cfg.payload_align);
+    dyn_meta->payload_kind = static_cast<uint8_t>(cfg.payload_kind);
+    dyn_meta->flags = static_cast<uint8_t>(cfg.flags);
+    dyn_meta->init_fn = cfg.init_fn;
+    meta_ptr = dyn_meta;
+    bflags |= kBackingOwnsMeta;
+  }
+
+  ChannelBacking *b = nullptr;
+  const bool is_lossless = (cfg.flags == UMX_LOSSLESS);
+
+  switch (plan.kind) {
+    case EngineKind::kSnapU32: {
+      auto *s = ::new (base_mem) SnapU32Channel();
+      b = &s->base;
+      break;
+    }
+    case EngineKind::kSnapPod: {
+      auto *s = ::new (base_mem) SnapPodChannel();
+      s->payload_size = cfg.payload_size;
+      s->slot_stride = plan.snap_slot_stride;
+      s->word_count = plan.snap_word_count;
+      s->slots_base = raw_bytes + plan.data_off;
+      for (uint32_t i = 0u; i < SnapPodChannel::kSlots; ++i) {
+        auto *w = s->SlotWords(i);
+        for (uint32_t k = 0u; k < s->word_count; ++k) {
+          ::new (&w[k]) std::atomic<uint32_t>(0u);
+        }
+      }
+      b = &s->base;
+      break;
+    }
+    case EngineKind::kSnapObj: {
+      auto *s = ::new (base_mem) SnapObjChannel();
+      s->ops = cfg.object_ops;
+      s->payload_size = cfg.payload_size;
+      s->payload_align = cfg.payload_align;
+      s->slot_stride = plan.snap_slot_stride;
+      s->inline_slots_base = raw_bytes + plan.data_off;
+#if !UMX_SINGLE_CORE_MCU
+      s->overflow_payload_off = plan.obj_ov_payload_off;
+#endif
+      b = &s->base;
+      break;
+    }
+    case EngineKind::kSlotRing: {
+      zeroring::SlotPubSubOptions sopt = plan.slot_opt;
+      sopt.external_buffer = raw_bytes + plan.data_off;
+      sopt.external_bytes = plan.slot_ext_bytes;
+      const bool is_bytes = (cfg.payload_kind == PayloadKind::kBytes);
+      auto *r = ::new (base_mem) SlotRingChannel(
+          sopt, is_bytes ? 1u : cfg.payload_size, cfg.payload_align, is_bytes,
+          plan.max_user_bytes);
+      if (is_bytes) {
+        r->max_user_bytes =
+            static_cast<uint32_t>(r->slot_core.max_var_payload_bytes());
+      }
+      b = &r->base;
+      break;
+    }
+    case EngineKind::kMpmcRing: {
+#if ZERORING_HAS_PMR
+      const bool embed_arena = is_static;
+#else
+      const bool embed_arena = true;
+#endif
+      zeroring::MpmcOptions mopt{};
+      mopt.capacity_bytes = plan.mpmc_cap_bytes;
+      mopt.overflow_policy = is_lossless ? zeroring::OverflowPolicy::kWaitAllReaders
+                                         : zeroring::OverflowPolicy::kDropOldest;
+      mopt.retention_policy = zeroring::RetentionPolicy::kDefault;
+      mopt.drop_when_no_readers = false;
+      mopt.notify_hooks = nullptr;
+      mopt.memory = GetUmxMemoryResource();
+      if (embed_arena) {
+        mopt.external_buffer = raw_bytes + plan.data_off;
+        mopt.external_bytes = plan.mpmc_cap_bytes;
+      }
+
+      auto *m = ::new (base_mem) MpmcRingChannel(
+          mopt, plan.mpmc_elem_size, plan.mpmc_frame_align,
+          plan.mpmc_payload_off, cfg.object_ops);
+      if (m->mpmc_core.arena().data() == nullptr) {
+        m->~MpmcRingChannel();
+        if (!is_static) pal::FreeAligned(base_mem);
+        if (out_err) *out_err = UMX_ERR_NO_MEM;
+        return nullptr;
+      }
+      m->max_user_bytes = plan.max_user_bytes;
+      if (is_static) {
+        m->static_reader_pool =
+            reinterpret_cast<MpmcReaderState *>(raw_bytes + plan.pool_off);
+        m->static_reader_pool_count = kStaticMpmcReaderPoolCount;
+        for (uint32_t i = 0u; i < kStaticMpmcReaderPoolCount; ++i) {
+          ::new (&m->static_reader_pool[i]) MpmcReaderState();
+          m->static_reader_pool[i].from_static_pool = true;
+        }
+      }
+      if (is_lossless) {
+        m->uses_g0_floor = true;
+        if (m->mpmc_core.attach_consumer_group(
+                0u, zeroring::SubscribeStart::kOldestAvailable,
+                /*is_strict=*/true, /*attach_pin=*/nullptr) != nullptr) {
+          m->g0_floor_attached = true;
+        }
+      }
+      b = &m->base;
+      break;
     }
   }
 
-  g_proc_reg.InsertDomainLocked(dc);
-  *out = dc;
+  b->refcount.store(1u, std::memory_order_relaxed);
+  b->engine_kind = plan.kind;
+  b->encoding = static_cast<uint8_t>(cfg.encoding);
+  b->backing_flags = bflags;
+  b->meta = meta_ptr;
+  b->domain = domain;
+  RetainDomainStorage(domain);
+  b->next = nullptr;
+  b->hot.notify_topic_id.store(
+      ChannelHotHeader::PackNotifyId(domain ? domain->hub_id : 0u, 0u),
+      std::memory_order_release);
+
+  if (cfg.init_fn != nullptr) {
+    if (!SeedInitialValue(b, cfg.init_fn, cfg)) {
+      DestroyChannelBacking(b);
+      if (out_err) *out_err = UMX_ERR_NO_MEM;
+      return nullptr;
+    }
+  }
+
+  if (out_err) *out_err = UMX_OK;
+  return b;
+}
+
+umx_err CheckContractCompat(const ChannelBacking *b,
+                            const RawChannelConfig &cfg) noexcept {
+  const umx_topic_meta_t *m = b->meta;
+  const PayloadKind existing_kind = static_cast<PayloadKind>(m->payload_kind);
+  if ((existing_kind == PayloadKind::kBytes) !=
+      (cfg.payload_kind == PayloadKind::kBytes)) {
+    return UMX_ERR_MODE_MISMATCH;
+  }
+  if (existing_kind != cfg.payload_kind) {
+    return UMX_ERR_TYPE_MISMATCH;
+  }
+  if (cfg.payload_kind != PayloadKind::kBytes) {
+    if (m->payload_size != cfg.payload_size ||
+        m->payload_align != cfg.payload_align) {
+      return UMX_ERR_TYPE_MISMATCH;
+    }
+  }
+  if (cfg.type_hash != 0u && m->type_hash != 0u &&
+      cfg.type_hash != m->type_hash) {
+    return UMX_ERR_TYPE_MISMATCH;
+  }
+  if ((static_cast<uint32_t>(m->flags) & kPublicTopicFlagMask) != cfg.flags) {
+    return UMX_ERR_MODE_MISMATCH;
+  }
+  if (m->depth != cfg.depth) {
+    return UMX_ERR_MODE_MISMATCH;
+  }
   return UMX_OK;
 }
 
-void RetainBacking(ChannelBacking *b) noexcept {
-  if (b) {
-    b->refcount.fetch_add(1u, std::memory_order_acq_rel);
+ChannelBacking *FindChannelLocked(DomainContext *d, const char *path) noexcept {
+  for (ChannelBacking *b = d->channels_head; b != nullptr; b = b->next) {
+    if (b->meta && b->meta->name && ::strcmp(b->meta->name, path) == 0) {
+      return b;
+    }
   }
+  return nullptr;
 }
 
-void ReleaseBacking(ChannelBacking *b) noexcept {
-  if (!b) return;
-  if (!b->in_process_registry) {
-    if (b->refcount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-      pal::Delete(b);
+umx_err EnsureChannelRetained(DomainContext *d, const char *path,
+                              const RawChannelConfig &cfg,
+                              ChannelBacking **out_b) noexcept {
+  const umx_err vrc = ValidateRawConfig(path, cfg);
+  if (vrc != UMX_OK) return vrc;
+
+  {
+    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+    if (ChannelBacking *ex = FindChannelLocked(d, path)) {
+      const umx_err crc = CheckContractCompat(ex, cfg);
+      if (crc != UMX_OK) return crc;
+      RetainBacking(ex);
+      *out_b = ex;
+      return UMX_OK;
     }
-    return;
   }
 
-  uint32_t cur = b->refcount.load(std::memory_order_acquire);
-  while (cur > 1u) {
-    if (b->refcount.compare_exchange_weak(cur, cur - 1u,
-                                          std::memory_order_acq_rel,
-                                          std::memory_order_acquire)) {
+  umx_err crc = UMX_OK;
+  ChannelBacking *cand =
+      CreateEngineChannel(d, path, cfg, nullptr, 0u, &crc);
+  if (!cand) return crc;
+
+  ChannelBacking *winner = nullptr;
+  {
+    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+    if (ChannelBacking *ex = FindChannelLocked(d, path)) {
+      const umx_err krc = CheckContractCompat(ex, cfg);
+      if (krc != UMX_OK) {
+        winner = nullptr;
+        crc = krc;
+      } else {
+        RetainBacking(ex);
+        winner = ex;
+      }
+    } else {
+      cand->next = d->channels_head;
+      d->channels_head = cand;
+      RetainBacking(cand);  // 1 ref for domain list, 1 ref for caller
+      winner = cand;
+      cand = nullptr;
+    }
+  }
+
+  if (cand) {
+    DestroyChannelBacking(cand);
+  }
+  if (!winner) return crc;
+  *out_b = winner;
+  return UMX_OK;
+}
+
+DomainContext *AcquireDomain(const NodeOptions &opts, umx_err *out_err) noexcept {
+  const char *dname = (opts.domain && opts.domain[0] != '\0') ? opts.domain
+                                                              : kDefaultDomainName;
+  if (!ValidateDomainName(dname)) {
+    if (out_err) *out_err = UMX_ERR_INVALID;
+    return nullptr;
+  }
+
+  pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+  for (DomainContext *d = g_registry.domains_head; d != nullptr; d = d->next) {
+    if (::strcmp(d->name, dname) == 0) {
+      d->node_refcount.fetch_add(1u, std::memory_order_relaxed);
+      if (out_err) *out_err = UMX_OK;
+      return d;
+    }
+  }
+
+  auto *d = pal::New<DomainContext>();
+  if (!d) {
+    if (out_err) *out_err = UMX_ERR_NO_MEM;
+    return nullptr;
+  }
+  const size_t dlen = ::strlen(dname);
+  ::memcpy(d->name, dname, dlen + 1u);
+  d->dispatcher_mode = opts.dispatcher_mode;
+
+  uint32_t dyn_hub_id = 0u;
+  auto *hub = pal::New<NotifyHub>(0u);
+  if (hub && RegisterDynamicHub(hub, &dyn_hub_id)) {
+    const umx_err cfg_rc =
+        hub->Configure(opts.dispatcher, opts.dispatcher_mode, kDefaultEventRingCap);
+    if (cfg_rc != UMX_OK) {
+      hub->Shutdown();
+      pal::Delete(hub);
+      pal::Delete(d);
+      if (out_err) *out_err = cfg_rc;
+      return nullptr;
+    }
+    d->notify_hub = hub;
+    d->hub_id = dyn_hub_id;
+    d->owns_hub = true;
+  } else {
+    if (hub) pal::Delete(hub);
+    d->notify_hub = DefaultNotifyHub();
+    d->hub_id = 0u;
+    d->owns_hub = false;
+  }
+
+  d->next = g_registry.domains_head;
+  g_registry.domains_head = d;
+  if (out_err) *out_err = UMX_OK;
+  return d;
+}
+
+void ReleaseDomain(DomainContext *d) noexcept {
+  if (!d) return;
+  ChannelBacking *channels_to_release = nullptr;
+  {
+    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+    if (d->node_refcount.fetch_sub(1u, std::memory_order_acq_rel) != 1u) {
       return;
     }
+    DomainContext **pp = &g_registry.domains_head;
+    while (*pp != nullptr) {
+      if (*pp == d) {
+        *pp = d->next;
+        d->next = nullptr;
+        break;
+      }
+      pp = &((*pp)->next);
+    }
+    channels_to_release = d->channels_head;
+    d->channels_head = nullptr;
   }
 
-  bool should_delete = false;
-  {
-    pal::LockGuard<pal::Mutex> lk(g_proc_reg.Mu());
-    if (b->refcount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-      g_proc_reg.UnlinkLocked(b);
-      should_delete = true;
+  ChannelBacking *cur = channels_to_release;
+  while (cur != nullptr) {
+    ChannelBacking *nxt = cur->next;
+    cur->next = nullptr;
+    ReleaseBacking(cur);
+    cur = nxt;
+  }
+
+  ReleaseDomainStorage(d);
+}
+
+TopicInfo MakeTopicInfo(const ChannelBacking *b) noexcept {
+  TopicInfo info{};
+  if (!b || !b->meta) return info;
+  info.topic = b->meta->name;
+  info.type_hash = b->meta->type_hash;
+  info.payload_size = b->meta->payload_size;
+  info.payload_align = b->meta->payload_align;
+  info.queue_depth = b->meta->depth;
+  info.payload_kind = static_cast<PayloadKind>(b->meta->payload_kind);
+  info.encoding = static_cast<Encoding>(b->encoding);
+  info.flags = static_cast<uint8_t>(b->public_flags());
+  const uint32_t ep = b->hot.active_endpoints.load(std::memory_order_acquire);
+  info.active_pubs = static_cast<uint16_t>(ep & 0xFFFFu);
+  info.active_subs = static_cast<uint16_t>(ep >> 16u);
+  return info;
+}
+
+bool SubHasDataPred(void *ctx) noexcept {
+  return ctx && static_cast<const SubscriberBase *>(ctx)->HasData();
+}
+
+// Helper for reading a single fixed/var MpmcRing frame sequentially or latest.
+template <bool IsLatest>
+bool MpmcScanAndClaim(zeroring::detail::MpmcRingCore *c, MpmcReaderState *rs,
+                      zeroring::detail::HazardPinTable::PinSlot *&out_pin,
+                      uint32_t &out_off, uint32_t &out_cnt) noexcept {
+  if (!IsLatest) {
+    for (;;) {
+      zeroring::detail::MpmcClaimedSpan span;
+      auto *pin = c->claim_sub_batch_raw(
+          rs->group, rs->primary_pin, zeroring::ConsumePolicy::kSequential, 1u,
+          span);
+      if (!pin) return false;
+
+      uint32_t scan = span.start_pos;
+      while (scan != span.end_pos) {
+        const uint32_t off = scan & c->mask();
+        const uint32_t hdr = c->load_header(off, std::memory_order_acquire);
+        const uint32_t kind = hdr & zeroring::detail::kFrameKindMask;
+        if (ZERORING_LIKELY(zeroring::detail::IsFrameDataKind(kind))) {
+          out_pin = pin;
+          out_off = off;
+          out_cnt = hdr & zeroring::detail::kFramePayloadMask;
+          return true;
+        }
+        if (kind == zeroring::detail::kFrameKindSkip) {
+          scan += (hdr & zeroring::detail::kFramePayloadMask);
+        } else {
+          break;
+        }
+      }
+      c->release_pin_batch(pin);
     }
   }
-  if (should_delete) {
-    pal::Delete(b);
+
+  zeroring::detail::HazardPinTable::PinSlot *best_pin = nullptr;
+  uint32_t best_off = 0u;
+  uint32_t best_cnt = 0u;
+  uint32_t best_fb = 0u;
+  uint32_t dropped_frames_total = 0u;
+  uint32_t dropped_bytes_total = 0u;
+
+  for (uint32_t pass = 0u; pass < 16u; ++pass) {
+    zeroring::detail::MpmcClaimedSpan span;
+    auto *pin = c->claim_sub_batch_raw(
+        rs->group, rs->primary_pin, zeroring::ConsumePolicy::kSequential,
+        zeroring::detail::MpmcRingCore::kMaxBatchFrames, span);
+    if (!pin) break;
+
+    uint32_t scan = span.start_pos;
+    uint32_t last_off = 0u;
+    uint32_t last_cnt = 0u;
+    uint32_t data_frames = 0u;
+    uint32_t data_bytes_sum = 0u;
+    uint32_t last_fb = 0u;
+
+    while (scan != span.end_pos) {
+      const uint32_t off = scan & c->mask();
+      const uint32_t hdr = c->load_header(off, std::memory_order_acquire);
+      const uint32_t kind = hdr & zeroring::detail::kFrameKindMask;
+      if (ZERORING_LIKELY(zeroring::detail::IsFrameDataKind(kind))) {
+        const uint32_t cnt = hdr & zeroring::detail::kFramePayloadMask;
+        const uint32_t fb = c->frame_bytes(cnt);
+        last_off = off;
+        last_cnt = cnt;
+        data_bytes_sum += fb;
+        last_fb = fb;
+        ++data_frames;
+        scan += fb;
+      } else if (kind == zeroring::detail::kFrameKindSkip) {
+        scan += (hdr & zeroring::detail::kFramePayloadMask);
+      } else {
+        break;
+      }
+    }
+
+    if (data_frames == 0u) {
+      c->release_pin_batch(pin);
+      continue;
+    }
+
+    if (best_pin != nullptr) {
+      dropped_frames_total += 1u;
+      dropped_bytes_total += best_fb;
+      c->release_pin_batch(best_pin);
+    }
+    dropped_frames_total += (data_frames - 1u);
+    dropped_bytes_total += (data_bytes_sum - last_fb);
+    best_pin = pin;
+    best_off = last_off;
+    best_cnt = last_cnt;
+    best_fb = last_fb;
   }
+
+  if (!best_pin) return false;
+  if (dropped_frames_total > 0u) {
+    rs->embedded_group.dropped_frames.fetch_add(dropped_frames_total,
+                                                std::memory_order_relaxed);
+    rs->embedded_group.dropped_bytes.fetch_add(dropped_bytes_total,
+                                               std::memory_order_relaxed);
+  }
+  out_pin = best_pin;
+  out_off = best_off;
+  out_cnt = best_cnt;
+  return true;
 }
 
-PayloadKind BackingPayloadKind(const ChannelBacking *b) noexcept {
-  return b ? static_cast<PayloadKind>(b->contract.payload_kind)
-           : PayloadKind::kFixed;
+}  // namespace
+
+// ============================================================================
+// BytesView
+// ============================================================================
+
+void BytesView::MoveFrom(BytesView &other) noexcept {
+  backing_ = other.backing_;
+  heap_buf_ = other.heap_buf_;
+  data_ = other.data_;
+  mpmc_pin_ = other.mpmc_pin_;
+  size_ = other.size_;
+  meta_ = other.meta_;
+
+  other.backing_ = nullptr;
+  other.heap_buf_ = nullptr;
+  other.data_ = nullptr;
+  other.mpmc_pin_ = nullptr;
+  other.size_ = 0u;
+  other.meta_ = SampleMeta{};
 }
 
-const ChannelContractHeader *BackingContract(const ChannelBacking *b) noexcept {
-  return b ? &b->contract : nullptr;
+void BytesView::Reset() noexcept {
+  if (mpmc_pin_ && backing_) {
+    if (auto *c = GetMpmcCore(backing_)) {
+      c->release_pin_batch(
+          static_cast<zeroring::detail::HazardPinTable::PinSlot *>(mpmc_pin_));
+    }
+    mpmc_pin_ = nullptr;
+  }
+  if (heap_buf_) {
+    pal::FreeAligned(heap_buf_);
+    heap_buf_ = nullptr;
+  }
+  if (backing_) {
+    ReleaseBacking(backing_);
+    backing_ = nullptr;
+  }
+  data_ = nullptr;
+  size_ = 0u;
+  meta_ = SampleMeta{};
 }
 
 // ============================================================================
-// detail::LoanBase
+// WaitItem & WakerRegistration
 // ============================================================================
 
-LoanBase::LoanBase(LoanBase &&other) noexcept { MoveFrom(other); }
+namespace {
 
-LoanBase &LoanBase::operator=(LoanBase &&other) noexcept {
-  if (this != &other) {
-    Discard();
-    MoveFrom(other);
-  }
-  return *this;
+inline detail::WatcherNode *WakerNodePtr(uint8_t *storage) noexcept {
+  return reinterpret_cast<detail::WatcherNode *>(storage);
 }
+
+inline const detail::WatcherNode *WakerNodePtr(const uint8_t *storage) noexcept {
+  return reinterpret_cast<const detail::WatcherNode *>(storage);
+}
+
+}  // namespace
+
+bool WaitItem::valid() const noexcept {
+  return sub_ != nullptr && sub_->valid();
+}
+
+WakerRegistration::WakerRegistration() noexcept {
+  static_assert(sizeof(detail::WatcherNode) <= kNodeStorageBytes,
+                "WakerRegistration::kNodeStorageBytes too small for WatcherNode");
+  static_assert(alignof(detail::WatcherNode) <= alignof(void *),
+                "WakerRegistration::storage_ alignment insufficient");
+  ::new (static_cast<void *>(storage_)) detail::WatcherNode{};
+}
+
+WakerRegistration::~WakerRegistration() noexcept {
+  Unregister();
+  WakerNodePtr(storage_)->~WatcherNode();
+}
+
+umx_err WakerRegistration::RegisterBase(const detail::SubscriberBase &sub,
+                                        const umx_waker_t &waker,
+                                        bool wake_on_add) noexcept {
+  Unregister();
+  if (!sub.valid()) return sub.error() != UMX_OK ? sub.error() : UMX_ERR_INVALID;
+  detail::ChannelBacking *b = detail::NodeAccess::SubBacking(sub);
+  if (!b) return UMX_ERR_INVALID;
+  detail::ChannelHotHeader *hot = &b->hot;
+  detail::NotifyHub *hub = detail::ResolveHubForHot(hot);
+  if (!hub) return UMX_ERR_INVALID;
+  RetainBacking(b);
+  const umx_err rc =
+      hub->RegisterWatcher(hot, WakerNodePtr(storage_), waker, wake_on_add);
+  if (rc != UMX_OK) {
+    ReleaseBacking(b);
+    return rc;
+  }
+  backing_ = b;
+  return UMX_OK;
+}
+
+void WakerRegistration::Unregister() noexcept {
+  detail::WatcherNode *node = WakerNodePtr(storage_);
+  if (node->registered && node->hub != nullptr) {
+    node->hub->UnregisterWatcher(node);
+  }
+  if (backing_ != nullptr) {
+    detail::ChannelBacking *b = backing_;
+    backing_ = nullptr;
+    ReleaseBacking(b);
+  }
+}
+
+bool WakerRegistration::active() const noexcept {
+  return WakerNodePtr(storage_)->registered;
+}
+
+namespace detail {
+
+WaitChannelItem MakeWaitChannelItem(const SubscriberBase &sub) noexcept {
+  WaitChannelItem item{};
+  if (!sub.valid()) return item;
+  item.hot = &NodeAccess::SubBacking(sub)->hot;
+  item.pred = &SubHasDataPred;
+  item.ctx = const_cast<SubscriberBase *>(&sub);
+  return item;
+}
+
+WaitChannelItem MakeWaitChannelItem(const WaitItem &item) noexcept {
+  const SubscriberBase *sub = NodeAccess::SubBase(item);
+  if (!sub) return WaitChannelItem{};
+  return MakeWaitChannelItem(*sub);
+}
+
+ChannelHotHeader *GetHotHeader(const WaitItem &item) noexcept {
+  return MakeWaitChannelItem(item).hot;
+}
+
+void RetainChannelBacking(ChannelBacking *b) noexcept { RetainBacking(b); }
+
+ChannelBacking *RetainChannelBackingForWaitItem(const WaitItem &item) noexcept {
+  const SubscriberBase *sub = NodeAccess::SubBase(item);
+  if (!sub || !sub->valid()) return nullptr;
+  ChannelBacking *b = NodeAccess::SubBacking(*sub);
+  if (!b) return nullptr;
+  RetainBacking(b);
+  return b;
+}
+
+void ReleaseChannelBacking(ChannelBacking *b) noexcept { ReleaseBacking(b); }
+
+// ============================================================================
+// LoanBase
+// ============================================================================
 
 void LoanBase::MoveFrom(LoanBase &other) noexcept {
   backing_ = other.backing_;
@@ -947,15 +1741,17 @@ void LoanBase::MoveFrom(LoanBase &other) noexcept {
   capacity_ = other.capacity_;
   frame_pos_ = other.frame_pos_;
   reserved_fb_ = other.reserved_fb_;
-  source_id_ = other.source_id_;
+  slot_idx_ = other.slot_idx_;
+  slot_ver_ = other.slot_ver_;
   err_ = other.err_;
-  is_mpmc_ = other.is_mpmc_;
+  kind_ = other.kind_;
   uses_sbo_ = other.uses_sbo_;
-
+  constructed_ = other.constructed_;
   if (uses_sbo_) {
-    const ptrdiff_t off =
-        static_cast<uint8_t *>(other.user_ptr_) - other.sbo_;
-    ::memcpy(sbo_, other.sbo_, kSboBytes);
+    ::memcpy(sbo_, other.sbo_, sizeof(sbo_));
+    const uintptr_t off =
+        reinterpret_cast<uintptr_t>(other.user_ptr_) -
+        reinterpret_cast<uintptr_t>(other.sbo_);
     user_ptr_ = sbo_ + off;
   } else {
     user_ptr_ = other.user_ptr_;
@@ -967,23 +1763,56 @@ void LoanBase::MoveFrom(LoanBase &other) noexcept {
   other.capacity_ = 0u;
   other.frame_pos_ = 0u;
   other.reserved_fb_ = 0u;
+  other.slot_idx_ = 0u;
+  other.slot_ver_ = 0u;
   other.err_ = UMX_ERR_INVALID;
-  other.is_mpmc_ = false;
+  other.kind_ = kNone;
   other.uses_sbo_ = false;
+  other.constructed_ = false;
 }
 
 void LoanBase::Discard() noexcept {
   if (backing_) {
-    if (is_mpmc_) {
-      auto &c = backing_->engine.mpmc_core;
-      const uint32_t frame_off = frame_pos_ & c.mask();
-      if (!c.try_shrink_frame_tail(frame_pos_, reserved_fb_, 0u)) {
-        c.store_header(
-            frame_off,
-            zeroring::detail::MpmcRingCore::kKindSkip | reserved_fb_,
-            std::memory_order_release);
+    switch (kind_) {
+      case kSnapU32:
+      case kSnapPodStaged:
+        if (kind_ == kSnapPodStaged) {
+          reinterpret_cast<SnapPodChannel *>(backing_)
+              ->DiscardSlot(slot_idx_, slot_ver_);
+        }
+        break;
+      case kSnapPodDirect:
+        reinterpret_cast<SnapPodChannel *>(backing_)
+            ->DiscardSlot(slot_idx_, slot_ver_);
+        break;
+      case kSnapObj:
+        reinterpret_cast<SnapObjChannel *>(backing_)
+            ->DiscardSlot(slot_idx_, constructed_);
+        break;
+      case kSlotFixed:
+      case kSlotVar:
+        break;
+      case kMpmcFixed:
+      case kMpmcVar:
+      case kObjRing: {
+        if (constructed_ && kind_ == kObjRing) {
+          auto *m = reinterpret_cast<MpmcRingChannel *>(backing_);
+          if (m->ops && m->ops->destroy) {
+            m->ops->destroy(user_ptr_);
+          }
+        }
+        auto *c = GetMpmcCore(backing_);
+        const uint32_t frame_off = frame_pos_ & c->mask();
+        if (!c->try_shrink_frame_tail(frame_pos_, reserved_fb_, 0u)) {
+          c->store_header(
+              frame_off, zeroring::detail::kFrameKindSkip | reserved_fb_,
+              std::memory_order_release);
+        }
+        c->notify_space();
+        break;
       }
-      c.notify_space();
+      default:
+        break;
     }
     if (heap_buf_) {
       pal::FreeAligned(heap_buf_);
@@ -996,40 +1825,65 @@ void LoanBase::Discard() noexcept {
   capacity_ = 0u;
   frame_pos_ = 0u;
   reserved_fb_ = 0u;
+  slot_idx_ = 0u;
+  slot_ver_ = 0u;
   err_ = UMX_ERR_INVALID;
-  is_mpmc_ = false;
+  kind_ = kNone;
   uses_sbo_ = false;
+  constructed_ = false;
 }
 
-umx_err LoanBase::SendFixed(uint64_t stamp_ns, uint16_t flags) noexcept {
+umx_err LoanBase::SendFixed() noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
   ChannelBacking *b = backing_;
+  umx_err rc = UMX_OK;
 
-  if (is_mpmc_) {
-    auto &c = b->engine.mpmc_core;
-    const uint32_t frame_off = frame_pos_ & c.mask();
-    if (b->contract.enable_meta != 0u) {
-      WriteMetaHeader(c.payload_ptr(frame_off), source_id_, stamp_ns, flags);
+  switch (kind_) {
+    case kSnapU32: {
+      auto *s = reinterpret_cast<SnapU32Channel *>(b);
+      uint32_t val = 0u;
+      ::memcpy(&val, user_ptr_, b->meta->payload_size);
+      s->value.store(val, std::memory_order_release);
+      (void)BumpSnapSeq(&b->hot);
+      NotifyChannel(&b->hot);
+      break;
     }
-    c.store_header(frame_off, zeroring::detail::MpmcRingCore::kKindData | 1u,
-                   std::memory_order_release);
-    c.on_frame_committed(1u);
-
-    backing_ = nullptr;
-    user_ptr_ = nullptr;
-    capacity_ = 0u;
-    is_mpmc_ = false;
-    err_ = UMX_ERR_INVALID;
-    ReleaseBacking(b);
-    return UMX_OK;
+    case kSnapPodDirect: {
+      auto *s = reinterpret_cast<SnapPodChannel *>(b);
+      s->CommitSlot(slot_idx_, slot_ver_, /*notify=*/true);
+      break;
+    }
+    case kSnapPodStaged: {
+      auto *s = reinterpret_cast<SnapPodChannel *>(b);
+      s->WriteSlotWords(slot_idx_, user_ptr_);
+      s->CommitSlot(slot_idx_, slot_ver_, /*notify=*/true);
+      break;
+    }
+    case kSlotFixed: {
+      auto *r = reinterpret_cast<SlotRingChannel *>(b);
+      if (r->slot_core.try_publish_fixed_raw(user_ptr_,
+                                              b->meta->payload_size)) {
+        NotifyChannel(&b->hot);
+      } else {
+        rc = UMX_ERR_BUSY;
+      }
+      break;
+    }
+    case kMpmcFixed: {
+      auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+      auto &c = m->mpmc_core;
+      const uint32_t frame_off = frame_pos_ & c.mask();
+      c.store_header(frame_off, zeroring::detail::kFrameKindData | 1u,
+                     std::memory_order_release);
+      c.on_frame_committed(1u);
+      NotifyChannel(&b->hot);
+      break;
+    }
+    default:
+      rc = UMX_ERR_INVALID;
+      break;
   }
 
-  uint8_t *wire_base = uses_sbo_ ? sbo_ : static_cast<uint8_t *>(heap_buf_);
-  if (b->contract.enable_meta != 0u) {
-    WriteMetaHeader(wire_base, source_id_, stamp_ns, flags);
-  }
-  const bool ok =
-      b->engine.slot_core.try_publish_fixed_raw(wire_base, b->fixed_wire_bytes);
   if (heap_buf_) {
     pal::FreeAligned(heap_buf_);
     heap_buf_ = nullptr;
@@ -1037,112 +1891,101 @@ umx_err LoanBase::SendFixed(uint64_t stamp_ns, uint16_t flags) noexcept {
   backing_ = nullptr;
   user_ptr_ = nullptr;
   capacity_ = 0u;
+  kind_ = kNone;
+  uses_sbo_ = false;
+  constructed_ = false;
+  err_ = UMX_ERR_INVALID;
+  ReleaseBacking(b);
+  return rc;
+}
+
+umx_err LoanBase::SendObject() noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  ChannelBacking *b = backing_;
+  umx_err rc = UMX_OK;
+
+  if (kind_ == kSnapObj) {
+    auto *s = reinterpret_cast<SnapObjChannel *>(b);
+    constructed_ = false;
+    s->PublishSlot(slot_idx_, /*notify=*/true);
+  } else if (kind_ == kObjRing) {
+    auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+    auto &c = m->mpmc_core;
+    constructed_ = false;
+    const uint32_t frame_off = frame_pos_ & c.mask();
+    c.store_header(frame_off, zeroring::detail::kFrameKindData | 1u,
+                   std::memory_order_release);
+    c.on_frame_committed(1u);
+    NotifyChannel(&b->hot);
+  } else {
+    rc = UMX_ERR_INVALID;
+  }
+
+  backing_ = nullptr;
+  user_ptr_ = nullptr;
+  capacity_ = 0u;
+  kind_ = kNone;
   uses_sbo_ = false;
   err_ = UMX_ERR_INVALID;
   ReleaseBacking(b);
-  return ok ? UMX_OK : UMX_ERR_BUSY;
+  return rc;
 }
 
-umx_err LoanBase::SendVar(uint32_t actual_len, uint64_t stamp_ns,
-                          uint16_t flags) noexcept {
+umx_err LoanBase::SendVar(uint32_t actual_len) noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  if (actual_len > capacity_ ||
-      (actual_len == 0u && backing_->meta_stride == 0u)) {
+  if (actual_len == 0u || actual_len > capacity_) {
     Discard();
     return UMX_ERR_INVALID;
   }
   ChannelBacking *b = backing_;
+  umx_err rc = UMX_OK;
 
-  if (is_mpmc_) {
-    auto &c = b->engine.mpmc_core;
-    const uint32_t frame_off = frame_pos_ & c.mask();
-    if (b->contract.enable_meta != 0u) {
-      WriteMetaHeader(c.payload_ptr(frame_off), source_id_, stamp_ns, flags);
+  if (kind_ == kSlotVar) {
+    auto *r = reinterpret_cast<SlotRingChannel *>(b);
+    if (r->slot_core.try_publish_var_raw(user_ptr_, actual_len)) {
+      NotifyChannel(&b->hot);
+    } else {
+      rc = UMX_ERR_BUSY;
     }
-    const uint32_t used_wire = b->meta_stride + actual_len;
-    const uint32_t used_fb = c.frame_bytes(used_wire);
-    const uint32_t tail_fb = reserved_fb_ - used_fb;
-    if (tail_fb > 0u) {
+    if (heap_buf_) {
+      pal::FreeAligned(heap_buf_);
+      heap_buf_ = nullptr;
+    }
+  } else if (kind_ == kMpmcVar) {
+    auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+    auto &c = m->mpmc_core;
+    const uint32_t frame_off = frame_pos_ & c.mask();
+    const uint32_t used_count = actual_len;
+    const uint32_t used_fb = c.frame_bytes(used_count);
+    if (reserved_fb_ > used_fb) {
       if (!c.try_shrink_frame_tail(frame_pos_, reserved_fb_, used_fb)) {
-        c.store_header(
-            frame_off + used_fb,
-            zeroring::detail::MpmcRingCore::kKindSkip | tail_fb,
-            std::memory_order_release);
+        c.store_header(frame_off + used_fb,
+                       zeroring::detail::kFrameKindSkip | (reserved_fb_ - used_fb),
+                       std::memory_order_release);
       }
     }
-    c.store_header(frame_off,
-                   zeroring::detail::MpmcRingCore::kKindData | used_wire,
+    c.store_header(frame_off, zeroring::detail::kFrameKindData | used_count,
                    std::memory_order_release);
-    c.on_frame_committed(used_wire);
-
-    backing_ = nullptr;
-    user_ptr_ = nullptr;
-    capacity_ = 0u;
-    is_mpmc_ = false;
-    err_ = UMX_ERR_INVALID;
-    ReleaseBacking(b);
-    return UMX_OK;
+    c.on_frame_committed(used_count);
+    NotifyChannel(&b->hot);
+  } else {
+    Discard();
+    return UMX_ERR_INVALID;
   }
 
-  uint8_t *wire_base = uses_sbo_ ? sbo_ : static_cast<uint8_t *>(heap_buf_);
-  if (b->contract.enable_meta != 0u) {
-    WriteMetaHeader(wire_base, source_id_, stamp_ns, flags);
-  }
-  const size_t used_wire = static_cast<size_t>(b->meta_stride) + actual_len;
-  const bool ok =
-      b->engine.slot_core.try_publish_var_raw(wire_base, used_wire);
-  if (heap_buf_) {
-    pal::FreeAligned(heap_buf_);
-    heap_buf_ = nullptr;
-  }
   backing_ = nullptr;
   user_ptr_ = nullptr;
   capacity_ = 0u;
+  kind_ = kNone;
   uses_sbo_ = false;
   err_ = UMX_ERR_INVALID;
   ReleaseBacking(b);
-  return ok ? UMX_OK : UMX_ERR_BUSY;
+  return rc;
 }
 
 // ============================================================================
-// detail::PublisherBase
+// PublisherBase
 // ============================================================================
-
-PublisherBase::PublisherBase(PublisherBase &&other) noexcept
-    : backing_(other.backing_),
-      source_id_(other.source_id_),
-      err_(other.err_) {
-  other.backing_ = nullptr;
-  other.source_id_ = 0u;
-  other.err_ = UMX_ERR_INVALID;
-}
-
-PublisherBase &PublisherBase::operator=(PublisherBase &&other) noexcept {
-  if (this != &other) {
-    Close();
-    backing_ = other.backing_;
-    source_id_ = other.source_id_;
-    err_ = other.err_;
-    other.backing_ = nullptr;
-    other.source_id_ = 0u;
-    other.err_ = UMX_ERR_INVALID;
-  }
-  return *this;
-}
-
-umx_err PublisherBase::Bind(ChannelBacking *b, uint32_t source_id) noexcept {
-  Close();
-  if (!b) {
-    err_ = UMX_ERR_INVALID;
-    return err_;
-  }
-  b->hot.active_endpoints.fetch_add(ChannelHotHeader::kPubStep,
-                                    std::memory_order_acq_rel);
-  backing_ = b;
-  source_id_ = source_id;
-  err_ = UMX_OK;
-  return UMX_OK;
-}
 
 void PublisherBase::Close() noexcept {
   if (backing_) {
@@ -1154,135 +1997,12 @@ void PublisherBase::Close() noexcept {
   err_ = UMX_ERR_INVALID;
 }
 
+TopicInfo PublisherBase::Info() const noexcept {
+  return MakeTopicInfo(backing_);
+}
+
 PayloadKind PublisherBase::payload_kind() const noexcept {
-  return BackingPayloadKind(backing_);
-}
-
-const ChannelContractHeader *PublisherBase::contract() const noexcept {
-  return BackingContract(backing_);
-}
-
-uint32_t PublisherBase::SubscriberCount() const noexcept {
-  return valid() ? backing_->hot.active_subs() : 0u;
-}
-
-umx_err PublisherBase::PublishFixed(const void *data, uint64_t stamp_ns,
-                                    uint16_t flags) noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  if (!data) return UMX_ERR_INVALID;
-
-  ChannelBacking *b = backing_;
-  const uint32_t pay_sz = b->contract.payload_size;
-
-  if (b->has_slot_core) {
-    if (b->contract.enable_meta == 0u) {
-      return b->engine.slot_core.try_publish_fixed_raw(data, pay_sz)
-                 ? UMX_OK
-                 : UMX_ERR_BUSY;
-    }
-    alignas(16) uint8_t stack_buf[256];
-    if (b->fixed_wire_bytes <= sizeof(stack_buf) && b->wire_align <= 16u) {
-      WriteMetaHeader(stack_buf, source_id_, stamp_ns, flags);
-      ::memcpy(stack_buf + b->meta_stride, data, pay_sz);
-      return b->engine.slot_core.try_publish_fixed_raw(stack_buf,
-                                                       b->fixed_wire_bytes)
-                 ? UMX_OK
-                 : UMX_ERR_BUSY;
-    }
-    LoanBase loan;
-    const umx_err lrc = LoanFixed(&loan);
-    if (lrc != UMX_OK) return lrc;
-    ::memcpy(loan.data(), data, pay_sz);
-    return loan.SendFixed(stamp_ns, flags);
-  }
-
-  auto &c = b->engine.mpmc_core;
-  uint32_t frame_pos = 0u;
-  uint32_t fb = 0u;
-  if (!c.try_reserve_raw(1u, frame_pos, fb)) {
-    return UMX_ERR_FULL;
-  }
-  const uint32_t frame_off = frame_pos & c.mask();
-  auto *base = static_cast<uint8_t *>(c.payload_ptr(frame_off));
-  if (b->contract.enable_meta != 0u) {
-    WriteMetaHeader(base, source_id_, stamp_ns, flags);
-  }
-  ::memcpy(base + b->meta_stride, data, pay_sz);
-  c.store_header(frame_off, zeroring::detail::MpmcRingCore::kKindData | 1u,
-                 std::memory_order_release);
-  c.maybe_notify_after_publish(frame_pos, frame_pos + fb);
-  return UMX_OK;
-}
-
-umx_err PublisherBase::PublishVar(const void *data, uint32_t size,
-                                  uint64_t stamp_ns, uint16_t flags) noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  if ((!data && size > 0u) || size > backing_->max_user_bytes ||
-      (size == 0u && backing_->meta_stride == 0u)) {
-    return UMX_ERR_INVALID;
-  }
-
-  ChannelBacking *b = backing_;
-  if (b->has_slot_core) {
-    if (b->contract.enable_meta == 0u) {
-      return b->engine.slot_core.try_publish_var_raw(data, size)
-                 ? UMX_OK
-                 : UMX_ERR_BUSY;
-    }
-    const size_t wire_len = static_cast<size_t>(b->meta_stride) + size;
-    alignas(16) uint8_t stack_buf[512];
-    if (wire_len <= sizeof(stack_buf) && b->wire_align <= 16u) {
-      WriteMetaHeader(stack_buf, source_id_, stamp_ns, flags);
-      if (size > 0u) {
-        ::memcpy(stack_buf + b->meta_stride, data, size);
-      }
-      return b->engine.slot_core.try_publish_var_raw(stack_buf, wire_len)
-                 ? UMX_OK
-                 : UMX_ERR_BUSY;
-    }
-    LoanBase loan;
-    const umx_err lrc = LoanVar(size, &loan);
-    if (lrc != UMX_OK) return lrc;
-    if (size > 0u) {
-      ::memcpy(loan.data(), data, size);
-    }
-    return loan.SendVar(size, stamp_ns, flags);
-  }
-
-  auto &c = b->engine.mpmc_core;
-  const uint32_t wire_len = b->meta_stride + size;
-  if (b->contract.enable_meta == 0u) {
-    return c.try_push_bytes_batch(data, wire_len) ? UMX_OK : UMX_ERR_FULL;
-  }
-  uint32_t frame_pos = 0u;
-  uint32_t fb = 0u;
-  if (!c.try_reserve_raw(wire_len, frame_pos, fb)) {
-    return UMX_ERR_FULL;
-  }
-  const uint32_t frame_off = frame_pos & c.mask();
-  auto *base = static_cast<uint8_t *>(c.payload_ptr(frame_off));
-  WriteMetaHeader(base, source_id_, stamp_ns, flags);
-  if (size > 0u) {
-    ::memcpy(base + b->meta_stride, data, size);
-  }
-  c.store_header(frame_off,
-                 zeroring::detail::MpmcRingCore::kKindData | wire_len,
-                 std::memory_order_release);
-  c.maybe_notify_after_publish(frame_pos, frame_pos + fb);
-  return UMX_OK;
-}
-
-umx_err PublisherBase::PublishRaw(const void *data, uint32_t len,
-                                  uint64_t stamp_ns, uint16_t flags) noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  if (backing_->contract.payload_kind ==
-      static_cast<uint8_t>(PayloadKind::kFixed)) {
-    if (len != backing_->contract.payload_size || !data) {
-      return UMX_ERR_INVALID;
-    }
-    return PublishFixed(data, stamp_ns, flags);
-  }
-  return PublishVar(data, len, stamp_ns, flags);
+  return backing_ ? backing_->payload_kind() : PayloadKind::kFixed;
 }
 
 umx_err PublisherBase::LoanFixed(LoanBase *out) noexcept {
@@ -1291,316 +2011,356 @@ umx_err PublisherBase::LoanFixed(LoanBase *out) noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
 
   ChannelBacking *b = backing_;
-  const uint32_t pay_sz = b->contract.payload_size;
+  if (b->payload_kind() != PayloadKind::kFixed) return UMX_ERR_UNSUPPORTED;
+  const uint32_t pay_sz = b->meta->payload_size;
+  const uint32_t pay_al = b->meta->payload_align;
 
-  if (b->has_mpmc_core) {
-    auto &c = b->engine.mpmc_core;
-    uint32_t frame_pos = 0u;
-    uint32_t fb = 0u;
-    if (!c.try_reserve_raw(1u, frame_pos, fb)) {
-      return UMX_ERR_FULL;
+  switch (b->engine_kind) {
+    case EngineKind::kSnapU32: {
+      RetainBacking(b);
+      out->backing_ = b;
+      out->user_ptr_ = out->sbo_;
+      ::memset(out->sbo_, 0, sizeof(uint32_t));
+      out->capacity_ = pay_sz;
+      out->kind_ = LoanBase::kSnapU32;
+      out->uses_sbo_ = true;
+      out->err_ = UMX_OK;
+      return UMX_OK;
     }
-    auto *base = static_cast<uint8_t *>(c.payload_ptr(frame_pos & c.mask()));
+    case EngineKind::kSnapPod: {
+      auto *s = reinterpret_cast<SnapPodChannel *>(b);
+      uint32_t idx = 0u;
+      uint32_t cver = 0u;
+      if (!s->AcquireWriteSlot(&idx, &cver)) return UMX_ERR_BUSY;
+#if defined(__SANITIZE_THREAD__)
+      if (pay_sz <= LoanBase::kSboBytes && pay_al <= 16u) {
+        out->user_ptr_ = out->sbo_;
+        out->uses_sbo_ = true;
+      } else {
+        void *mem = pal::AllocAligned(pay_sz, pay_al);
+        if (!mem) {
+          s->DiscardSlot(idx, cver);
+          return UMX_ERR_NO_MEM;
+        }
+        out->heap_buf_ = mem;
+        out->user_ptr_ = mem;
+        out->uses_sbo_ = false;
+      }
+      out->kind_ = LoanBase::kSnapPodStaged;
+#else
+      out->user_ptr_ = s->SlotWords(idx);
+      out->uses_sbo_ = false;
+      out->kind_ = LoanBase::kSnapPodDirect;
+#endif
+      RetainBacking(b);
+      out->backing_ = b;
+      out->capacity_ = pay_sz;
+      out->slot_idx_ = idx;
+      out->slot_ver_ = cver;
+      out->err_ = UMX_OK;
+      return UMX_OK;
+    }
+    case EngineKind::kSlotRing: {
+      if (pay_sz <= LoanBase::kSboBytes && pay_al <= 16u) {
+        out->user_ptr_ = out->sbo_;
+        out->uses_sbo_ = true;
+      } else {
+        void *mem = pal::AllocAligned(pay_sz, pay_al);
+        if (!mem) return UMX_ERR_NO_MEM;
+        out->heap_buf_ = mem;
+        out->user_ptr_ = mem;
+        out->uses_sbo_ = false;
+      }
+      RetainBacking(b);
+      out->backing_ = b;
+      out->capacity_ = pay_sz;
+      out->kind_ = LoanBase::kSlotFixed;
+      out->err_ = UMX_OK;
+      return UMX_OK;
+    }
+    case EngineKind::kMpmcRing: {
+      auto &c = reinterpret_cast<MpmcRingChannel *>(b)->mpmc_core;
+      uint32_t pos = 0u;
+      uint32_t fb = 0u;
+      if (!c.try_reserve_raw(1u, pos, fb)) return UMX_ERR_FULL;
+      RetainBacking(b);
+      out->backing_ = b;
+      out->user_ptr_ = c.payload_ptr(pos & c.mask());
+      out->capacity_ = pay_sz;
+      out->frame_pos_ = pos;
+      out->reserved_fb_ = fb;
+      out->kind_ = LoanBase::kMpmcFixed;
+      out->uses_sbo_ = false;
+      out->err_ = UMX_OK;
+      return UMX_OK;
+    }
+    default:
+      return UMX_ERR_UNSUPPORTED;
+  }
+}
+
+umx_err PublisherBase::LoanObject(LoanBase *out) noexcept {
+  if (!out) return UMX_ERR_INVALID;
+  out->Discard();
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+
+  ChannelBacking *b = backing_;
+  if (b->payload_kind() != PayloadKind::kObject) return UMX_ERR_UNSUPPORTED;
+  if (b->engine_kind == EngineKind::kSnapObj) {
+    auto *s = reinterpret_cast<SnapObjChannel *>(b);
+    uint32_t idx = 0u;
+    if (!s->AcquireWriteSlot(&idx)) return UMX_ERR_BUSY;
     RetainBacking(b);
     out->backing_ = b;
-    out->user_ptr_ = base + b->meta_stride;
-    out->capacity_ = pay_sz;
-    out->frame_pos_ = frame_pos;
+    out->user_ptr_ = s->PayloadAt(idx);
+    out->capacity_ = s->payload_size;
+    out->slot_idx_ = idx;
+    out->kind_ = LoanBase::kSnapObj;
+    out->constructed_ = false;
+    out->err_ = UMX_OK;
+    return UMX_OK;
+  }
+  if (b->engine_kind == EngineKind::kMpmcRing) {
+    auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+    uint32_t pos = 0u;
+    uint32_t fb = 0u;
+    if (!m->mpmc_core.try_reserve_raw(1u, pos, fb)) return UMX_ERR_FULL;
+    RetainBacking(b);
+    out->backing_ = b;
+    out->user_ptr_ = m->mpmc_core.payload_ptr(pos & m->mpmc_core.mask());
+    out->capacity_ = m->max_user_bytes;
+    out->frame_pos_ = pos;
     out->reserved_fb_ = fb;
-    out->source_id_ = source_id_;
-    out->is_mpmc_ = true;
-    out->uses_sbo_ = false;
+    out->kind_ = LoanBase::kObjRing;
+    out->constructed_ = false;
     out->err_ = UMX_OK;
     return UMX_OK;
   }
-
-  if (b->fixed_wire_bytes <= LoanBase::kSboBytes && b->wire_align <= 16u) {
-    RetainBacking(b);
-    out->backing_ = b;
-    out->user_ptr_ = out->sbo_ + b->meta_stride;
-    out->capacity_ = pay_sz;
-    out->source_id_ = source_id_;
-    out->is_mpmc_ = false;
-    out->uses_sbo_ = true;
-    out->err_ = UMX_OK;
-    return UMX_OK;
-  }
-
-  void *mem = pal::AllocAligned(b->fixed_wire_bytes, b->wire_align);
-  if (!mem) return UMX_ERR_NO_MEM;
-  RetainBacking(b);
-  out->backing_ = b;
-  out->heap_buf_ = mem;
-  out->user_ptr_ = static_cast<uint8_t *>(mem) + b->meta_stride;
-  out->capacity_ = pay_sz;
-  out->source_id_ = source_id_;
-  out->is_mpmc_ = false;
-  out->uses_sbo_ = false;
-  out->err_ = UMX_OK;
-  return UMX_OK;
+  return UMX_ERR_UNSUPPORTED;
 }
 
 umx_err PublisherBase::LoanVar(uint32_t size, LoanBase *out) noexcept {
   if (!out) return UMX_ERR_INVALID;
   out->Discard();
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  if (size > backing_->max_user_bytes ||
-      (size == 0u && backing_->meta_stride == 0u)) {
-    return UMX_ERR_INVALID;
-  }
 
   ChannelBacking *b = backing_;
-  const uint32_t wire_len = b->meta_stride + size;
+  if (b->payload_kind() != PayloadKind::kBytes) return UMX_ERR_UNSUPPORTED;
 
-  if (b->has_mpmc_core) {
-    auto &c = b->engine.mpmc_core;
-    uint32_t frame_pos = 0u;
-    uint32_t fb = 0u;
-    if (!c.try_reserve_raw(wire_len, frame_pos, fb)) {
-      return UMX_ERR_FULL;
+  if (b->engine_kind == EngineKind::kSlotRing) {
+    auto *r = reinterpret_cast<SlotRingChannel *>(b);
+    if (size == 0u || size > r->max_user_bytes) return UMX_ERR_INVALID;
+    const uint32_t align = b->meta->payload_align;
+    if (size <= LoanBase::kSboBytes && align <= 16u) {
+      out->user_ptr_ = out->sbo_;
+      out->uses_sbo_ = true;
+    } else {
+      void *mem = pal::AllocAligned(size, align);
+      if (!mem) return UMX_ERR_NO_MEM;
+      out->heap_buf_ = mem;
+      out->user_ptr_ = mem;
+      out->uses_sbo_ = false;
     }
-    auto *base = static_cast<uint8_t *>(c.payload_ptr(frame_pos & c.mask()));
     RetainBacking(b);
     out->backing_ = b;
-    out->user_ptr_ = base + b->meta_stride;
     out->capacity_ = size;
-    out->frame_pos_ = frame_pos;
+    out->kind_ = LoanBase::kSlotVar;
+    out->err_ = UMX_OK;
+    return UMX_OK;
+  }
+
+  if (b->engine_kind == EngineKind::kMpmcRing) {
+    auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+    if (size == 0u || size > m->max_user_bytes) return UMX_ERR_INVALID;
+    uint32_t pos = 0u;
+    uint32_t fb = 0u;
+    if (!m->mpmc_core.try_reserve_raw(size, pos, fb)) return UMX_ERR_FULL;
+    RetainBacking(b);
+    out->backing_ = b;
+    out->user_ptr_ = m->mpmc_core.payload_ptr(pos & m->mpmc_core.mask());
+    out->capacity_ = size;
+    out->frame_pos_ = pos;
     out->reserved_fb_ = fb;
-    out->source_id_ = source_id_;
-    out->is_mpmc_ = true;
+    out->kind_ = LoanBase::kMpmcVar;
     out->uses_sbo_ = false;
     out->err_ = UMX_OK;
     return UMX_OK;
   }
+  return UMX_ERR_UNSUPPORTED;
+}
 
-  if (wire_len <= LoanBase::kSboBytes && b->wire_align <= 16u) {
-    RetainBacking(b);
-    out->backing_ = b;
-    out->user_ptr_ = out->sbo_ + b->meta_stride;
-    out->capacity_ = size;
-    out->source_id_ = source_id_;
-    out->is_mpmc_ = false;
-    out->uses_sbo_ = true;
-    out->err_ = UMX_OK;
+umx_err PublisherBase::PublishFixed(const void *data, size_t size) noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  ChannelBacking *b = backing_;
+  if (b->payload_kind() != PayloadKind::kFixed) return UMX_ERR_UNSUPPORTED;
+  if (!data || size != b->meta->payload_size) return UMX_ERR_INVALID;
+
+  switch (b->engine_kind) {
+    case EngineKind::kSnapU32: {
+      auto *s = reinterpret_cast<SnapU32Channel *>(b);
+      uint32_t v = 0u;
+      ::memcpy(&v, data, size);
+      s->value.store(v, std::memory_order_release);
+      (void)BumpSnapSeq(&b->hot);
+      NotifyChannel(&b->hot);
+      return UMX_OK;
+    }
+    case EngineKind::kSnapPod: {
+      auto *s = reinterpret_cast<SnapPodChannel *>(b);
+      uint32_t idx = 0u;
+      uint32_t cver = 0u;
+      if (!s->AcquireWriteSlot(&idx, &cver)) return UMX_ERR_BUSY;
+      s->WriteSlotWords(idx, data);
+      s->CommitSlot(idx, cver, /*notify=*/true);
+      return UMX_OK;
+    }
+    case EngineKind::kSlotRing: {
+      auto *r = reinterpret_cast<SlotRingChannel *>(b);
+      if (!r->slot_core.try_publish_fixed_raw(data, size)) return UMX_ERR_BUSY;
+      NotifyChannel(&b->hot);
+      return UMX_OK;
+    }
+    case EngineKind::kMpmcRing: {
+      auto &c = reinterpret_cast<MpmcRingChannel *>(b)->mpmc_core;
+      uint32_t pos = 0u;
+      uint32_t fb = 0u;
+      if (!c.try_reserve_raw(1u, pos, fb)) return UMX_ERR_FULL;
+      const uint32_t frame_off = pos & c.mask();
+      ::memcpy(c.payload_ptr(frame_off), data, size);
+      c.store_header(frame_off, zeroring::detail::kFrameKindData | 1u,
+                     std::memory_order_release);
+      c.on_frame_committed(1u);
+      NotifyChannel(&b->hot);
+      return UMX_OK;
+    }
+    default:
+      return UMX_ERR_UNSUPPORTED;
+  }
+}
+
+umx_err PublisherBase::PublishObjectCopy(const void *src) noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  if (!src) return UMX_ERR_INVALID;
+  ChannelBacking *b = backing_;
+  if (b->payload_kind() != PayloadKind::kObject) return UMX_ERR_UNSUPPORTED;
+
+  if (b->engine_kind == EngineKind::kSnapObj) {
+    auto *s = reinterpret_cast<SnapObjChannel *>(b);
+    if (!s->ops || !s->ops->copy_construct) return UMX_ERR_UNSUPPORTED;
+    uint32_t idx = 0u;
+    if (!s->AcquireWriteSlot(&idx)) return UMX_ERR_BUSY;
+    s->ops->copy_construct(s->PayloadAt(idx), src);
+    s->PublishSlot(idx, /*notify=*/true);
+    return UMX_OK;
+  }
+  if (b->engine_kind == EngineKind::kMpmcRing) {
+    auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+    if (!m->ops || !m->ops->copy_construct) return UMX_ERR_UNSUPPORTED;
+    uint32_t pos = 0u;
+    uint32_t fb = 0u;
+    if (!m->mpmc_core.try_reserve_raw(1u, pos, fb)) return UMX_ERR_FULL;
+    const uint32_t frame_off = pos & m->mpmc_core.mask();
+    m->ops->copy_construct(m->mpmc_core.payload_ptr(frame_off), src);
+    m->mpmc_core.store_header(frame_off, zeroring::detail::kFrameKindData | 1u,
+                              std::memory_order_release);
+    m->mpmc_core.on_frame_committed(1u);
+    NotifyChannel(&b->hot);
+    return UMX_OK;
+  }
+  return UMX_ERR_UNSUPPORTED;
+}
+
+umx_err PublisherBase::PublishObjectMove(void *src) noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  if (!src) return UMX_ERR_INVALID;
+  ChannelBacking *b = backing_;
+  if (b->payload_kind() != PayloadKind::kObject) return UMX_ERR_UNSUPPORTED;
+
+  if (b->engine_kind == EngineKind::kSnapObj) {
+    auto *s = reinterpret_cast<SnapObjChannel *>(b);
+    if (!s->ops || !s->ops->move_construct) return UMX_ERR_UNSUPPORTED;
+    uint32_t idx = 0u;
+    if (!s->AcquireWriteSlot(&idx)) return UMX_ERR_BUSY;
+    s->ops->move_construct(s->PayloadAt(idx), src);
+    s->PublishSlot(idx, /*notify=*/true);
+    return UMX_OK;
+  }
+  if (b->engine_kind == EngineKind::kMpmcRing) {
+    auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+    if (!m->ops || !m->ops->move_construct) return UMX_ERR_UNSUPPORTED;
+    uint32_t pos = 0u;
+    uint32_t fb = 0u;
+    if (!m->mpmc_core.try_reserve_raw(1u, pos, fb)) return UMX_ERR_FULL;
+    const uint32_t frame_off = pos & m->mpmc_core.mask();
+    m->ops->move_construct(m->mpmc_core.payload_ptr(frame_off), src);
+    m->mpmc_core.store_header(frame_off, zeroring::detail::kFrameKindData | 1u,
+                              std::memory_order_release);
+    m->mpmc_core.on_frame_committed(1u);
+    NotifyChannel(&b->hot);
+    return UMX_OK;
+  }
+  return UMX_ERR_UNSUPPORTED;
+}
+
+umx_err PublisherBase::PublishVar(const void *data, size_t size) noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  if (size > static_cast<size_t>(UINT32_MAX)) return UMX_ERR_INVALID;
+  if (size > 0u && !data) return UMX_ERR_INVALID;
+
+  ChannelBacking *b = backing_;
+  if (b->payload_kind() != PayloadKind::kBytes) return UMX_ERR_UNSUPPORTED;
+
+  if (b->engine_kind == EngineKind::kSlotRing) {
+    auto *r = reinterpret_cast<SlotRingChannel *>(b);
+    if (size == 0u || size > r->max_user_bytes) return UMX_ERR_INVALID;
+    if (!r->slot_core.try_publish_var_raw(data, size)) return UMX_ERR_BUSY;
+    NotifyChannel(&b->hot);
     return UMX_OK;
   }
 
-  void *mem = pal::AllocAligned(wire_len, b->wire_align);
-  if (!mem) return UMX_ERR_NO_MEM;
-  RetainBacking(b);
-  out->backing_ = b;
-  out->heap_buf_ = mem;
-  out->user_ptr_ = static_cast<uint8_t *>(mem) + b->meta_stride;
-  out->capacity_ = size;
-  out->source_id_ = source_id_;
-  out->is_mpmc_ = false;
-  out->uses_sbo_ = false;
-  out->err_ = UMX_OK;
-  return UMX_OK;
-}
-
-// ============================================================================
-// detail::SubscriberBase
-// ============================================================================
-
-namespace {
-
-struct SlotSubMirror {
-  zeroring::detail::SlotPubSubRingCore *core;
-  uint32_t next_seq;
-  uint32_t dropped;
-};
-
-static_assert(
-    sizeof(SlotSubMirror) ==
-            sizeof(zeroring::detail::SlotPubSubSubscriberCore) &&
-        std::is_standard_layout<
-            zeroring::detail::SlotPubSubSubscriberCore>::value &&
-        std::is_trivially_destructible<
-            zeroring::detail::SlotPubSubSubscriberCore>::value,
-    "SlotSubMirror must match standard-layout SlotPubSubSubscriberCore");
-
-inline void LoadSlotSub(
-    zeroring::detail::SlotPubSubRingCore *core, uint32_t next_seq,
-    uint32_t dropped,
-    zeroring::detail::SlotPubSubSubscriberCore *out) noexcept {
-  const SlotSubMirror m{core, next_seq, dropped};
-  ::memcpy(static_cast<void *>(out), &m, sizeof(m));
-}
-
-inline void SaveSlotSub(
-    const zeroring::detail::SlotPubSubSubscriberCore &sub,
-    uint32_t *out_next_seq, uint32_t *out_dropped) noexcept {
-  SlotSubMirror m{};
-  ::memcpy(&m, static_cast<const void *>(&sub), sizeof(m));
-  *out_next_seq = m.next_seq;
-  *out_dropped = m.dropped;
-}
-
-}  // namespace
-
-SubscriberBase::SubscriberBase(SubscriberBase &&other) noexcept
-    : backing_(other.backing_),
-      mpmc_reader_(other.mpmc_reader_),
-      max_age_ns_(other.max_age_ns_),
-      expired_count_(other.expired_count_),
-      slot_next_seq_(other.slot_next_seq_),
-      slot_dropped_(other.slot_dropped_),
-      err_(other.err_) {
-  other.backing_ = nullptr;
-  other.mpmc_reader_ = nullptr;
-  other.max_age_ns_ = 0u;
-  other.expired_count_ = 0u;
-  other.slot_next_seq_ = 0u;
-  other.slot_dropped_ = 0u;
-  other.err_ = UMX_ERR_INVALID;
-}
-
-SubscriberBase &SubscriberBase::operator=(SubscriberBase &&other) noexcept {
-  if (this != &other) {
-    Close();
-    backing_ = other.backing_;
-    mpmc_reader_ = other.mpmc_reader_;
-    max_age_ns_ = other.max_age_ns_;
-    expired_count_ = other.expired_count_;
-    slot_next_seq_ = other.slot_next_seq_;
-    slot_dropped_ = other.slot_dropped_;
-    err_ = other.err_;
-    other.backing_ = nullptr;
-    other.mpmc_reader_ = nullptr;
-    other.max_age_ns_ = 0u;
-    other.expired_count_ = 0u;
-    other.slot_next_seq_ = 0u;
-    other.slot_dropped_ = 0u;
-    other.err_ = UMX_ERR_INVALID;
-  }
-  return *this;
-}
-
-umx_err SubscriberBase::Bind(ChannelBacking *b,
-                             const SubscribeOptions &opts) noexcept {
-  Close();
-  if (!b) {
-    err_ = UMX_ERR_INVALID;
-    return err_;
-  }
-  if (opts.overflow != OverflowMode::kOverwrite &&
-      opts.overflow != OverflowMode::kBackpressure) {
-    err_ = UMX_ERR_INVALID;
-    return err_;
-  }
-
-  const auto topic_mode = static_cast<TopicMode>(b->contract.topic_mode);
-  const auto topic_hist = static_cast<History>(b->contract.history);
-  const zeroring::SubscribeStart start =
-      ResolveSubscribeStart(opts.history, topic_hist);
-
-  if (b->has_slot_core) {
-    // TopicMode::kBroadcast (SlotPubSubRingCore): pure overwrite broadcast only.
-    if (opts.overflow == OverflowMode::kBackpressure || opts.group_id != 0u) {
-      err_ = UMX_ERR_MODE_MISMATCH;
-      return err_;
-    }
-    zeroring::detail::SlotPubSubSubscriberCore tmp(&b->engine.slot_core, start);
-    SaveSlotSub(tmp, &slot_next_seq_, &slot_dropped_);
-    b->hot.active_endpoints.fetch_add(ChannelHotHeader::kSubStep,
-                                      std::memory_order_acq_rel);
-    backing_ = b;
-    err_ = UMX_OK;
+  if (b->engine_kind == EngineKind::kMpmcRing) {
+    auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+    if (size == 0u || size > m->max_user_bytes) return UMX_ERR_INVALID;
+    if (!m->mpmc_core.try_push_bytes_batch(data, size)) return UMX_ERR_FULL;
+    NotifyChannel(&b->hot);
     return UMX_OK;
   }
-
-  // TopicMode::kStream or TopicMode::kQueue -> MpmcRingCore
-  auto &c = b->engine.mpmc_core;
-  if ((opts.group_id &
-       zeroring::detail::ConsumerGroupTable::kExclusiveSubBit) != 0u) {
-    err_ = UMX_ERR_INVALID;
-    return err_;
-  }
-
-  MpmcReaderState *rs = b->AllocMpmcReader();
-  if (!rs) {
-    err_ = b->is_static ? UMX_ERR_BUSY : UMX_ERR_NO_MEM;
-    return err_;
-  }
-
-  const bool want_backpressure =
-      (topic_mode == TopicMode::kQueue) ||
-      (opts.overflow == OverflowMode::kBackpressure);
-  const zeroring::DeliveryMode deliv =
-      want_backpressure ? zeroring::DeliveryMode::kStrict
-                        : zeroring::DeliveryMode::kBestEffort;
-
-  bool ok = false;
-  if (opts.group_id == 0u) {
-    zeroring::SubscriberOptions sopts{};
-    sopts.start = start;
-    sopts.delivery = deliv;
-    sopts.consume = zeroring::ConsumePolicy::kSequential;
-    rs->is_subscriber = true;
-    rs->group = &rs->embedded_group;
-    ok = c.init_subscriber(sopts, &rs->embedded_group, rs->delivery_mode,
-                           rs->consume_policy, rs->is_strict, rs->primary_pin);
-  } else {
-    zeroring::ConsumerOptions copts{};
-    copts.group_id = opts.group_id;
-    copts.start = start;
-    copts.delivery = deliv;
-    copts.consume = zeroring::ConsumePolicy::kSequential;
-    rs->is_subscriber = false;
-    ok = c.init_consumer(copts, rs->group_id, rs->delivery_mode,
-                         rs->consume_policy, rs->is_strict, rs->group,
-                         rs->primary_pin);
-  }
-
-  if (!ok) {
-    b->FreeMpmcReader(rs);
-    if (opts.group_id != 0u && c.group_members(opts.group_id) > 0u) {
-      err_ = UMX_ERR_MODE_MISMATCH;
-    } else {
-      err_ = b->is_static ? UMX_ERR_BUSY : UMX_ERR_NO_MEM;
-    }
-    return err_;
-  }
-
-  if (b->uses_g0_queue_floor && rs->is_strict) {
-    pal::LockGuard<pal::Mutex> lk(b->floor_mu);
-    ++b->active_strict_readers;
-    if (b->g0_floor_attached) {
-      c.detach_group(&c.groups().default_group(), /*is_subscriber=*/false);
-      b->g0_floor_attached = false;
-    }
-  }
-
-  b->hot.active_endpoints.fetch_add(ChannelHotHeader::kSubStep,
-                                    std::memory_order_acq_rel);
-  backing_ = b;
-  mpmc_reader_ = rs;
-  err_ = UMX_OK;
-  return UMX_OK;
+  return UMX_ERR_UNSUPPORTED;
 }
+
+// ============================================================================
+// SubscriberBase
+// ============================================================================
 
 void SubscriberBase::Close() noexcept {
   if (backing_) {
     ChannelBacking *b = backing_;
-    if (mpmc_reader_) {
-      MpmcReaderState *rs = mpmc_reader_;
-      mpmc_reader_ = nullptr;
-      const bool was_strict = rs->is_strict;
-      b->engine.mpmc_core.teardown_reader(rs->pending, rs->primary_pin,
-                                          rs->group, rs->is_subscriber);
-      b->FreeMpmcReader(rs);
+    if (b->engine_kind == EngineKind::kMpmcRing) {
+      auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+      if (m->ops && !m->ops->is_copyable) {
+        m->active_move_sub.store(0u, std::memory_order_release);
+      }
+      if (mpmc_reader_) {
+        auto *rs = static_cast<MpmcReaderState *>(mpmc_reader_);
+        mpmc_reader_ = nullptr;
+        auto *c = &m->mpmc_core;
+        const bool was_strict = rs->is_strict;
+        zeroring::detail::MpmcCompactPendingFrame no_pend{};
+        c->teardown_reader(no_pend, rs->primary_pin, rs->group,
+                           /*is_subscriber=*/true);
+        FreeMpmcReader(rs);
 
-      if (b->uses_g0_queue_floor && was_strict) {
-        pal::LockGuard<pal::Mutex> lk(b->floor_mu);
-        if (b->active_strict_readers > 0u) {
-          --b->active_strict_readers;
-        }
-        if (b->active_strict_readers == 0u && !b->g0_floor_attached) {
-          if (b->engine.mpmc_core.attach_consumer_group(
-                  0u, zeroring::SubscribeStart::kOldestAvailable,
-                  /*is_strict=*/true, /*attach_pin=*/nullptr) != nullptr) {
-            b->g0_floor_attached = true;
+        if (m->uses_g0_floor && was_strict) {
+          pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+          if (m->active_strict_readers > 0u) {
+            --(m->active_strict_readers);
+          }
+          if (m->active_strict_readers == 0u && !m->g0_floor_attached) {
+            if (c->attach_consumer_group(
+                    0u, zeroring::SubscribeStart::kOldestAvailable,
+                    /*is_strict=*/true, /*attach_pin=*/nullptr) != nullptr) {
+              m->g0_floor_attached = true;
+            }
           }
         }
       }
@@ -1615,1139 +2375,1011 @@ void SubscriberBase::Close() noexcept {
   err_ = UMX_ERR_INVALID;
 }
 
-PayloadKind SubscriberBase::payload_kind() const noexcept {
-  return BackingPayloadKind(backing_);
-}
-
-const ChannelContractHeader *SubscriberBase::contract() const noexcept {
-  return BackingContract(backing_);
-}
-
 TopicInfo SubscriberBase::Info() const noexcept {
-  TopicInfo info{};
-  if (!valid()) return info;
-  FillTopicInfoFromHeaders(backing_->topic, &backing_->contract, &backing_->hot,
-                           &info);
-  return info;
+  return MakeTopicInfo(backing_);
+}
+
+PayloadKind SubscriberBase::payload_kind() const noexcept {
+  return backing_ ? backing_->payload_kind() : PayloadKind::kFixed;
 }
 
 bool SubscriberBase::HasData() const noexcept {
   if (!valid()) return false;
-  if (backing_->has_slot_core) {
-    zeroring::detail::SlotPubSubSubscriberCore tmp;
-    LoadSlotSub(&backing_->engine.slot_core, slot_next_seq_, slot_dropped_,
-                &tmp);
-    return tmp.has_data();
-  }
-  return mpmc_reader_ &&
-         MpmcReaderHasData(backing_->engine.mpmc_core, *mpmc_reader_);
-}
-
-bool SubscriberBase::HasDataPred(void *ctx) noexcept {
-  return static_cast<const SubscriberBase *>(ctx)->HasData();
-}
-
-WaitChannelItem SubscriberBase::MakeWaitItem() const noexcept {
-  if (!valid()) return WaitChannelItem{};
-  WaitChannelItem item{};
-  item.hot = &backing_->hot;
-  item.pred = &SubscriberBase::HasDataPred;
-  item.ctx = const_cast<SubscriberBase *>(this);
-  item.shared = false;
-  return item;
-}
-
-umx_err SubscriberBase::WaitForData(
-    int64_t timeout_ns, const std::atomic<bool> *cancel) const noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  WakeOptions wopts{};
-  wopts.shared = false;
-  return WaitChannelBell(&backing_->hot, &SubscriberBase::HasDataPred,
-                         const_cast<SubscriberBase *>(this), timeout_ns, wopts,
-                         cancel);
-}
-
-bool SubscriberBase::IsExpired(const SampleMeta &m) const noexcept {
-  if (max_age_ns_ == 0u || backing_->contract.enable_meta == 0u) {
-    return false;
-  }
-  const uint64_t now = pal::MonotonicTimeNs();
-  return now > m.published_ns && (now - m.published_ns) > max_age_ns_;
-}
-
-umx_err SubscriberBase::TryRecvFixed(void *dst, SampleMeta *meta_out,
-                                     bool latest) noexcept {
-  if (!valid() || !dst) return UMX_ERR_INVALID;
   ChannelBacking *b = backing_;
-  const uint32_t pay_sz = b->contract.payload_size;
-  const bool has_meta = (b->contract.enable_meta != 0u);
-
-  if (b->has_slot_core) {
-    zeroring::detail::SlotPubSubSubscriberCore sub;
-    LoadSlotSub(&b->engine.slot_core, slot_next_seq_, slot_dropped_, &sub);
-
-    auto sync_back = [&]() noexcept {
-      SaveSlotSub(sub, &slot_next_seq_, &slot_dropped_);
-    };
-
-    for (;;) {
-      if (!has_meta) {
-        const bool ok = latest ? sub.try_pop_latest_fixed_raw(dst, pay_sz)
-                               : sub.try_pop_fixed_raw(dst, pay_sz);
-        sync_back();
-        if (!ok) return UMX_ERR_EMPTY;
-        if (meta_out) {
-          *meta_out = SampleMeta{};
-          meta_out->payload_len = pay_sz;
+  switch (b->engine_kind) {
+    case EngineKind::kSnapU32:
+    case EngineKind::kSnapPod:
+    case EngineKind::kSnapObj: {
+      const uint32_t cur =
+          b->hot.published_count.load(std::memory_order_acquire);
+      return cur != 0u && cur != slot_next_seq_;
+    }
+    case EngineKind::kSlotRing: {
+      auto *r = reinterpret_cast<SlotRingChannel *>(b);
+      auto s = RestoreSlotSub(&r->slot_core, slot_next_seq_, slot_dropped_);
+      return s.has_data();
+    }
+    case EngineKind::kMpmcRing: {
+      auto *rs = static_cast<MpmcReaderState *>(mpmc_reader_);
+      if (!rs || !rs->group) return false;
+      auto *c = GetMpmcCore(b);
+      for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+        uint32_t p = rs->group->cons_pos.load(std::memory_order_acquire);
+        const uint32_t wp = c->load_write_pos_acquire();
+        if (p == wp) return false;
+        const uint32_t cap = static_cast<uint32_t>(c->capacity_bytes());
+        if (static_cast<uint32_t>(wp - p) > cap) continue;
+        while (p != wp && static_cast<uint32_t>(wp - p) <= cap) {
+          const uint32_t off = p & c->mask();
+          const uint32_t hdr = c->load_header(off, std::memory_order_acquire);
+          const uint32_t kind = hdr & zeroring::detail::kFrameKindMask;
+          if (zeroring::detail::IsFrameDataKind(kind)) return true;
+          if (kind == zeroring::detail::kFrameKindSkip) {
+            p += (hdr & zeroring::detail::kFramePayloadMask);
+            continue;
+          }
+          break;
         }
-        return UMX_OK;
+        return false;
       }
-
-      alignas(16) uint8_t stack_buf[256];
-      uint8_t *heap_tmp = nullptr;
-      uint8_t *wire_buf = stack_buf;
-      if (b->fixed_wire_bytes > sizeof(stack_buf) || b->wire_align > 16u) {
-        heap_tmp = static_cast<uint8_t *>(
-            pal::AllocAligned(b->fixed_wire_bytes, b->wire_align));
-        if (!heap_tmp) return UMX_ERR_NO_MEM;
-        wire_buf = heap_tmp;
-      }
-
-      const bool ok =
-          latest ? sub.try_pop_latest_fixed_raw(wire_buf, b->fixed_wire_bytes)
-                 : sub.try_pop_fixed_raw(wire_buf, b->fixed_wire_bytes);
-      sync_back();
-      if (!ok) {
-        if (heap_tmp) pal::FreeAligned(heap_tmp);
-        return UMX_ERR_EMPTY;
-      }
-
-      SampleMeta m{};
-      ReadMetaHeader(wire_buf, pay_sz, &m);
-      if (IsExpired(m)) {
-        if (heap_tmp) pal::FreeAligned(heap_tmp);
-        ++expired_count_;
-        continue;
-      }
-      ::memcpy(dst, wire_buf + b->meta_stride, pay_sz);
-      if (heap_tmp) pal::FreeAligned(heap_tmp);
-      if (meta_out) *meta_out = m;
-      return UMX_OK;
+      return false;
     }
   }
-
-  auto &c = b->engine.mpmc_core;
-  MpmcReaderState *rs = mpmc_reader_;
-  if (!rs) return UMX_ERR_INVALID;
-  const zeroring::ConsumePolicy cp =
-      latest ? zeroring::ConsumePolicy::kLatest
-             : zeroring::ConsumePolicy::kSequential;
-
-  for (;;) {
-    zeroring::detail::MpmcClaimedSpan span{};
-    zeroring::detail::MpmcRingCore::PinSlot *pin =
-        rs->is_subscriber
-            ? c.claim_sub_batch_raw(rs->group, rs->primary_pin, cp, 1u, span)
-            : c.claim_competing_batch_raw(rs->group, rs->primary_pin, cp,
-                                          rs->is_strict, 1u, span);
-    if (!pin) return UMX_ERR_EMPTY;
-
-    const auto *base =
-        static_cast<const uint8_t *>(c.payload_ptr(span.first_data_off));
-    SampleMeta m{};
-    if (has_meta) {
-      ReadMetaHeader(base, pay_sz, &m);
-      if (IsExpired(m)) {
-        c.release_pin_batch(pin);
-        ++expired_count_;
-        continue;
-      }
-    } else {
-      m.payload_len = pay_sz;
-    }
-    ::memcpy(dst, base + b->meta_stride, pay_sz);
-    c.release_pin_batch(pin);
-    if (meta_out) *meta_out = m;
-    return UMX_OK;
-  }
+  return false;
 }
 
-umx_err SubscriberBase::RecvFixed(void *dst, int64_t timeout_ns,
-                                  SampleMeta *meta_out,
-                                  const std::atomic<bool> *cancel) noexcept {
-  if (!valid() || !dst) return UMX_ERR_INVALID;
-  const bool infinite = (timeout_ns < 0);
-  const uint64_t deadline =
-      (timeout_ns > 0)
-          ? (pal::MonotonicTimeNs() + static_cast<uint64_t>(timeout_ns))
-          : 0u;
-  for (;;) {
-    const umx_err rc = TryRecvFixed(dst, meta_out, /*latest=*/false);
-    if (rc != UMX_ERR_EMPTY) return rc;
-    if (timeout_ns == 0) return UMX_ERR_TIMEOUT;
-    int64_t rem = -1;
-    if (!infinite) {
-      const uint64_t now = pal::MonotonicTimeNs();
-      if (now >= deadline) return UMX_ERR_TIMEOUT;
-      rem = static_cast<int64_t>(deadline - now);
-    }
-    const umx_err wrc = WaitForData(rem, cancel);
-    if (wrc != UMX_OK) return wrc;
-  }
-}
-
-umx_err SubscriberBase::TryRecvView(BytesView *out_view, bool latest) noexcept {
-  if (!valid() || !out_view) return UMX_ERR_INVALID;
-  if (backing_->contract.payload_kind !=
-      static_cast<uint8_t>(PayloadKind::kBytes)) {
-    return UMX_ERR_UNSUPPORTED;
-  }
-  out_view->Release();
-
-  ChannelBacking *b = backing_;
-  const bool has_meta = (b->contract.enable_meta != 0u);
-
-  if (b->has_mpmc_core) {
-    auto &c = b->engine.mpmc_core;
-    MpmcReaderState *rs = mpmc_reader_;
-    if (!rs) return UMX_ERR_INVALID;
-    const zeroring::ConsumePolicy cp =
-        latest ? zeroring::ConsumePolicy::kLatest
-               : zeroring::ConsumePolicy::kSequential;
-
-    for (;;) {
-      zeroring::detail::MpmcClaimedSpan span{};
-      zeroring::detail::MpmcRingCore::PinSlot *pin =
-          rs->is_subscriber
-              ? c.claim_sub_batch_raw(rs->group, rs->primary_pin, cp, 1u, span)
-              : c.claim_competing_batch_raw(rs->group, rs->primary_pin, cp,
-                                            rs->is_strict, 1u, span);
-      if (!pin) return UMX_ERR_EMPTY;
-
-      const auto *base =
-          static_cast<const uint8_t *>(c.payload_ptr(span.first_data_off));
-      const uint32_t wire_len = span.first_data_count;
-      if (wire_len < b->meta_stride) {
-        c.release_pin_batch(pin);
-        return UMX_ERR_CORRUPTED;
-      }
-      const uint32_t user_len = wire_len - b->meta_stride;
-      SampleMeta m{};
-      if (has_meta) {
-        ReadMetaHeader(base, user_len, &m);
-        if (IsExpired(m)) {
-          c.release_pin_batch(pin);
-          ++expired_count_;
-          continue;
-        }
-      } else {
-        m.payload_len = user_len;
-      }
-
-      RetainBacking(b);
-      out_view->backing_ = b;
-      out_view->data_ = base + b->meta_stride;
-      out_view->pin_slot_ = pin;
-      out_view->owned_buf_ = nullptr;
-      out_view->meta_ = m;
-      out_view->size_ = user_len;
-      out_view->valid_ = true;
-      return UMX_OK;
-    }
-  }
-
-  // TopicMode::kBroadcast -> SlotPubSubRingCore (multi-slot VarLen Seqlock)
-  zeroring::detail::SlotPubSubSubscriberCore sub;
-  LoadSlotSub(&b->engine.slot_core, slot_next_seq_, slot_dropped_, &sub);
-
-  auto sync_back = [&]() noexcept {
-    SaveSlotSub(sub, &slot_next_seq_, &slot_dropped_);
-  };
-
-  for (;;) {
-    const zeroring::PubSubReadResult probe =
-        latest ? sub.try_read_latest_var_raw(nullptr, 0u)
-               : sub.try_read_var_raw(nullptr, 0u);
-    if (!probe.truncated || probe.required == 0u) {
-      sync_back();
-      return UMX_ERR_EMPTY;
-    }
-
-    const size_t alloc_sz = probe.required;
-    auto *owned =
-        static_cast<uint8_t *>(pal::AllocAligned(alloc_sz, b->wire_align));
-    if (!owned) {
-      sync_back();
-      return UMX_ERR_NO_MEM;
-    }
-
-    const zeroring::PubSubReadResult rd =
-        latest ? sub.try_read_latest_var_raw(owned, alloc_sz)
-               : sub.try_read_var_raw(owned, alloc_sz);
-    if (rd.truncated) {
-      pal::FreeAligned(owned);
-      continue;
-    }
-    sync_back();
-    if (rd.count == 0u) {
-      pal::FreeAligned(owned);
-      return UMX_ERR_EMPTY;
-    }
-    if (rd.count < b->meta_stride) {
-      pal::FreeAligned(owned);
-      return UMX_ERR_CORRUPTED;
-    }
-
-    const uint32_t user_len =
-        static_cast<uint32_t>(rd.count) - b->meta_stride;
-    SampleMeta m{};
-    if (has_meta) {
-      ReadMetaHeader(owned, user_len, &m);
-      if (IsExpired(m)) {
-        pal::FreeAligned(owned);
-        ++expired_count_;
-        continue;
-      }
-    } else {
-      m.payload_len = user_len;
-    }
-
-    RetainBacking(b);
-    out_view->backing_ = b;
-    out_view->data_ = owned + b->meta_stride;
-    out_view->pin_slot_ = nullptr;
-    out_view->owned_buf_ = owned;
-    out_view->meta_ = m;
-    out_view->size_ = user_len;
-    out_view->valid_ = true;
-    return UMX_OK;
-  }
-}
-
-umx_err SubscriberBase::RecvView(BytesView *out_view, int64_t timeout_ns,
-                                 const std::atomic<bool> *cancel) noexcept {
-  if (!valid() || !out_view) return UMX_ERR_INVALID;
-  const bool infinite = (timeout_ns < 0);
-  const uint64_t deadline =
-      (timeout_ns > 0)
-          ? (pal::MonotonicTimeNs() + static_cast<uint64_t>(timeout_ns))
-          : 0u;
-  for (;;) {
-    const umx_err rc = TryRecvView(out_view, /*latest=*/false);
-    if (rc != UMX_ERR_EMPTY) return rc;
-    if (timeout_ns == 0) return UMX_ERR_TIMEOUT;
-    int64_t rem = -1;
-    if (!infinite) {
-      const uint64_t now = pal::MonotonicTimeNs();
-      if (now >= deadline) return UMX_ERR_TIMEOUT;
-      rem = static_cast<int64_t>(deadline - now);
-    }
-    const umx_err wrc = WaitForData(rem, cancel);
-    if (wrc != UMX_OK) return wrc;
-  }
-}
-
-umx_err SubscriberBase::TryRecvRaw(void *dst, uint32_t max_len,
-                                   SampleMeta *meta_out, bool latest) noexcept {
-  if (!valid() || (max_len > 0u && !dst)) return UMX_ERR_INVALID;
-  ChannelBacking *b = backing_;
-
-  if (b->contract.payload_kind == static_cast<uint8_t>(PayloadKind::kFixed)) {
-    const uint32_t pay_sz = b->contract.payload_size;
-    if (max_len < pay_sz) {
-      if (!HasData()) return UMX_ERR_EMPTY;
-      if (meta_out) {
-        *meta_out = SampleMeta{};
-        meta_out->payload_len = pay_sz;
-      }
-      return UMX_ERR_NO_MEM;
-    }
-    return TryRecvFixed(dst, meta_out, latest);
-  }
-
-  // PayloadKind::kBytes
-  if (b->has_slot_core && b->contract.enable_meta == 0u) {
-    zeroring::detail::SlotPubSubSubscriberCore sub;
-    LoadSlotSub(&b->engine.slot_core, slot_next_seq_, slot_dropped_, &sub);
-
-    const zeroring::PubSubReadResult rd =
-        latest ? sub.try_read_latest_var_raw(dst, max_len)
-               : sub.try_read_var_raw(dst, max_len);
-    SaveSlotSub(sub, &slot_next_seq_, &slot_dropped_);
-
-    if (rd.truncated) {
-      if (meta_out) {
-        *meta_out = SampleMeta{};
-        meta_out->payload_len = static_cast<uint32_t>(rd.required);
-      }
-      return UMX_ERR_NO_MEM;
-    }
-    if (rd.count == 0u) return UMX_ERR_EMPTY;
-    if (meta_out) {
-      *meta_out = SampleMeta{};
-      meta_out->payload_len = static_cast<uint32_t>(rd.count);
-    }
-    return UMX_OK;
-  }
-
-  BytesView view;
-  const umx_err rc = TryRecvView(&view, latest);
-  if (rc != UMX_OK) return rc;
-  if (meta_out) *meta_out = view.meta();
-  if (view.size() > max_len) {
-    return UMX_ERR_NO_MEM;
-  }
-  if (view.size() > 0u) {
-    ::memcpy(dst, view.bytes(), view.size());
-  }
-  return UMX_OK;
-}
-
-umx_err SubscriberBase::RecvRaw(void *dst, uint32_t max_len, int64_t timeout_ns,
-                                SampleMeta *meta_out,
-                                const std::atomic<bool> *cancel) noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  const bool infinite = (timeout_ns < 0);
-  const uint64_t deadline =
-      (timeout_ns > 0)
-          ? (pal::MonotonicTimeNs() + static_cast<uint64_t>(timeout_ns))
-          : 0u;
-  for (;;) {
-    const umx_err rc = TryRecvRaw(dst, max_len, meta_out, /*latest=*/false);
-    if (rc != UMX_ERR_EMPTY) return rc;
-    if (timeout_ns == 0) return UMX_ERR_TIMEOUT;
-    int64_t rem = -1;
-    if (!infinite) {
-      const uint64_t now = pal::MonotonicTimeNs();
-      if (now >= deadline) return UMX_ERR_TIMEOUT;
-      rem = static_cast<int64_t>(deadline - now);
-    }
-    const umx_err wrc = WaitForData(rem, cancel);
-    if (wrc != UMX_OK) return wrc;
-  }
-}
-
-uint64_t SubscriberBase::dropped_count() const noexcept {
+uint32_t SubscriberBase::dropped_count() const noexcept {
   if (!valid()) return 0u;
-  if (backing_->has_slot_core) {
+  ChannelBacking *b = backing_;
+  if (b->engine_kind == EngineKind::kSnapU32 ||
+      b->engine_kind == EngineKind::kSnapPod ||
+      b->engine_kind == EngineKind::kSnapObj ||
+      b->engine_kind == EngineKind::kSlotRing) {
     return slot_dropped_;
   }
-  if (mpmc_reader_ && mpmc_reader_->group) {
-    return mpmc_reader_->group->dropped_frames.load(std::memory_order_acquire);
-  }
-  return 0u;
-}
-
-uint32_t SubscriberBase::group_id() const noexcept {
-  if (!valid() || !mpmc_reader_) return 0u;
-  return mpmc_reader_->group_id;
+  auto *rs = static_cast<MpmcReaderState *>(mpmc_reader_);
+  return rs ? rs->embedded_group.dropped_frames.load(std::memory_order_acquire)
+            : 0u;
 }
 
 bool SubscriberBase::has_backpressure() const noexcept {
-  return valid() && mpmc_reader_ && mpmc_reader_->is_strict;
+  if (!valid()) return false;
+  if (backing_->engine_kind != EngineKind::kMpmcRing) {
+    return false;
+  }
+  auto *rs = static_cast<const MpmcReaderState *>(mpmc_reader_);
+  return rs && rs->is_strict;
+}
+
+umx_err SubscriberBase::WaitForData(int64_t timeout_ns,
+                                    const std::atomic<bool> *cancel) const
+    noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  return WaitChannelBell(&backing_->hot, &SubHasDataPred,
+                         const_cast<SubscriberBase *>(this), timeout_ns, cancel);
+}
+
+umx_err SubscriberBase::AttachWaker(const umx_waker_t &waker,
+                                    WakerRegistration *out_reg) const noexcept {
+  if (!out_reg) return UMX_ERR_INVALID;
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  return out_reg->RegisterBase(*this, waker);
+}
+
+namespace {
+
+inline void RecordSnapConsume(uint32_t pub_seq, uint32_t *next_seq,
+                              uint32_t *dropped) noexcept {
+  if (*next_seq != 0u) {
+    const uint32_t adv = (pub_seq - *next_seq) & 0x7FFFFFFFu;
+    if (adv > 1u) {
+      *dropped += (adv - 1u);
+    }
+  }
+  *next_seq = pub_seq;
+}
+
+}  // namespace
+
+struct SubOps {
+  template <bool Latest>
+  static umx_err TryRecvFixed(SubscriberBase *self, void *out, size_t size,
+                              SampleMeta *meta_out) noexcept {
+    if (!self->valid()) return self->err_ != UMX_OK ? self->err_ : UMX_ERR_INVALID;
+    ChannelBacking *b = self->backing_;
+    if (b->payload_kind() != PayloadKind::kFixed) return UMX_ERR_UNSUPPORTED;
+    const uint32_t pay_sz = b->meta->payload_size;
+    if (!out) return UMX_ERR_INVALID;
+    if (size < pay_sz) {
+      if (!self->HasData()) return UMX_ERR_EMPTY;
+      if (meta_out) meta_out->payload_len = pay_sz;
+      return UMX_ERR_NO_MEM;
+    }
+
+    switch (b->engine_kind) {
+      case EngineKind::kSnapU32: {
+        const uint32_t pub1 =
+            b->hot.published_count.load(std::memory_order_acquire);
+        if (pub1 == 0u || pub1 == self->slot_next_seq_) return UMX_ERR_EMPTY;
+        const uint32_t v =
+            reinterpret_cast<const SnapU32Channel *>(b)->value.load(
+                std::memory_order_acquire);
+        ::memcpy(out, &v, pay_sz);
+        RecordSnapConsume(pub1, &self->slot_next_seq_, &self->slot_dropped_);
+        if (meta_out) meta_out->payload_len = pay_sz;
+        return UMX_OK;
+      }
+      case EngineKind::kSnapPod: {
+        const uint32_t pub1 =
+            b->hot.published_count.load(std::memory_order_acquire);
+        if (pub1 == 0u || pub1 == self->slot_next_seq_) return UMX_ERR_EMPTY;
+        if (!reinterpret_cast<const SnapPodChannel *>(b)->ReadLatest(out)) {
+          return UMX_ERR_EMPTY;
+        }
+        RecordSnapConsume(pub1, &self->slot_next_seq_, &self->slot_dropped_);
+        if (meta_out) meta_out->payload_len = pay_sz;
+        return UMX_OK;
+      }
+      case EngineKind::kSlotRing: {
+        auto *r = reinterpret_cast<SlotRingChannel *>(b);
+        auto sub = RestoreSlotSub(&r->slot_core, self->slot_next_seq_,
+                                  self->slot_dropped_);
+        const bool ok = Latest ? sub.try_pop_latest_fixed_raw(out, pay_sz)
+                               : sub.try_pop_fixed_raw(out, pay_sz);
+        SaveSlotSub(sub, &self->slot_next_seq_, &self->slot_dropped_);
+        if (!ok) return UMX_ERR_EMPTY;
+        if (meta_out) meta_out->payload_len = pay_sz;
+        return UMX_OK;
+      }
+      case EngineKind::kMpmcRing: {
+        auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+        auto *rs = static_cast<MpmcReaderState *>(self->mpmc_reader_);
+        if (!rs) return UMX_ERR_INVALID;
+        zeroring::detail::HazardPinTable::PinSlot *pin = nullptr;
+        uint32_t off = 0u;
+        uint32_t cnt = 0u;
+        if (!MpmcScanAndClaim<Latest>(&m->mpmc_core, rs, pin, off, cnt)) {
+          return UMX_ERR_EMPTY;
+        }
+        ::memcpy(out, m->mpmc_core.payload_ptr(off), pay_sz);
+        m->mpmc_core.release_pin_batch(pin);
+        if (meta_out) meta_out->payload_len = pay_sz;
+        return UMX_OK;
+      }
+      default:
+        return UMX_ERR_UNSUPPORTED;
+    }
+  }
+
+  template <bool Latest, bool Construct>
+  static umx_err TryRecvObject(SubscriberBase *self, void *dst,
+                               SampleMeta *meta_out) noexcept {
+    if (!self->valid()) return self->err_ != UMX_OK ? self->err_ : UMX_ERR_INVALID;
+    ChannelBacking *b = self->backing_;
+    if constexpr (Construct) {
+      if (!dst) return UMX_ERR_INVALID;
+      if (b->payload_kind() == PayloadKind::kFixed) {
+        return TryRecvFixed<Latest>(self, dst, b->meta->payload_size, meta_out);
+      }
+      if (b->payload_kind() != PayloadKind::kObject) {
+        return UMX_ERR_UNSUPPORTED;
+      }
+    } else {
+      if (b->payload_kind() != PayloadKind::kObject) {
+        return UMX_ERR_UNSUPPORTED;
+      }
+      if (!dst) return UMX_ERR_INVALID;
+    }
+
+    if (b->engine_kind == EngineKind::kSnapObj) {
+      auto *s = reinterpret_cast<SnapObjChannel *>(b);
+      const uint32_t pub1 =
+          b->hot.published_count.load(std::memory_order_acquire);
+      if (pub1 == 0u || pub1 == self->slot_next_seq_) return UMX_ERR_EMPTY;
+      const auto copy_fn =
+          Construct ? (s->ops ? s->ops->copy_construct : nullptr)
+                    : (s->ops ? s->ops->copy_assign : nullptr);
+      if (!copy_fn) return UMX_ERR_UNSUPPORTED;
+      uint32_t idx = 0u;
+      if (!s->AcquireReadPin(&idx)) return UMX_ERR_EMPTY;
+      copy_fn(dst, s->PayloadAt(idx));
+      s->UnpinSlot(idx);
+      RecordSnapConsume(pub1, &self->slot_next_seq_, &self->slot_dropped_);
+      if (meta_out) meta_out->payload_len = s->payload_size;
+      return UMX_OK;
+    }
+
+    if (b->engine_kind == EngineKind::kMpmcRing) {
+      auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+      auto *rs = static_cast<MpmcReaderState *>(self->mpmc_reader_);
+      if (!rs || !m->ops) return UMX_ERR_INVALID;
+      zeroring::detail::HazardPinTable::PinSlot *pin = nullptr;
+      uint32_t off = 0u;
+      uint32_t cnt = 0u;
+      if (!MpmcScanAndClaim<Latest>(&m->mpmc_core, rs, pin, off, cnt)) {
+        return UMX_ERR_EMPTY;
+      }
+      void *src = m->mpmc_core.payload_ptr(off);
+      if constexpr (Construct) {
+        if (m->ops->is_copyable) {
+          m->ops->copy_construct(dst, src);
+        } else {
+          m->ops->move_construct(dst, src);
+        }
+      } else {
+        if (m->ops->is_copyable) {
+          m->ops->copy_assign(dst, src);
+        } else {
+          m->ops->move_assign(dst, src);
+        }
+      }
+      m->mpmc_core.release_pin_batch(pin);
+      if (meta_out) meta_out->payload_len = m->max_user_bytes;
+      return UMX_OK;
+    }
+    return UMX_ERR_UNSUPPORTED;
+  }
+
+  template <bool Latest>
+  static umx_err TryRecvVarView(SubscriberBase *self, BytesView *out) noexcept {
+    if (!out) return UMX_ERR_INVALID;
+    out->Reset();
+    if (!self->valid()) return self->err_ != UMX_OK ? self->err_ : UMX_ERR_INVALID;
+    ChannelBacking *b = self->backing_;
+    if (b->payload_kind() != PayloadKind::kBytes) return UMX_ERR_UNSUPPORTED;
+
+    if (b->engine_kind == EngineKind::kSlotRing) {
+      auto *r = reinterpret_cast<SlotRingChannel *>(b);
+      auto sub = RestoreSlotSub(&r->slot_core, self->slot_next_seq_,
+                                self->slot_dropped_);
+      if (!sub.has_data()) return UMX_ERR_EMPTY;
+      const uint32_t alloc_cap = r->max_user_bytes;
+      void *buf = pal::AllocAligned(alloc_cap, b->meta->payload_align);
+      if (!buf) return UMX_ERR_NO_MEM;
+      const auto res = Latest ? sub.try_read_latest_var_raw(buf, alloc_cap)
+                              : sub.try_read_var_raw(buf, alloc_cap);
+      SaveSlotSub(sub, &self->slot_next_seq_, &self->slot_dropped_);
+      if (res.count == 0u) {
+        pal::FreeAligned(buf);
+        return res.truncated ? UMX_ERR_NO_MEM : UMX_ERR_EMPTY;
+      }
+      const uint32_t actual_len = static_cast<uint32_t>(res.count);
+      RetainBacking(b);
+      out->backing_ = b;
+      out->heap_buf_ = buf;
+      out->data_ = static_cast<const uint8_t *>(buf);
+      out->size_ = actual_len;
+      out->meta_.payload_len = actual_len;
+      return UMX_OK;
+    }
+
+    if (b->engine_kind == EngineKind::kMpmcRing) {
+      auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+      auto *rs = static_cast<MpmcReaderState *>(self->mpmc_reader_);
+      zeroring::detail::HazardPinTable::PinSlot *pin = nullptr;
+      uint32_t off = 0u;
+      uint32_t cnt = 0u;
+      if (!MpmcScanAndClaim<Latest>(&m->mpmc_core, rs, pin, off, cnt)) {
+        return UMX_ERR_EMPTY;
+      }
+      const auto *base_ptr =
+          static_cast<const uint8_t *>(m->mpmc_core.payload_ptr(off));
+      RetainBacking(b);
+      out->backing_ = b;
+      out->mpmc_pin_ = pin;
+      out->data_ = base_ptr;
+      out->size_ = cnt;
+      out->meta_.payload_len = cnt;
+      return UMX_OK;
+    }
+    return UMX_ERR_UNSUPPORTED;
+  }
+
+  template <bool Latest>
+  static umx_err TryRecvVarCopy(SubscriberBase *self, void *out, size_t buf_cap,
+                                uint32_t *out_len,
+                                SampleMeta *meta_out) noexcept {
+    if (!self->valid()) return self->err_ != UMX_OK ? self->err_ : UMX_ERR_INVALID;
+    if (self->backing_->payload_kind() != PayloadKind::kBytes) {
+      return UMX_ERR_UNSUPPORTED;
+    }
+    if (buf_cap > 0u && !out) return UMX_ERR_INVALID;
+
+    if (self->backing_->engine_kind == EngineKind::kSlotRing) {
+      auto *r = reinterpret_cast<SlotRingChannel *>(self->backing_);
+      auto sub = RestoreSlotSub(&r->slot_core, self->slot_next_seq_,
+                                self->slot_dropped_);
+      const auto res = Latest ? sub.try_read_latest_var_raw(out, buf_cap)
+                              : sub.try_read_var_raw(out, buf_cap);
+      SaveSlotSub(sub, &self->slot_next_seq_, &self->slot_dropped_);
+      if (res.truncated) {
+        const uint32_t req = static_cast<uint32_t>(res.required);
+        if (out_len) *out_len = req;
+        if (meta_out) meta_out->payload_len = req;
+        return UMX_ERR_NO_MEM;
+      }
+      if (res.count == 0u) {
+        return UMX_ERR_EMPTY;
+      }
+      const uint32_t actual_len = static_cast<uint32_t>(res.count);
+      if (out_len) *out_len = actual_len;
+      if (meta_out) meta_out->payload_len = actual_len;
+      return UMX_OK;
+    }
+
+    BytesView view;
+    const umx_err rc = TryRecvVarView<Latest>(self, &view);
+    if (rc != UMX_OK) return rc;
+    if (view.size() > buf_cap) {
+      if (out_len) *out_len = view.size();
+      if (meta_out) *meta_out = view.meta();
+      return UMX_ERR_NO_MEM;
+    }
+    if (view.size() > 0u) {
+      ::memcpy(out, view.data(), view.size());
+    }
+    if (out_len) *out_len = view.size();
+    if (meta_out) *meta_out = view.meta();
+    return UMX_OK;
+  }
+};
+
+umx_err SubscriberBase::TryRecvFixed(void *out, size_t size,
+                                     SampleMeta *meta_out) noexcept {
+  return SubOps::TryRecvFixed<false>(this, out, size, meta_out);
+}
+
+umx_err SubscriberBase::TryRecvLatestFixed(void *out, size_t size,
+                                           SampleMeta *meta_out) noexcept {
+  return SubOps::TryRecvFixed<true>(this, out, size, meta_out);
+}
+
+umx_err SubscriberBase::RecvFixed(void *out, size_t size, int64_t timeout_ns,
+                                  SampleMeta *meta_out,
+                                  const std::atomic<bool> *cancel) noexcept {
+  for (;;) {
+    const umx_err rc = TryRecvFixed(out, size, meta_out);
+    if (rc != UMX_ERR_EMPTY) return rc;
+    const umx_err wrc = WaitForData(timeout_ns, cancel);
+    if (wrc != UMX_OK) return wrc;
+  }
+}
+
+umx_err SubscriberBase::TryRecvObject(void *out, SampleMeta *meta_out) noexcept {
+  return SubOps::TryRecvObject<false, false>(this, out, meta_out);
+}
+
+umx_err SubscriberBase::TryRecvLatestObject(void *out,
+                                            SampleMeta *meta_out) noexcept {
+  return SubOps::TryRecvObject<true, false>(this, out, meta_out);
+}
+
+umx_err SubscriberBase::RecvObject(void *out, int64_t timeout_ns,
+                                   SampleMeta *meta_out,
+                                   const std::atomic<bool> *cancel) noexcept {
+  for (;;) {
+    const umx_err rc = TryRecvObject(out, meta_out);
+    if (rc != UMX_ERR_EMPTY) return rc;
+    const umx_err wrc = WaitForData(timeout_ns, cancel);
+    if (wrc != UMX_OK) return wrc;
+  }
+}
+
+umx_err SubscriberBase::TryRecvConstructRaw(void *uninit_dst,
+                                            SampleMeta *meta_out,
+                                            bool latest_only) noexcept {
+  return latest_only ? SubOps::TryRecvObject<true, true>(this, uninit_dst, meta_out)
+                     : SubOps::TryRecvObject<false, true>(this, uninit_dst, meta_out);
+}
+
+umx_err SubscriberBase::TryRecvVarView(BytesView *out) noexcept {
+  return SubOps::TryRecvVarView<false>(this, out);
+}
+
+umx_err SubscriberBase::TryRecvLatestVarView(BytesView *out) noexcept {
+  return SubOps::TryRecvVarView<true>(this, out);
+}
+
+umx_err SubscriberBase::RecvVarView(BytesView *out, int64_t timeout_ns,
+                                    const std::atomic<bool> *cancel) noexcept {
+  for (;;) {
+    const umx_err rc = TryRecvVarView(out);
+    if (rc != UMX_ERR_EMPTY) return rc;
+    const umx_err wrc = WaitForData(timeout_ns, cancel);
+    if (wrc != UMX_OK) return wrc;
+  }
+}
+
+umx_err SubscriberBase::TryRecvVarCopy(void *out, size_t buf_cap,
+                                       uint32_t *out_len,
+                                       SampleMeta *meta_out) noexcept {
+  return SubOps::TryRecvVarCopy<false>(this, out, buf_cap, out_len, meta_out);
+}
+
+umx_err SubscriberBase::TryRecvLatestVarCopy(void *out, size_t buf_cap,
+                                             uint32_t *out_len,
+                                             SampleMeta *meta_out) noexcept {
+  return SubOps::TryRecvVarCopy<true>(this, out, buf_cap, out_len, meta_out);
+}
+
+umx_err SubscriberBase::RecvVarCopy(void *out, size_t buf_cap, uint32_t *out_len,
+                                    int64_t timeout_ns, SampleMeta *meta_out,
+                                    const std::atomic<bool> *cancel) noexcept {
+  for (;;) {
+    const umx_err rc = TryRecvVarCopy(out, buf_cap, out_len, meta_out);
+    if (rc != UMX_ERR_EMPTY) return rc;
+    const umx_err wrc = WaitForData(timeout_ns, cancel);
+    if (wrc != UMX_OK) return wrc;
+  }
 }
 
 }  // namespace detail
 
-// ============================================================================
-// BytesView
-// ============================================================================
-
-BytesView::BytesView(BytesView &&other) noexcept
-    : backing_(other.backing_),
-      data_(other.data_),
-      pin_slot_(other.pin_slot_),
-      owned_buf_(other.owned_buf_),
-      meta_(other.meta_),
-      size_(other.size_),
-      valid_(other.valid_) {
-  other.backing_ = nullptr;
-  other.data_ = nullptr;
-  other.pin_slot_ = nullptr;
-  other.owned_buf_ = nullptr;
-  other.meta_ = SampleMeta{};
-  other.size_ = 0u;
-  other.valid_ = false;
-}
-
-BytesView &BytesView::operator=(BytesView &&other) noexcept {
-  if (this != &other) {
-    Release();
-    backing_ = other.backing_;
-    data_ = other.data_;
-    pin_slot_ = other.pin_slot_;
-    owned_buf_ = other.owned_buf_;
-    meta_ = other.meta_;
-    size_ = other.size_;
-    valid_ = other.valid_;
-    other.backing_ = nullptr;
-    other.data_ = nullptr;
-    other.pin_slot_ = nullptr;
-    other.owned_buf_ = nullptr;
-    other.meta_ = SampleMeta{};
-    other.size_ = 0u;
-    other.valid_ = false;
+umx_err WaitAny(const WaitItem *items, size_t count, int64_t timeout_ns,
+                size_t *out_ready_index,
+                const std::atomic<bool> *cancel) noexcept {
+  if (!items || count == 0u || count > detail::kMaxWaitAnyChannels) {
+    return UMX_ERR_INVALID;
   }
-  return *this;
-}
-
-void BytesView::Release() noexcept {
-  if (pin_slot_ && backing_ && backing_->has_mpmc_core) {
-    backing_->engine.mpmc_core.release_pin_batch(
-        static_cast<zeroring::detail::MpmcRingCore::PinSlot *>(pin_slot_));
+  constexpr size_t kInlineItems = 16u;
+  detail::WaitChannelItem stack_items[kInlineItems]{};
+  detail::WaitChannelItem *raw_items = stack_items;
+  void *heap_items = nullptr;
+  if (count > kInlineItems) {
+    heap_items = pal::AllocAligned(
+        count * sizeof(detail::WaitChannelItem),
+        alignof(detail::WaitChannelItem));
+    if (!heap_items) return UMX_ERR_NO_MEM;
+    raw_items = static_cast<detail::WaitChannelItem *>(heap_items);
   }
-  pin_slot_ = nullptr;
-  if (owned_buf_) {
-    pal::FreeAligned(owned_buf_);
-    owned_buf_ = nullptr;
+  for (size_t i = 0u; i < count; ++i) {
+    raw_items[i] = detail::MakeWaitChannelItem(items[i]);
   }
-  if (backing_) {
-    detail::ReleaseBacking(backing_);
-    backing_ = nullptr;
+  const umx_err rc = detail::WaitAnyChannel(raw_items, count, timeout_ns,
+                                            out_ready_index, cancel);
+  if (heap_items) {
+    pal::FreeAligned(heap_items);
   }
-  data_ = nullptr;
-  size_ = 0u;
-  meta_ = SampleMeta{};
-  valid_ = false;
+  return rc;
 }
 
 // ============================================================================
-// Node
+// Node Lifecycle, Dispatcher, Discovery, RegisterStatic & Get
 // ============================================================================
 
-struct Node::PinnedListNode {
-  detail::ChannelBacking *backing{nullptr};
-  PinnedListNode *next{nullptr};
-};
-
-Node::Node(const NodeOptions &opts) noexcept : source_id_(opts.source_id) {
-  const char *dom = opts.domain;
-  if (!dom || dom[0] == '\0') {
-    dom = "default";
-  }
-  if (!ValidateDomainName(dom)) {
-    err_ = UMX_ERR_INVALID;
-    return;
-  }
-  const size_t dlen = ::strlen(dom);
-  ::memcpy(domain_, dom, dlen + 1u);
-  const umx_err drc = detail::AcquireOrCreateDomain(domain_, opts, &domain_ctx_);
-  if (drc != UMX_OK) {
-    domain_ctx_ = nullptr;
-    err_ = drc;
-    return;
-  }
-  err_ = UMX_OK;
+Node::Node(const NodeOptions &opts) noexcept {
+  umx_err rc = UMX_OK;
+  domain_ = AcquireDomain(opts, &rc);
+  err_ = rc;
+  dispatcher_mode_ = domain_ ? domain_->dispatcher_mode : opts.dispatcher_mode;
 }
 
-Node::~Node() noexcept {
-  PinnedListNode *cur = nullptr;
-  {
-    pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
-    cur = pinned_head_;
-    pinned_head_ = nullptr;
-  }
-  while (cur != nullptr) {
-    PinnedListNode *nxt = cur->next;
-    detail::ReleaseBacking(cur->backing);
-    pal::Delete(cur);
-    cur = nxt;
-  }
-  detail::ReleaseDomain(domain_ctx_);
-  domain_ctx_ = nullptr;
-}
+Node::~Node() noexcept { Close(); }
 
 Node::Node(Node &&other) noexcept
-    : source_id_(other.source_id_),
-      pinned_head_(other.pinned_head_),
-      domain_ctx_(other.domain_ctx_),
+    : domain_(other.domain_),
+      dispatcher_mode_(other.dispatcher_mode_),
       err_(other.err_) {
-  ::memcpy(domain_, other.domain_, sizeof(domain_));
-  other.pinned_head_ = nullptr;
-  other.domain_ctx_ = nullptr;
+  other.domain_ = nullptr;
   other.err_ = UMX_ERR_INVALID;
 }
 
 Node &Node::operator=(Node &&other) noexcept {
   if (this != &other) {
-    PinnedListNode *cur = nullptr;
-    {
-      pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
-      cur = pinned_head_;
-      pinned_head_ = other.pinned_head_;
-      other.pinned_head_ = nullptr;
-    }
-    while (cur != nullptr) {
-      PinnedListNode *nxt = cur->next;
-      detail::ReleaseBacking(cur->backing);
-      pal::Delete(cur);
-      cur = nxt;
-    }
-    detail::DomainContext *old_dc = domain_ctx_;
-    domain_ctx_ = other.domain_ctx_;
-    other.domain_ctx_ = nullptr;
-    detail::ReleaseDomain(old_dc);
-    ::memcpy(domain_, other.domain_, sizeof(domain_));
-    source_id_ = other.source_id_;
+    Close();
+    domain_ = other.domain_;
+    dispatcher_mode_ = other.dispatcher_mode_;
     err_ = other.err_;
+    other.domain_ = nullptr;
     other.err_ = UMX_ERR_INVALID;
   }
   return *this;
 }
 
-void Node::TrackPinnedBacking(detail::ChannelBacking *b) noexcept {
-  if (!b) return;
-  for (PinnedListNode *cur = pinned_head_; cur != nullptr; cur = cur->next) {
-    if (cur->backing == b) return;
-  }
-  auto *node = pal::New<PinnedListNode>();
-  if (!node) return;
-  detail::RetainBacking(b);
-  node->backing = b;
-  node->next = pinned_head_;
-  pinned_head_ = node;
+const char *Node::domain() const noexcept {
+  return domain_ ? domain_->name : "";
 }
 
-size_t Node::RequiredStaticBytes(const RawChannelConfig &cfg) noexcept {
-  ComputedGeometry g{};
-  if (!ComputeChannelGeometry(cfg, &g)) return 0u;
-  if (g.mode == TopicMode::kBroadcast) {
-    const size_t align_slack =
-        g.slot_layout.data_align > 64u ? g.slot_layout.data_align : 64u;
-    return g.slot_layout.total_bytes + align_slack;
+void Node::Close() noexcept {
+  if (domain_) {
+    ReleaseDomain(domain_);
+    domain_ = nullptr;
   }
-  const size_t align_slack =
-      g.mpmc_frame_align > 64u ? g.mpmc_frame_align : 64u;
-  const size_t pool_bytes =
-      kStaticMpmcReaderPoolCount * sizeof(detail::MpmcReaderState) +
-      alignof(detail::MpmcReaderState);
-  return static_cast<size_t>(g.mpmc_cap_bytes) + align_slack + pool_bytes;
-}
-
-size_t Node::RequiredStaticBytes(uint32_t payload_size, uint32_t payload_align,
-                                 const TopicConfig &cfg) noexcept {
-  RawChannelConfig raw{};
-  raw.payload_kind = PayloadKind::kFixed;
-  raw.payload_size = payload_size;
-  raw.payload_align = payload_align;
-  raw.queue_depth = cfg.queue_depth;
-  raw.mode = cfg.mode;
-  raw.history = cfg.history;
-  raw.scope = cfg.scope;
-  raw.encoding = Encoding::kRawPod;
-  raw.enable_meta = cfg.enable_meta;
-  return RequiredStaticBytes(raw);
-}
-
-size_t Node::RequiredStaticBytes(const BytesTopicConfig &cfg) noexcept {
-  RawChannelConfig raw{};
-  raw.payload_kind = PayloadKind::kBytes;
-  raw.payload_size = cfg.max_payload_size;
-  raw.payload_align = cfg.payload_align;
-  raw.arena_bytes = cfg.arena_bytes;
-  raw.mode = cfg.mode;
-  raw.history = cfg.history;
-  raw.scope = cfg.scope;
-  raw.encoding = Encoding::kRawBytes;
-  raw.enable_meta = cfg.enable_meta;
-  return RequiredStaticBytes(raw);
-}
-
-umx_err Node::OpenOrCreateBacking(const char *path, const RawChannelConfig &cfg,
-                                  bool is_subscribe,
-                                  detail::ChannelBacking **out) noexcept {
-  *out = nullptr;
-  if (!valid()) return err_;
-  if (!ValidateTopicName(path)) return UMX_ERR_INVALID;
-
-  ComputedGeometry g{};
-  if (!ComputeChannelGeometry(cfg, &g)) return UMX_ERR_INVALID;
-
-  pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
-  detail::ChannelBacking *existing =
-      detail::g_proc_reg.FindLocked(domain_, path);
-  if (existing) {
-    const umx_err vrc = existing->VerifyMatch(cfg, g, is_subscribe);
-    if (vrc != UMX_OK) return vrc;
-    detail::RetainBacking(existing);
-    *out = existing;
-    return UMX_OK;
-  }
-
-  auto *b = pal::New<detail::ChannelBacking>();
-  if (!b) return UMX_ERR_NO_MEM;
-  b->domain_ctx = domain_ctx_;
-  detail::RetainDomain(b->domain_ctx);
-  const umx_err irc = b->Init(cfg, g, /*static_buf=*/nullptr, 0u);
-  if (irc != UMX_OK) {
-    pal::Delete(b);
-    return irc;
-  }
-  ::memcpy(b->domain, domain_, sizeof(b->domain));
-  const size_t plen = ::strlen(path);
-  ::memcpy(b->topic, path, plen + 1u);
-  detail::g_proc_reg.InsertLocked(b);
-  *out = b;
-  TrackPinnedBacking(b);
-  return UMX_OK;
-}
-
-umx_err Node::OpenExistingBacking(const char *path,
-                                  detail::ChannelBacking **out) noexcept {
-  *out = nullptr;
-  if (!valid()) return err_;
-  if (!ValidateTopicName(path)) return UMX_ERR_INVALID;
-
-  pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
-  detail::ChannelBacking *existing =
-      detail::g_proc_reg.FindLocked(domain_, path);
-  if (existing) {
-    detail::RetainBacking(existing);
-    *out = existing;
-    return UMX_OK;
-  }
-  return UMX_ERR_NOT_FOUND;
-}
-
-detail::PublisherBase Node::AdvertiseTypedRaw(const char *path,
-                                              size_t payload_size,
-                                              size_t payload_align,
-                                              const TopicConfig &tcfg,
-                                              uint32_t type_hash) noexcept {
-  if (!valid()) return detail::PublisherBase(err_);
-  RawChannelConfig cfg{};
-  cfg.payload_kind = PayloadKind::kFixed;
-  cfg.type_hash = type_hash;
-  cfg.payload_size = static_cast<uint32_t>(payload_size);
-  cfg.payload_align = static_cast<uint32_t>(payload_align);
-  cfg.queue_depth = tcfg.queue_depth;
-  cfg.mode = tcfg.mode;
-  cfg.history = tcfg.history;
-  cfg.scope = tcfg.scope;
-  cfg.encoding = Encoding::kRawPod;
-  cfg.enable_meta = tcfg.enable_meta;
-
-  detail::ChannelBacking *backing = nullptr;
-  const umx_err rc =
-      OpenOrCreateBacking(path, cfg, /*is_subscribe=*/false, &backing);
-  if (rc != UMX_OK) return detail::PublisherBase(rc);
-
-  detail::PublisherBase pub;
-  const umx_err brc = pub.Bind(backing, source_id_);
-  if (brc != UMX_OK) {
-    detail::ReleaseBacking(backing);
-    return detail::PublisherBase(brc);
-  }
-  return pub;
-}
-
-detail::SubscriberBase Node::SubscribeTypedRaw(
-    const char *path, size_t payload_size, size_t payload_align,
-    const TopicConfig &tcfg, uint32_t type_hash,
-    const SubscribeOptions &opts) noexcept {
-  if (!valid()) return detail::SubscriberBase(err_);
-  RawChannelConfig cfg{};
-  cfg.payload_kind = PayloadKind::kFixed;
-  cfg.type_hash = type_hash;
-  cfg.payload_size = static_cast<uint32_t>(payload_size);
-  cfg.payload_align = static_cast<uint32_t>(payload_align);
-  cfg.queue_depth = tcfg.queue_depth;
-  cfg.mode = tcfg.mode;
-  cfg.history = tcfg.history;
-  cfg.scope = tcfg.scope;
-  cfg.encoding = Encoding::kRawPod;
-  cfg.enable_meta = tcfg.enable_meta;
-
-  detail::ChannelBacking *backing = nullptr;
-  const umx_err rc =
-      OpenOrCreateBacking(path, cfg, /*is_subscribe=*/true, &backing);
-  if (rc != UMX_OK) return detail::SubscriberBase(rc);
-
-  detail::SubscriberBase sub;
-  const umx_err brc = sub.Bind(backing, opts);
-  if (brc != UMX_OK) {
-    detail::ReleaseBacking(backing);
-    return detail::SubscriberBase(brc);
-  }
-  return sub;
-}
-
-BytesPublisher Node::AdvertiseBytesImpl(const char *path,
-                                        const BytesTopicConfig &bcfg,
-                                        Encoding encoding,
-                                        uint32_t type_hash) noexcept {
-  if (!valid()) return BytesPublisher(err_);
-  RawChannelConfig cfg{};
-  cfg.payload_kind = PayloadKind::kBytes;
-  cfg.type_hash = type_hash;
-  cfg.payload_size = bcfg.max_payload_size;
-  cfg.payload_align = bcfg.payload_align;
-  cfg.arena_bytes = bcfg.arena_bytes;
-  cfg.mode = bcfg.mode;
-  cfg.history = bcfg.history;
-  cfg.scope = bcfg.scope;
-  cfg.encoding = encoding;
-  cfg.enable_meta = bcfg.enable_meta;
-
-  detail::ChannelBacking *backing = nullptr;
-  const umx_err rc =
-      OpenOrCreateBacking(path, cfg, /*is_subscribe=*/false, &backing);
-  if (rc != UMX_OK) return BytesPublisher(rc);
-
-  detail::PublisherBase pub;
-  const umx_err brc = pub.Bind(backing, source_id_);
-  if (brc != UMX_OK) {
-    detail::ReleaseBacking(backing);
-    return BytesPublisher(brc);
-  }
-  return BytesPublisher(static_cast<detail::PublisherBase &&>(pub));
-}
-
-BytesSubscriber Node::SubscribeBytes(const char *path, BytesTopicConfig bcfg,
-                                     uint32_t type_hash,
-                                     const SubscribeOptions &opts) noexcept {
-  if (!valid()) return BytesSubscriber(err_);
-  RawChannelConfig cfg{};
-  cfg.payload_kind = PayloadKind::kBytes;
-  cfg.type_hash = type_hash;
-  cfg.payload_size = bcfg.max_payload_size;
-  cfg.payload_align = bcfg.payload_align;
-  cfg.arena_bytes = bcfg.arena_bytes;
-  cfg.mode = bcfg.mode;
-  cfg.history = bcfg.history;
-  cfg.scope = bcfg.scope;
-  cfg.encoding = Encoding::kRawBytes;
-  cfg.enable_meta = bcfg.enable_meta;
-
-  detail::ChannelBacking *backing = nullptr;
-  const umx_err rc =
-      OpenOrCreateBacking(path, cfg, /*is_subscribe=*/true, &backing);
-  if (rc != UMX_OK) return BytesSubscriber(rc);
-
-  detail::SubscriberBase sub;
-  const umx_err brc = sub.Bind(backing, opts);
-  if (brc != UMX_OK) {
-    detail::ReleaseBacking(backing);
-    return BytesSubscriber(brc);
-  }
-  return BytesSubscriber(static_cast<detail::SubscriberBase &&>(sub));
-}
-
-RawPublisher Node::AdvertiseRaw(const char *path) noexcept {
-  if (!valid()) return RawPublisher(err_);
-  detail::ChannelBacking *backing = nullptr;
-  const umx_err rc = OpenExistingBacking(path, &backing);
-  if (rc != UMX_OK) return RawPublisher(rc);
-
-  detail::PublisherBase pub;
-  const umx_err brc = pub.Bind(backing, source_id_);
-  if (brc != UMX_OK) {
-    detail::ReleaseBacking(backing);
-    return RawPublisher(brc);
-  }
-  return RawPublisher(static_cast<detail::PublisherBase &&>(pub));
-}
-
-RawPublisher Node::AdvertiseRaw(const char *path,
-                                const RawChannelConfig &cfg) noexcept {
-  if (!valid()) return RawPublisher(err_);
-  detail::ChannelBacking *backing = nullptr;
-  const umx_err rc =
-      OpenOrCreateBacking(path, cfg, /*is_subscribe=*/false, &backing);
-  if (rc != UMX_OK) return RawPublisher(rc);
-
-  detail::PublisherBase pub;
-  const umx_err brc = pub.Bind(backing, source_id_);
-  if (brc != UMX_OK) {
-    detail::ReleaseBacking(backing);
-    return RawPublisher(brc);
-  }
-  return RawPublisher(static_cast<detail::PublisherBase &&>(pub));
-}
-
-RawSubscriber Node::SubscribeRaw(const char *path,
-                                 const SubscribeOptions &opts) noexcept {
-  if (!valid()) return RawSubscriber(err_);
-  detail::ChannelBacking *backing = nullptr;
-  const umx_err rc = OpenExistingBacking(path, &backing);
-  if (rc != UMX_OK) return RawSubscriber(rc);
-
-  detail::SubscriberBase sub;
-  const umx_err brc = sub.Bind(backing, opts);
-  if (brc != UMX_OK) {
-    detail::ReleaseBacking(backing);
-    return RawSubscriber(brc);
-  }
-  return RawSubscriber(static_cast<detail::SubscriberBase &&>(sub));
-}
-
-RawSubscriber Node::SubscribeRaw(const char *path, const RawChannelConfig &cfg,
-                                 const SubscribeOptions &opts) noexcept {
-  if (!valid()) return RawSubscriber(err_);
-  detail::ChannelBacking *backing = nullptr;
-  const umx_err rc =
-      OpenOrCreateBacking(path, cfg, /*is_subscribe=*/true, &backing);
-  if (rc != UMX_OK) return RawSubscriber(rc);
-
-  detail::SubscriberBase sub;
-  const umx_err brc = sub.Bind(backing, opts);
-  if (brc != UMX_OK) {
-    detail::ReleaseBacking(backing);
-    return RawSubscriber(brc);
-  }
-  return RawSubscriber(static_cast<detail::SubscriberBase &&>(sub));
-}
-
-umx_err Node::RegisterStaticRaw(const char *path, void *buffer, size_t size,
-                                const RawChannelConfig &cfg) noexcept {
-  if (!valid()) return err_;
-  if (!ValidateTopicName(path) || !buffer || size == 0u) {
-    return UMX_ERR_INVALID;
-  }
-
-  ComputedGeometry g{};
-  if (!ComputeChannelGeometry(cfg, &g)) return UMX_ERR_INVALID;
-
-  pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
-  if (detail::g_proc_reg.FindLocked(domain_, path) != nullptr) {
-    return UMX_ERR_EXIST;
-  }
-
-  auto *b = pal::New<detail::ChannelBacking>();
-  if (!b) return UMX_ERR_NO_MEM;
-  b->domain_ctx = domain_ctx_;
-  detail::RetainDomain(b->domain_ctx);
-  const umx_err irc = b->Init(cfg, g, buffer, size);
-  if (irc != UMX_OK) {
-    pal::Delete(b);
-    return irc;
-  }
-
-  ::memcpy(b->domain, domain_, sizeof(b->domain));
-  const size_t plen = ::strlen(path);
-  ::memcpy(b->topic, path, plen + 1u);
-  detail::g_proc_reg.InsertLocked(b);
-
-  auto *pnode = pal::New<PinnedListNode>();
-  if (!pnode) {
-    detail::g_proc_reg.UnlinkLocked(b);
-    pal::Delete(b);
-    return UMX_ERR_NO_MEM;
-  }
-  pnode->backing = b;
-  pnode->next = pinned_head_;
-  pinned_head_ = pnode;
-  return UMX_OK;
-}
-
-umx_err Node::RegisterStaticTypedRaw(const char *path, void *buffer,
-                                     size_t size, size_t payload_size,
-                                     size_t payload_align,
-                                     const TopicConfig &tcfg,
-                                     uint32_t type_hash) noexcept {
-  RawChannelConfig cfg{};
-  cfg.payload_kind = PayloadKind::kFixed;
-  cfg.type_hash = type_hash;
-  cfg.payload_size = static_cast<uint32_t>(payload_size);
-  cfg.payload_align = static_cast<uint32_t>(payload_align);
-  cfg.queue_depth = tcfg.queue_depth;
-  cfg.mode = tcfg.mode;
-  cfg.history = tcfg.history;
-  cfg.scope = tcfg.scope;
-  cfg.encoding = Encoding::kRawPod;
-  cfg.enable_meta = tcfg.enable_meta;
-  return RegisterStaticRaw(path, buffer, size, cfg);
-}
-
-umx_err Node::RegisterStaticBytes(const char *path, void *buffer, size_t size,
-                                  const BytesTopicConfig &bcfg,
-                                  uint32_t type_hash) noexcept {
-  RawChannelConfig cfg{};
-  cfg.payload_kind = PayloadKind::kBytes;
-  cfg.type_hash = type_hash;
-  cfg.payload_size = bcfg.max_payload_size;
-  cfg.payload_align = bcfg.payload_align;
-  cfg.arena_bytes = bcfg.arena_bytes;
-  cfg.mode = bcfg.mode;
-  cfg.history = bcfg.history;
-  cfg.scope = bcfg.scope;
-  cfg.encoding = Encoding::kRawBytes;
-  cfg.enable_meta = bcfg.enable_meta;
-  return RegisterStaticRaw(path, buffer, size, cfg);
-}
-
-umx_err Node::ListTopics(const char *prefix, TopicListCallback cb,
-                         void *ctx) const noexcept {
-  if (!valid() || !cb) return UMX_ERR_INVALID;
-
-  TopicInfo sbo_snap[4];
-  TopicInfo *snap = sbo_snap;
-  TopicInfo *heap_snap = nullptr;
-  size_t snap_count = 0u;
-
-  {
-    pal::LockGuard<pal::Mutex> lk(detail::g_proc_reg.Mu());
-    size_t matches = 0u;
-    for (detail::ChannelBacking *cur = detail::g_proc_reg.head; cur != nullptr;
-         cur = cur->next) {
-      if (::strcmp(cur->domain, domain_) == 0 &&
-          MatchesTopicPrefix(cur->topic, prefix)) {
-        ++matches;
-      }
-    }
-    if (matches > 4u) {
-      heap_snap = static_cast<TopicInfo *>(
-          pal::AllocAligned(matches * sizeof(TopicInfo), alignof(TopicInfo)));
-      if (!heap_snap) return UMX_ERR_NO_MEM;
-      snap = heap_snap;
-    }
-    if (matches > 0u) {
-      for (detail::ChannelBacking *cur = detail::g_proc_reg.head;
-           cur != nullptr && snap_count < matches; cur = cur->next) {
-        if (::strcmp(cur->domain, domain_) == 0 &&
-            MatchesTopicPrefix(cur->topic, prefix)) {
-          FillTopicInfoFromHeaders(cur->topic, &cur->contract, &cur->hot,
-                                   &snap[snap_count++]);
-        }
-      }
-    }
-  }
-
-  for (size_t i = 0u; i < snap_count; ++i) {
-    if (!cb(&snap[i], ctx)) {
-      break;
-    }
-  }
-
-  if (heap_snap) {
-    pal::FreeAligned(heap_snap);
-  }
-  return UMX_OK;
-}
-
-umx_err Node::StartDispatcher() noexcept {
-  if (!valid()) return err_;
-  detail::NotifyHub *h = domain_ctx_ ? domain_ctx_->hub() : nullptr;
-  if (!h) return UMX_ERR_STATE;
-  return h->StartDispatcher(&h->default_opts(), /*wait_if_starting=*/true);
+  err_ = UMX_ERR_INVALID;
 }
 
 umx_err Node::StartDispatcher(const DispatcherOptions &opts) noexcept {
-  if (!valid()) return err_;
-  detail::NotifyHub *h = domain_ctx_ ? domain_ctx_->hub() : nullptr;
-  if (!h) return UMX_ERR_STATE;
-  return h->StartDispatcher(&opts, /*wait_if_starting=*/true);
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  return domain_->notify_hub->StartDispatcher(&opts, /*wait_if_starting=*/true);
 }
 
 void Node::StopDispatcher() noexcept {
-  if (!valid() || !domain_ctx_) return;
-  detail::NotifyHub *h = domain_ctx_->hub();
-  if (h) {
-    h->StopDispatcher();
+  if (valid() && domain_->notify_hub) {
+    domain_->notify_hub->StopDispatcher();
   }
 }
 
 umx_err Node::DrainDispatcher() noexcept {
-  if (!valid()) return err_;
-  detail::NotifyHub *h = domain_ctx_ ? domain_ctx_->hub() : nullptr;
-  if (!h) return UMX_ERR_STATE;
-  return h->DrainExternal();
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  return domain_->notify_hub->DrainExternal();
 }
 
 bool Node::dispatcher_running() const noexcept {
-  if (!valid() || !domain_ctx_) return false;
-  detail::NotifyHub *h = domain_ctx_->hub();
-  return h ? h->running() : false;
+  if (!valid() || !domain_->notify_hub) return false;
+  return domain_->notify_hub->running();
 }
 
-NotifyStats Node::dispatcher_stats() const noexcept {
-  if (!valid() || !domain_ctx_) return NotifyStats{};
-  detail::NotifyHub *h = domain_ctx_->hub();
-  return h ? h->stats() : NotifyStats{};
+NotifyStats Node::notify_stats() const noexcept {
+  if (!valid() || !domain_->notify_hub) return NotifyStats{};
+  return domain_->notify_hub->stats();
+}
+
+umx_err Node::OpenPublisherRaw(const char *path, const RawChannelConfig &cfg,
+                               PublisherBase *out) noexcept {
+  if (!out) return UMX_ERR_INVALID;
+  out->Close();
+  if (!valid()) {
+    out->err_ = err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+    return out->err_;
+  }
+  ChannelBacking *b = nullptr;
+  const umx_err rc = EnsureChannelRetained(domain_, path, cfg, &b);
+  if (rc != UMX_OK) {
+    out->err_ = rc;
+    return rc;
+  }
+  b->hot.active_endpoints.fetch_add(ChannelHotHeader::kPubStep,
+                                    std::memory_order_acq_rel);
+  out->backing_ = b;
+  out->err_ = UMX_OK;
+  return UMX_OK;
+}
+
+umx_err Node::AttachSubscriberToBacking(detail::ChannelBacking *b,
+                                         const SubscribeOptions &opts,
+                                         SubscriberBase *out) noexcept {
+  if (opts.history != History::kDefault && opts.history != History::kNone &&
+      opts.history != History::kLatest && opts.history != History::kAll) {
+    ReleaseBacking(b);
+    return UMX_ERR_INVALID;
+  }
+  const uint32_t tflags = b->public_flags();
+  const bool is_lossless = (tflags == UMX_LOSSLESS);
+  const History eff_hist = ResolveTopicHistory(tflags, opts.history);
+
+  switch (b->engine_kind) {
+    case EngineKind::kSnapU32:
+    case EngineKind::kSnapPod:
+    case EngineKind::kSnapObj: {
+      if (opts.backpressure) {
+        ReleaseBacking(b);
+        return UMX_ERR_MODE_MISMATCH;
+      }
+      if (eff_hist == History::kNone) {
+        out->slot_next_seq_ =
+            b->hot.published_count.load(std::memory_order_acquire);
+      } else {
+        out->slot_next_seq_ = 0u;
+      }
+      out->slot_dropped_ = 0u;
+      b->hot.active_endpoints.fetch_add(ChannelHotHeader::kSubStep,
+                                        std::memory_order_acq_rel);
+      out->backing_ = b;
+      out->err_ = UMX_OK;
+      return UMX_OK;
+    }
+    case EngineKind::kSlotRing: {
+      if (opts.backpressure) {
+        ReleaseBacking(b);
+        return UMX_ERR_MODE_MISMATCH;
+      }
+      auto *r = reinterpret_cast<SlotRingChannel *>(b);
+      const zeroring::SubscribeStart start =
+          ResolveSubscribeStart(opts.history, History::kLatest);
+      zeroring::detail::SlotPubSubSubscriberCore tmp(&r->slot_core, start);
+      SaveSlotSub(tmp, &out->slot_next_seq_, &out->slot_dropped_);
+      b->hot.active_endpoints.fetch_add(ChannelHotHeader::kSubStep,
+                                        std::memory_order_acq_rel);
+      out->backing_ = b;
+      out->err_ = UMX_OK;
+      return UMX_OK;
+    }
+    case EngineKind::kMpmcRing: {
+      auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+      if (m->ops && !m->ops->is_copyable) {
+        uint32_t expected = 0u;
+        if (!m->active_move_sub.compare_exchange_strong(
+                expected, 1u, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+          ReleaseBacking(b);
+          return UMX_ERR_BUSY;
+        }
+      }
+      auto *c = &m->mpmc_core;
+      MpmcReaderState *rs = AllocMpmcReader(b);
+      if (!rs) {
+        if (m->ops && !m->ops->is_copyable) {
+          m->active_move_sub.store(0u, std::memory_order_release);
+        }
+        const umx_err rc = b->is_static() ? UMX_ERR_BUSY : UMX_ERR_NO_MEM;
+        ReleaseBacking(b);
+        return rc;
+      }
+
+      const zeroring::DeliveryMode deliv =
+          (is_lossless || opts.backpressure) ? zeroring::DeliveryMode::kStrict
+                                             : zeroring::DeliveryMode::kBestEffort;
+      const zeroring::SubscribeStart start = ResolveSubscribeStart(
+          opts.history, is_lossless ? History::kAll : History::kLatest);
+
+      zeroring::SubscriberOptions sopts{};
+      sopts.start = start;
+      sopts.delivery = deliv;
+      sopts.consume = zeroring::ConsumePolicy::kSequential;
+      rs->group = &rs->embedded_group;
+      zeroring::DeliveryMode unused_deliv{};
+      zeroring::ConsumePolicy unused_consume{};
+      if (!c->init_subscriber(sopts, &rs->embedded_group, unused_deliv,
+                              unused_consume, rs->is_strict,
+                              rs->primary_pin)) {
+        FreeMpmcReader(rs);
+        if (m->ops && !m->ops->is_copyable) {
+          m->active_move_sub.store(0u, std::memory_order_release);
+        }
+        const umx_err rc = b->is_static() ? UMX_ERR_BUSY : UMX_ERR_NO_MEM;
+        ReleaseBacking(b);
+        return rc;
+      }
+
+      if (m->uses_g0_floor && rs->is_strict) {
+        pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+        ++(m->active_strict_readers);
+        if (m->g0_floor_attached) {
+          c->detach_group(&c->groups().default_group(), /*is_subscriber=*/false);
+          m->g0_floor_attached = false;
+        }
+      }
+
+      b->hot.active_endpoints.fetch_add(ChannelHotHeader::kSubStep,
+                                        std::memory_order_acq_rel);
+      out->backing_ = b;
+      out->mpmc_reader_ = rs;
+      out->err_ = UMX_OK;
+      return UMX_OK;
+    }
+  }
+  ReleaseBacking(b);
+  return UMX_ERR_INVALID;
+}
+
+umx_err Node::OpenSubscriberRaw(const char *path, const RawChannelConfig &cfg,
+                                const SubscribeOptions &opts,
+                                SubscriberBase *out) noexcept {
+  if (!out) return UMX_ERR_INVALID;
+  out->Close();
+  if (!valid()) {
+    out->err_ = err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+    return out->err_;
+  }
+  ChannelBacking *b = nullptr;
+  const umx_err rc = EnsureChannelRetained(domain_, path, cfg, &b);
+  if (rc != UMX_OK) {
+    out->err_ = rc;
+    return rc;
+  }
+  const umx_err arc = AttachSubscriberToBacking(b, opts, out);
+  if (arc != UMX_OK) {
+    out->err_ = arc;
+  }
+  return arc;
+}
+
+umx_err Node::OpenDynamicSubscriberRaw(const char *path,
+                                       const SubscribeOptions &opts,
+                                       SubscriberBase *out) noexcept {
+  if (!out) return UMX_ERR_INVALID;
+  out->Close();
+  if (!valid()) {
+    out->err_ = err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+    return out->err_;
+  }
+  if (!path || !ValidateTopicName(path)) {
+    out->err_ = UMX_ERR_INVALID;
+    return UMX_ERR_INVALID;
+  }
+  ChannelBacking *b = nullptr;
+  {
+    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+    b = FindChannelLocked(domain_, path);
+    if (!b) {
+      out->err_ = UMX_ERR_NOT_FOUND;
+      return UMX_ERR_NOT_FOUND;
+    }
+    RetainBacking(b);
+  }
+  const umx_err arc = AttachSubscriberToBacking(b, opts, out);
+  if (arc != UMX_OK) {
+    out->err_ = arc;
+  }
+  return arc;
 }
 
 namespace {
 
-struct DefaultNodeStorage {
-  std::atomic<uint32_t> init_state{0u};  // 0=uninit, 1=initing, 2=ready, 3=destroyed
-  alignas(Node) uint8_t raw[sizeof(Node)];
+struct PeekLatestObjCtx {
+  const ObjectTypeOps *ops;
+  void *dst;
 };
 
-DefaultNodeStorage g_default_node;
-
-#if !UMX_SINGLE_CORE_MCU
-void AtExitDestroyDefaultNode() noexcept {
-  uint32_t expected = 2u;
-  if (!g_default_node.init_state.compare_exchange_strong(
-          expected, 3u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-    return;
-  }
-  reinterpret_cast<Node *>(g_default_node.raw)->~Node();
+void PeekPodRawCb(const void *payload, uint32_t /*elem_count*/,
+                  void *ctx) noexcept {
+  struct PeekPodCtx {
+    void *dst;
+    uint32_t size;
+  };
+  auto *p = static_cast<PeekPodCtx *>(ctx);
+  ::memcpy(p->dst, payload, p->size);
 }
-#endif
+
+void PeekObjRawCb(const void *payload, uint32_t /*elem_count*/,
+                  void *ctx) noexcept {
+  auto *p = static_cast<PeekLatestObjCtx *>(ctx);
+  if (p->ops && p->ops->copy_assign) {
+    p->ops->copy_assign(p->dst, payload);
+  }
+}
 
 }  // namespace
 
-Node &DefaultNode() noexcept {
-  const uint32_t st = g_default_node.init_state.load(std::memory_order_acquire);
-  if (UMX_LIKELY(st == 2u)) {
-    return *reinterpret_cast<Node *>(g_default_node.raw);
+umx_err Node::GetTopicRaw(const char *path, const RawChannelConfig &cfg,
+                          void *out_buf) noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  if (!out_buf) return UMX_ERR_INVALID;
+  if (cfg.payload_kind == PayloadKind::kBytes) return UMX_ERR_UNSUPPORTED;
+
+  ChannelBacking *b = nullptr;
+  const umx_err rc = EnsureChannelRetained(domain_, path, cfg, &b);
+  if (rc != UMX_OK) return rc;
+
+  umx_err grc = UMX_ERR_EMPTY;
+  const uint32_t pay_sz = b->meta->payload_size;
+  if (b->public_flags() == UMX_LOSSLESS) {
+    ReleaseBacking(b);
+    return UMX_ERR_UNSUPPORTED;
   }
-  uint32_t expected = 0u;
-  if (g_default_node.init_state.compare_exchange_strong(
-          expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-    NodeOptions opts{};
-    opts.domain = "default";
-    ::new (static_cast<void *>(g_default_node.raw)) Node(opts);
-#if !UMX_SINGLE_CORE_MCU
-    (void)::atexit(&AtExitDestroyDefaultNode);
-#endif
-    g_default_node.init_state.store(2u, std::memory_order_release);
-    return *reinterpret_cast<Node *>(g_default_node.raw);
+
+  switch (b->engine_kind) {
+    case EngineKind::kSnapU32: {
+      if (b->hot.published_count.load(std::memory_order_acquire) != 0u) {
+        const uint32_t v =
+            reinterpret_cast<const SnapU32Channel *>(b)->value.load(
+                std::memory_order_acquire);
+        ::memcpy(out_buf, &v, pay_sz);
+        grc = UMX_OK;
+      } else {
+        grc = UMX_ERR_EMPTY;
+      }
+      break;
+    }
+    case EngineKind::kSnapPod: {
+      if (b->hot.published_count.load(std::memory_order_acquire) != 0u) {
+        grc = reinterpret_cast<const SnapPodChannel *>(b)->ReadLatest(out_buf)
+                  ? UMX_OK
+                  : UMX_ERR_BUSY;
+      } else {
+        grc = UMX_ERR_EMPTY;
+      }
+      break;
+    }
+    case EngineKind::kSnapObj: {
+      auto *s = reinterpret_cast<SnapObjChannel *>(b);
+      if (b->hot.published_count.load(std::memory_order_acquire) == 0u) {
+        grc = UMX_ERR_EMPTY;
+      } else if (!s->ops || !s->ops->copy_assign) {
+        grc = UMX_ERR_UNSUPPORTED;
+      } else {
+        uint32_t idx = 0u;
+        if (!s->AcquireReadPin(&idx)) {
+          grc = UMX_ERR_EMPTY;
+        } else {
+          s->ops->copy_assign(out_buf, s->PayloadAt(idx));
+          s->UnpinSlot(idx);
+          grc = UMX_OK;
+        }
+      }
+      break;
+    }
+    case EngineKind::kSlotRing: {
+      auto *r = reinterpret_cast<SlotRingChannel *>(b);
+      zeroring::detail::SlotPubSubSubscriberCore tmp(
+          &r->slot_core, zeroring::SubscribeStart::kLatestSample);
+      grc = tmp.try_pop_latest_fixed_raw(out_buf, pay_sz) ? UMX_OK
+                                                          : UMX_ERR_EMPTY;
+      break;
+    }
+    case EngineKind::kMpmcRing: {
+      auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+      if (b->payload_kind() == PayloadKind::kObject) {
+        if (!m->ops || !m->ops->copy_assign) {
+          grc = UMX_ERR_UNSUPPORTED;
+        } else {
+          PeekLatestObjCtx ctx{m->ops, out_buf};
+          grc = m->mpmc_core.try_peek_latest_frame_raw(&PeekObjRawCb, &ctx)
+                    ? UMX_OK
+                    : UMX_ERR_EMPTY;
+        }
+      } else {
+        struct {
+          void *dst;
+          uint32_t size;
+        } ctx{out_buf, pay_sz};
+        grc = m->mpmc_core.try_peek_latest_frame_raw(&PeekPodRawCb, &ctx)
+                  ? UMX_OK
+                  : UMX_ERR_EMPTY;
+      }
+      break;
+    }
   }
-  while (g_default_node.init_state.load(std::memory_order_acquire) == 1u) {
-    pal::PauseOrYield();
-  }
-  return *reinterpret_cast<Node *>(g_default_node.raw);
+
+  ReleaseBacking(b);
+  return grc;
 }
 
-umx_err WakerRegistration::RegisterBacking(detail::ChannelHotHeader *hot,
-                                           detail::ChannelBacking *backing,
-                                           const umx_waker_t &waker,
-                                           bool wake_on_add) noexcept {
-  if (watcher_.registered) {
-    return UMX_ERR_BUSY;
-  }
-  if (!hot) {
+umx_err Node::ListTopics(const char *prefix, TopicListCallback cb,
+                         void *user_ctx) const noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  if (!cb) return UMX_ERR_INVALID;
+
+  const char *pfx = (prefix && prefix[0] != '\0') ? prefix : "/";
+  if (::strcmp(pfx, "/") != 0 && !ValidateTopicName(pfx)) {
     return UMX_ERR_INVALID;
   }
-  detail::NotifyHub *hub = detail::ResolveHubForHot(hot);
-  if (!hub) {
-    return UMX_ERR_NO_MEM;
-  }
-  if (backing) {
-    detail::RetainBacking(backing);
-  }
-  backing_ = backing;
-  const umx_err rc = hub->RegisterWatcher(hot, &watcher_, waker, wake_on_add);
-  if (rc != UMX_OK) {
-    if (backing_ != nullptr) {
-      detail::ReleaseBacking(backing_);
-      backing_ = nullptr;
+  const size_t plen = ::strlen(pfx);
+  const bool match_all = (plen == 1u && pfx[0] == '/');
+
+  constexpr size_t kStackSnap = 32u;
+  ChannelBacking *stack_list[kStackSnap]{};
+  size_t cap = kStackSnap;
+  size_t count = 0u;
+  ChannelBacking **list = stack_list;
+  bool heap_list = false;
+
+  {
+    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+    for (ChannelBacking *b = domain_->channels_head; b != nullptr;
+         b = b->next) {
+      if (!b->meta || !b->meta->name) continue;
+      const char *name = b->meta->name;
+      if (!match_all) {
+        if (::strncmp(name, pfx, plen) != 0) continue;
+        if (name[plen] != '\0' && name[plen] != '/') continue;
+      }
+      if (count == cap) {
+        const size_t new_cap = cap * 2u;
+        auto *grown = static_cast<ChannelBacking **>(
+            pal::Alloc(new_cap * sizeof(ChannelBacking *)));
+        if (!grown) {
+          for (size_t i = 0u; i < count; ++i) ReleaseBacking(list[i]);
+          if (heap_list) pal::Free(list);
+          return UMX_ERR_NO_MEM;
+        }
+        ::memcpy(grown, list, count * sizeof(ChannelBacking *));
+        if (heap_list) pal::Free(list);
+        list = grown;
+        cap = new_cap;
+        heap_list = true;
+      }
+      RetainBacking(b);
+      list[count++] = b;
     }
-    return rc;
+  }
+
+  for (size_t i = 0u; i < count; ++i) {
+    const TopicInfo info = MakeTopicInfo(list[i]);
+    const bool keep_going = cb(&info, user_ctx);
+    if (!keep_going) {
+      for (size_t j = i; j < count; ++j) ReleaseBacking(list[j]);
+      if (heap_list) pal::Free(list);
+      return UMX_OK;
+    }
+    ReleaseBacking(list[i]);
+  }
+  if (heap_list) pal::Free(list);
+  return UMX_OK;
+}
+
+size_t Node::RequiredStaticBytesRaw(const RawChannelConfig &cfg,
+                                    const char *exact_path) noexcept {
+  if (cfg.depth == 0u || !IsValidPublicFlags(cfg.flags) ||
+      !IsPow2In(cfg.payload_align, 1u, 4096u)) {
+    return 0u;
+  }
+  if (cfg.payload_kind == PayloadKind::kBytes) {
+    if (cfg.payload_size != 0u || cfg.depth > (1u << 29u)) return 0u;
+  } else if (cfg.payload_kind == PayloadKind::kFixed) {
+    if (cfg.payload_size == 0u) return 0u;
+  } else if (cfg.payload_kind == PayloadKind::kObject) {
+    if (cfg.payload_size == 0u || !cfg.object_ops) return 0u;
+  } else {
+    return 0u;
+  }
+
+  size_t path_buf_len = kMaxTopicLength + 1u;
+  if (cfg.static_meta != nullptr) {
+    path_buf_len = 0u;
+  } else if (exact_path != nullptr && ValidateTopicName(exact_path)) {
+    path_buf_len = ::strlen(exact_path) + 1u;
+  }
+
+  EngineLayoutPlan plan{};
+  if (!BuildEngineLayoutPlan(cfg, /*is_static=*/true, path_buf_len, &plan)) {
+    return 0u;
+  }
+  const size_t align_pad =
+      (plan.block_align > alignof(void *)) ? (plan.block_align - alignof(void *))
+                                           : 0u;
+  return plan.total_bytes + align_pad;
+}
+
+umx_err Node::RegisterStaticRaw(const char *path, const RawChannelConfig &cfg,
+                                void *static_buf,
+                                size_t static_bytes) noexcept {
+  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+  if (!static_buf || static_bytes == 0u) return UMX_ERR_INVALID;
+  const umx_err vrc = ValidateRawConfig(path, cfg);
+  if (vrc != UMX_OK) return vrc;
+
+  {
+    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+    if (FindChannelLocked(domain_, path) != nullptr) {
+      return UMX_ERR_EXIST;
+    }
+  }
+
+  umx_err crc = UMX_OK;
+  ChannelBacking *cand =
+      CreateEngineChannel(domain_, path, cfg, static_buf, static_bytes, &crc);
+  if (!cand) return crc;
+
+  bool existed = false;
+  {
+    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+    if (FindChannelLocked(domain_, path) != nullptr) {
+      existed = true;
+    } else {
+      cand->next = domain_->channels_head;
+      domain_->channels_head = cand;
+    }
+  }
+  if (existed) {
+    DestroyChannelBacking(cand);
+    return UMX_ERR_EXIST;
   }
   return UMX_OK;
 }
 
-void WakerRegistration::Unregister() noexcept {
-  if (watcher_.registered && watcher_.hub != nullptr) {
-    watcher_.hub->UnregisterWatcher(&watcher_);
+Node &DefaultNode() noexcept {
+  const uint32_t st = g_default_node.state.load(std::memory_order_acquire);
+  if (UMX_LIKELY(st == 2u)) {
+    return *reinterpret_cast<Node *>(g_default_node.buf);
   }
-  if (backing_ != nullptr) {
-    detail::ReleaseBacking(backing_);
-    backing_ = nullptr;
+  if (st == 3u) {
+    return *reinterpret_cast<Node *>(g_default_node.buf);
   }
+  uint32_t expected = 0u;
+  if (g_default_node.state.compare_exchange_strong(
+          expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    ::new (static_cast<void *>(g_default_node.buf)) Node(NodeOptions{});
+#if !UMX_SINGLE_CORE_MCU
+    (void)::atexit(&AtExitDestroyDefaultNode);
+#endif
+    g_default_node.state.store(2u, std::memory_order_release);
+  } else {
+    while (g_default_node.state.load(std::memory_order_acquire) == 1u) {
+      pal::PauseOrYield();
+    }
+  }
+  return *reinterpret_cast<Node *>(g_default_node.buf);
 }
 
 }  // namespace umx
