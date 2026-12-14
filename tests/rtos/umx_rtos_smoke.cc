@@ -233,14 +233,12 @@ void TestAllocator() {
   std::printf("[PASS] 3/14 umx_pal custom allocator & 64B aligned New/Delete\n");
 }
 
-// 4. ValidateTopicName & ValidateDomainName on MCU
+// 4. ValidateTopicName on MCU
 void TestNameValidationOnMcu() {
   UMX_RTOS_CHECK(umx::ValidateTopicName("/sensor/imu/0"));
   UMX_RTOS_CHECK(!umx::ValidateTopicName("sensor/imu/0"));
   UMX_RTOS_CHECK(!umx::ValidateTopicName("/sensor/../imu"));
-  UMX_RTOS_CHECK(umx::ValidateDomainName("default"));
-  UMX_RTOS_CHECK(!umx::ValidateDomainName("../escape"));
-  std::printf("[PASS] 4/14 umx ValidateTopicName & ValidateDomainName\n");
+  std::printf("[PASS] 4/14 umx ValidateTopicName\n");
 }
 
 // 5. Static best-effort Topic<T> (SlotPubSubRingCore) pub/sub + Loan on Cortex-M3
@@ -248,7 +246,6 @@ void TestInlineRingOnMcu() {
   alignas(64) static uint8_t s_ring_buf[512];
 
   umx::NodeOptions nopts{};
-  nopts.domain = "mcu_slot_dom";
   umx::Node node(nopts);
   UMX_RTOS_CHECK(node.valid());
 
@@ -301,7 +298,6 @@ void TestZeroCopyRingOnMcu() {
   alignas(64) static uint8_t s_zc_buf[2560];
 
   umx::NodeOptions nopts{};
-  nopts.domain = "mcu_zc_dom";
   umx::Node node(nopts);
   UMX_RTOS_CHECK(node.valid());
 
@@ -375,7 +371,6 @@ void TestChannelWakeOnMcu() {
   alignas(64) static uint8_t s_wake_b[512];
 
   umx::NodeOptions nopts{};
-  nopts.domain = "mcu_wake_dom";
   umx::Node node(nopts);
   UMX_RTOS_CHECK(node.valid());
 
@@ -446,7 +441,6 @@ void TestNodeAndCAbiOnMcu() {
   alignas(64) static uint8_t s_node_static[512];
 
   umx::NodeOptions opts{};
-  opts.domain = "mcu_dom";
   umx::Node node(opts);
   UMX_RTOS_CHECK(node.valid());
 
@@ -471,47 +465,35 @@ void TestNodeAndCAbiOnMcu() {
   UMX_RTOS_CHECK(out.seq_val == 321u && out.gyro_xyz[2] == 30 &&
                  meta.payload_len == sizeof(McuImuPod));
 
-  // Verify ListTopics on MCU
-  int listed = 0;
-  UMX_RTOS_CHECK(node.ListTopics(
-                     "/mcu/imu",
-                     [](const umx::TopicInfo *info, void *raw) -> bool {
-                       if (std::strcmp(info->topic, "/mcu/imu/0") == 0) {
-                         ++(*static_cast<int *>(raw));
-                       }
-                       return true;
-                     },
-                     &listed) == UMX_OK);
-  UMX_RTOS_CHECK(listed == 1);
-
   // Verify C11 ABI attaches to the exact same topic on Cortex-M3!
   umx_node_options_t copts;
   umx_node_options_default(&copts);
-  copts.domain = "mcu_dom";
   umx_node_t *cnode = nullptr;
   UMX_RTOS_CHECK(umx_node_create(&copts, &cnode) == UMX_OK);
 
-  umx_raw_sub_t *crsub = nullptr;
-  UMX_RTOS_CHECK(umx_raw_sub_open(cnode, "/mcu/imu/0", nullptr, &crsub) ==
-                 UMX_OK);
+  umx_topic_sub_t *csub = nullptr;
+  UMX_RTOS_CHECK(umx_topic_sub_create_dynamic(
+                     cnode, "/mcu/imu/0",
+                     static_cast<uint32_t>(sizeof(McuImuPod)),
+                     static_cast<uint32_t>(alignof(McuImuPod)), 1u, 0u,
+                     umx::TypeHash<McuImuPod>(), nullptr, &csub) == UMX_OK);
   McuImuPod cout{};
   umx_sample_meta_t cmeta{};
-  UMX_RTOS_CHECK(umx_raw_sub_try_recv(crsub, &cout, sizeof(cout), &cmeta) ==
+  UMX_RTOS_CHECK(umx_topic_sub_try_recv(csub, &cout, sizeof(cout), &cmeta) ==
                  UMX_OK);
   UMX_RTOS_CHECK(cout.seq_val == 321u &&
                  cmeta.payload_len == sizeof(McuImuPod));
 
-  umx_raw_sub_destroy(crsub);
+  umx_topic_sub_destroy(csub);
   umx_node_destroy(cnode);
   std::printf("[PASS] 8/14 umx Node, TopicGroup, RegisterStatic & C11 ABI on Cortex-M3\n");
 }
 
-// 11. Three-in-one EventLoop + AsyncDispatcher on Cortex-M3 (real RTOS pthread)
-void TestEventLoopAndAsyncOnMcu() {
+// 9. Three-in-one EventLoop (sync & cross-thread) on Cortex-M3 (real RTOS pthread)
+void TestEventLoopOnMcu() {
   alignas(64) static uint8_t s_el_buf[512];
 
   umx::NodeOptions opts{};
-  opts.domain = "mcu_el_dom";
   umx::Node node(opts);
   UMX_RTOS_CHECK(node.valid());
 
@@ -547,31 +529,35 @@ void TestEventLoopAndAsyncOnMcu() {
     UMX_RTOS_CHECK(ticks >= 2 && got == 50);
   }
 
-  // 2) Explicit AsyncDispatcher with compact 1536 B RTOS thread stack
+  // 2) Cross-thread EventLoop with compact 1536 B RTOS thread stack
   {
-    umx::AsyncDispatcher disp;
+    umx::EventLoop bg_loop;
     umx::pal::WakeEvent done_ev{};
     std::atomic<uint32_t> async_sum{0u};
-    auto h = disp.OnData(sub, [&](const McuImuPod &p) {
+    auto h = bg_loop.OnData(sub, [&](const McuImuPod &p) {
       async_sum.fetch_add(p.seq_val, std::memory_order_release);
       done_ev.Signal();
     });
     UMX_RTOS_CHECK(h.valid());
 
-    umx::DispatcherOptions dopts{};
-    dopts.stack_bytes = 1536u;
-    UMX_RTOS_CHECK(disp.Start(dopts) == UMX_OK);
+    umx::pal::Thread bg_th;
+    umx::pal::ThreadOptions topts{};
+    topts.stack_bytes = 1536u;
+    UMX_RTOS_CHECK(bg_th.Start(
+        [](void *ctx) { (void)static_cast<umx::EventLoop *>(ctx)->Run(); },
+        &bg_loop, topts));
 
     McuImuPod m{77u, {4, 5, 6}};
     UMX_RTOS_CHECK(pub.Publish(m) == UMX_OK);
 
     UMX_RTOS_CHECK(done_ev.WaitForNs(1000ULL * umx::pal::kNsPerMs));
     UMX_RTOS_CHECK(async_sum.load(std::memory_order_acquire) == 77u);
-    UMX_RTOS_CHECK(disp.Remove(h));
-    disp.Stop();
+    UMX_RTOS_CHECK(bg_loop.Remove(h));
+    bg_loop.Stop();
+    bg_th.Join();
   }
 
-  std::printf("[PASS] 9/14 umx EventLoop & AsyncDispatcher on Cortex-M3\n");
+  std::printf("[PASS] 9/14 umx EventLoop (sync & cross-thread) on Cortex-M3\n");
 }
 
 // 10. UMX_LOSSLESS 0-subscriber retention on Cortex-M3
@@ -579,7 +565,6 @@ void TestLosslessOnMcu() {
   // Static UMX_LOSSLESS 0-subscriber retention + strict subscribers on Cortex-M3
   alignas(64) static uint8_t s_kafka_buf[2048];
   umx::NodeOptions nopts{};
-  nopts.domain = "mcu_kafka_dom";
   umx::Node node(nopts);
   UMX_RTOS_CHECK(node.valid());
 
@@ -636,7 +621,6 @@ void TestWorkQueueOnMcu() {
   // TypedSubWorkItem draining static Topic<T> on WorkQueue
   alignas(64) static uint8_t s_wq_ring[512];
   umx::NodeOptions no{};
-  no.domain = "mcu_wq";
   umx::Node node(no);
   UMX_RTOS_CHECK(node.valid());
 
@@ -736,7 +720,6 @@ void OnRtx5Irq0Publish() { McuIsrEmitOnce(); }
 
 void TestIsrPublishOnMcu() {
   umx::NodeOptions nopts{};
-  nopts.domain = "mcu_isr_dom";
   nopts.dispatcher_mode = umx::DispatcherMode::kExplicitOnly;
   umx::Node node(nopts);
   UMX_RTOS_CHECK(node.valid());
@@ -895,7 +878,6 @@ void TestUnifiedTopicAndFootprintOnMcu() {
       static_cast<unsigned>(req_slot4));
 
   umx::NodeOptions nopts{};
-  nopts.domain = "mcu_ut_dom";
   nopts.dispatcher_mode = umx::DispatcherMode::kExplicitOnly;
   umx::Node node(nopts);
   UMX_RTOS_CHECK(node.valid());
@@ -989,7 +971,7 @@ int RunAllSmokeTests(const char *platform_banner) {
   TestZeroCopyRingOnMcu();
   TestChannelWakeOnMcu();
   TestNodeAndCAbiOnMcu();
-  TestEventLoopAndAsyncOnMcu();
+  TestEventLoopOnMcu();
   TestLosslessOnMcu();
   TestWorkQueueOnMcu();
   TestWakeEventOnMcu();

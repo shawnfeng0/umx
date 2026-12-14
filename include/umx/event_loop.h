@@ -1,7 +1,7 @@
 /**
  * @file event_loop.h
  * Three-in-one zero-thread EventLoop (OnData + OnDataWithDeadline + AddPeriodic)
- * and explicit single-thread AsyncDispatcher for UMX.
+ * for UMX.
  */
 
 #pragma once
@@ -237,20 +237,6 @@ struct BytesSubDispatch {
   }
 };
 
-template <typename Fn>
-struct RawSubDispatch {
-  RawSubscriber *sub;
-  Fn fn;
-
-  int operator()() {
-    if (!sub->HasData()) {
-      return 0;
-    }
-    fn(*sub);
-    return 2;  // Invoke once per tick; user controls consumption.
-  }
-};
-
 }  // namespace detail
 
 // ============================================================================
@@ -293,16 +279,6 @@ class EventLoop {
                       detail::Callback<void()>{});
   }
 
-  template <typename Fn>
-  EventHandle OnData(RawSubscriber &sub, Fn &&on_data) noexcept {
-    if (!sub.valid()) return EventHandle{};
-    using Decayed = typename std::decay<Fn>::type;
-    detail::Callback<int()> dispatch(
-        detail::RawSubDispatch<Decayed>{&sub, std::forward<Fn>(on_data)});
-    return AddWatcher(WaitItem(sub), std::move(dispatch), 0u,
-                      detail::Callback<void()>{});
-  }
-
   // ---- 2. Deadline Watchdog: OnDataWithDeadline ----
 
   template <typename T, typename DataFn, typename TimeoutFn>
@@ -326,19 +302,6 @@ class EventLoop {
     using DecayedData = typename std::decay<DataFn>::type;
     detail::Callback<int()> dispatch(detail::BytesSubDispatch<DecayedData>{
         &sub, std::forward<DataFn>(on_data), latest_only});
-    detail::Callback<void()> timeout_cb(std::forward<TimeoutFn>(on_timeout));
-    return AddWatcher(WaitItem(sub), std::move(dispatch), deadline_ns,
-                      std::move(timeout_cb));
-  }
-
-  template <typename DataFn, typename TimeoutFn>
-  EventHandle OnDataWithDeadline(RawSubscriber &sub, uint64_t deadline_ns,
-                                 DataFn &&on_data,
-                                 TimeoutFn &&on_timeout) noexcept {
-    if (!sub.valid() || deadline_ns == 0u) return EventHandle{};
-    using DecayedData = typename std::decay<DataFn>::type;
-    detail::Callback<int()> dispatch(detail::RawSubDispatch<DecayedData>{
-        &sub, std::forward<DataFn>(on_data)});
     detail::Callback<void()> timeout_cb(std::forward<TimeoutFn>(on_timeout));
     return AddWatcher(WaitItem(sub), std::move(dispatch), deadline_ns,
                       std::move(timeout_cb));
@@ -392,56 +355,6 @@ class EventLoop {
   size_t watcher_count_{0u};
   WatcherEntry *watchers_head_{nullptr};
   TimerEntry *timers_head_{nullptr};
-};
-
-// ============================================================================
-// AsyncDispatcher (Optional Explicit Single-Thread Background EventLoop)
-// ============================================================================
-
-class AsyncDispatcher {
- public:
-  AsyncDispatcher() noexcept = default;
-  ~AsyncDispatcher() noexcept { Stop(); }
-
-  AsyncDispatcher(const AsyncDispatcher &) = delete;
-  AsyncDispatcher(AsyncDispatcher &&) = delete;
-  AsyncDispatcher &operator=(const AsyncDispatcher &) = delete;
-  AsyncDispatcher &operator=(AsyncDispatcher &&) = delete;
-
-  umx_err Start(const DispatcherOptions &opts = DispatcherOptions{}) noexcept;
-  void Stop() noexcept;
-
-  bool running() const noexcept {
-    return running_.load(std::memory_order_acquire);
-  }
-
-  EventLoop &loop() noexcept { return loop_; }
-  const EventLoop &loop() const noexcept { return loop_; }
-
-  template <typename Sub, typename... Args>
-  EventHandle OnData(Sub &sub, Args &&...args) noexcept {
-    return loop_.OnData(sub, std::forward<Args>(args)...);
-  }
-
-  template <typename Sub, typename... Args>
-  EventHandle OnDataWithDeadline(Sub &sub, Args &&...args) noexcept {
-    return loop_.OnDataWithDeadline(sub, std::forward<Args>(args)...);
-  }
-
-  template <typename Fn>
-  EventHandle AddPeriodic(uint64_t period_ns, Fn &&on_tick) noexcept {
-    return loop_.AddPeriodic(period_ns, std::forward<Fn>(on_tick));
-  }
-
-  bool Remove(EventHandle handle) noexcept { return loop_.Remove(handle); }
-
- private:
-  static void WorkerEntry(void *ctx) noexcept;
-
-  EventLoop loop_{};
-  pal::Thread thread_{};
-  pal::Mutex state_mu_{};
-  std::atomic<bool> running_{false};
 };
 
 }  // namespace umx

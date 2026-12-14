@@ -31,7 +31,6 @@ static constexpr umx::Topic<ImuSample> kQuickTopic("/demo/quick_imu", kImuCfg);
 int main() {
   // ---- Part 1: Explicit Node + TopicGroup + EventLoop (Zero Background Threads) ----
   umx::NodeOptions opts{};
-  opts.domain = "example_basic";
   umx::Node node(opts);
   if (!node) {
     std::printf("Node init failed: %s\n", umx_strerror(node.error()));

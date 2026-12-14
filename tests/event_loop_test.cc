@@ -31,13 +31,6 @@ struct CmdMsg {
 };
 UMX_ASSERT_WIRE_POD(CmdMsg, 8);
 
-std::string MakeUniqueDomain(const char *tag) {
-  static std::atomic<uint32_t> counter{1u};
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "el_%s_%u", tag,
-                counter.fetch_add(1u, std::memory_order_relaxed));
-  return std::string(buf);
-}
 
 std::atomic<uint64_t> g_sim_clock_ns{0u};
 uint64_t ReadSimClock() {
@@ -53,9 +46,7 @@ struct ScopedClockReset {
 // ============================================================================
 
 TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
-  const std::string dom = MakeUniqueDomain("ondata");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
@@ -72,14 +63,12 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
   auto blob_pub = node.Advertise("/el/blob", bcfg);
   auto blob_sub = node.Subscribe("/el/blob", bcfg, sopts);
 
-  auto raw_sub = node.SubscribeRaw("/el/cmd", sopts);
   ASSERT_TRUE(imu_pub && imu_sub && cmd_pub && cmd_sub && blob_pub &&
-              blob_sub && raw_sub);
+              blob_sub);
 
   umx::EventLoop loop;
   std::atomic<uint32_t> imu_sum{0u};
   std::atomic<uint32_t> cmd_count{0u};
-  std::atomic<uint32_t> raw_count{0u};
   std::string last_blob;
 
   // 2-arg callback (msg, meta)
@@ -96,14 +85,7 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
   auto h3 = loop.OnData(blob_sub, [&](const umx::BytesView &v) {
     last_blob.assign(reinterpret_cast<const char *>(v.data()), v.size());
   });
-  // RawSubscriber callback
-  auto h4 = loop.OnData(raw_sub, [&](umx::RawSubscriber &rs) {
-    CmdMsg raw_c{};
-    if (rs.TryRecv(&raw_c, sizeof(raw_c)) == UMX_OK) {
-      raw_count.fetch_add(1u, std::memory_order_relaxed);
-    }
-  });
-  ASSERT_TRUE(h1 && h2 && h3 && h4);
+  ASSERT_TRUE(h1 && h2 && h3);
 
   // Non-blocking poll when idle returns UMX_ERR_TIMEOUT.
   size_t dispatched = 99u;
@@ -120,10 +102,10 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
     ASSERT_EQ(blob_pub.Publish(payload, sizeof(payload) - 1u), UMX_OK);
   });
 
-  // Drain all 5 dispatched callbacks (2 imu + 1 cmd + 1 raw + 1 blob) across RunOnce calls.
+  // Drain all 4 dispatched callbacks (2 imu + 1 cmd + 1 blob) across RunOnce calls.
   size_t total_dispatched = 0u;
   const auto start = std::chrono::steady_clock::now();
-  while (total_dispatched < 5u &&
+  while (total_dispatched < 4u &&
          std::chrono::steady_clock::now() - start <
              std::chrono::milliseconds(500)) {
     size_t n = 0u;
@@ -137,7 +119,6 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
 
   ASSERT_EQ(imu_sum.load(), 30u);
   ASSERT_EQ(cmd_count.load(), 1u);
-  ASSERT_EQ(raw_count.load(), 1u);
   ASSERT_EQ(last_blob, "frame_ok");
 
   // Verify OnData(..., /*latest_only=*/true) collapses backlog to newest sample.
@@ -171,9 +152,7 @@ TEST(UmxEventLoopTest, DeadlineWatchdogAndPhaseAlignedPeriodicWithSimClock) {
   g_sim_clock_ns.store(1000ULL * umx::pal::kNsPerMs, std::memory_order_release);
   umx::pal::SetClockHook(&ReadSimClock);
 
-  const std::string dom = MakeUniqueDomain("sim");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
@@ -230,9 +209,7 @@ TEST(UmxEventLoopTest, DeadlineWatchdogAndPhaseAlignedPeriodicWithSimClock) {
 // ============================================================================
 
 TEST(UmxEventLoopTest, StopWakesBlockedRunAndReentrantRemoveIsSafe) {
-  const std::string dom = MakeUniqueDomain("stop");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
@@ -282,13 +259,11 @@ TEST(UmxEventLoopTest, StopWakesBlockedRunAndReentrantRemoveIsSafe) {
 }
 
 // ============================================================================
-// 4. AsyncDispatcher Explicit Start/Stop & Synchronous Lifetime-Safe Remove()
+// 4. EventLoop Cross-Thread Run/Stop & Synchronous Lifetime-Safe Remove()
 // ============================================================================
 
-TEST(UmxEventLoopTest, AsyncDispatcherRemoveWaitsForInFlightCallback) {
-  const std::string dom = MakeUniqueDomain("async");
+TEST(UmxEventLoopTest, EventLoopCrossThreadRemoveWaitsForInFlightCallback) {
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
@@ -298,12 +273,8 @@ TEST(UmxEventLoopTest, AsyncDispatcherRemoveWaitsForInFlightCallback) {
       "/async/cmd", cfg, umx::SubscribeOptions{false, umx::History::kNone});
   ASSERT_TRUE(pub && sub);
 
-  umx::AsyncDispatcher disp;
-  ASSERT_FALSE(disp.running());
-  ASSERT_EQ(disp.Start(), UMX_OK);
-  ASSERT_TRUE(disp.running());
-  // Double Start returns UMX_ERR_BUSY.
-  ASSERT_EQ(disp.Start(), UMX_ERR_BUSY);
+  umx::EventLoop loop;
+  std::thread worker([&]() { ASSERT_EQ(loop.Run(), UMX_OK); });
 
   std::atomic<bool> in_cb{false};
   std::atomic<bool> cb_finished{false};
@@ -312,7 +283,7 @@ TEST(UmxEventLoopTest, AsyncDispatcherRemoveWaitsForInFlightCallback) {
     // Local stack variable captured by callback — Remove() MUST wait until
     // the in-flight callback finishes before this scope destroys `local_val`!
     int local_val = 0;
-    auto h = disp.OnData(sub, [&](const CmdMsg &c) {
+    auto h = loop.OnData(sub, [&](const CmdMsg &c) {
       in_cb.store(true, std::memory_order_release);
       std::this_thread::sleep_for(std::chrono::milliseconds(25));
       local_val += static_cast<int>(c.cmd_id);
@@ -325,15 +296,15 @@ TEST(UmxEventLoopTest, AsyncDispatcherRemoveWaitsForInFlightCallback) {
       std::this_thread::yield();
     }
 
-    // Remove while callback is sleeping inside the dispatcher thread.
-    ASSERT_TRUE(disp.Remove(h));
+    // Remove while callback is sleeping inside the EventLoop worker thread.
+    ASSERT_TRUE(loop.Remove(h));
     // By the time Remove() returns, callback MUST have completed!
     ASSERT_TRUE(cb_finished.load(std::memory_order_acquire));
     ASSERT_EQ(local_val, 99);
   }
 
-  disp.Stop();
-  ASSERT_FALSE(disp.running());
+  loop.Stop();
+  worker.join();
 }
 
 }  // namespace

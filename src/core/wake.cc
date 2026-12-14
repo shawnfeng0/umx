@@ -123,7 +123,6 @@ WaitChannelItem MakeWaitChannelItem(const SubscriberBase &sub) noexcept {
   if (!sub.valid()) return item;
   ChannelBacking *b = EngineAccess::SubBacking(sub);
   item.hot = &b->hot;
-  item.domain = b->domain;
   item.pred = &SubHasDataPred;
   item.ctx = const_cast<SubscriberBase *>(&sub);
   return item;
@@ -154,10 +153,9 @@ void ReleaseChannelBacking(ChannelBacking *b) noexcept { ReleaseBacking(b); }
 
 void NotifyChannel(ChannelHotHeader *hot) noexcept { NotifyChannelHot(hot); }
 
-umx_err WaitChannelBellForDomain(DomainContext *domain, ChannelHotHeader *hot,
-                                 bool (*pred)(void *ctx), void *ctx,
-                                 int64_t timeout_ns,
-                                 const std::atomic<bool> *cancel) noexcept {
+umx_err WaitChannelBell(ChannelHotHeader *hot, bool (*pred)(void *ctx),
+                        void *ctx, int64_t timeout_ns,
+                        const std::atomic<bool> *cancel) noexcept {
   if (!hot || !pred) {
     return UMX_ERR_INVALID;
   }
@@ -171,8 +169,7 @@ umx_err WaitChannelBellForDomain(DomainContext *domain, ChannelHotHeader *hot,
     return UMX_ERR_TIMEOUT;
   }
 
-  NotifyHub *hub =
-      domain ? EnsureDomainNotifyHub(domain) : ResolveHubForHot(hot);
+  NotifyHub *hub = EnsureDefaultNotifyHub();
   if (!hub) {
     return UMX_ERR_INVALID;
   }
@@ -219,12 +216,6 @@ umx_err WaitChannelBellForDomain(DomainContext *domain, ChannelHotHeader *hot,
   }
 }
 
-umx_err WaitChannelBell(ChannelHotHeader *hot, bool (*pred)(void *ctx), void *ctx,
-                        int64_t timeout_ns,
-                        const std::atomic<bool> *cancel) noexcept {
-  return WaitChannelBellForDomain(nullptr, hot, pred, ctx, timeout_ns, cancel);
-}
-
 umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
                        int64_t timeout_ns, size_t *out_ready_idx,
                        const std::atomic<bool> *cancel) noexcept {
@@ -249,6 +240,11 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
   }
   if (timeout_ns == 0) {
     return UMX_ERR_TIMEOUT;
+  }
+
+  NotifyHub *hub = EnsureDefaultNotifyHub();
+  if (!hub) {
+    return UMX_ERR_INVALID;
   }
 
   const uint64_t deadline_ns = ComputeDeadlineNs(timeout_ns);
@@ -276,16 +272,6 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
   const umx_waker_t waker = MakeDirectWakeEventWaker(&ev);
 
   for (size_t i = 0u; i < count; ++i) {
-    NotifyHub *hub = items[i].domain ? EnsureDomainNotifyHub(items[i].domain)
-                                     : ResolveHubForHot(items[i].hot);
-    if (!hub) {
-      if (heap_allocated) {
-        for (size_t j = i; j < count; ++j) {
-          nodes[j].~WatcherNode();
-        }
-      }
-      return UMX_ERR_INVALID;
-    }
     const umx_err rc =
         hub->RegisterWatcher(items[i].hot, &nodes[i], waker, /*wake_on_add=*/true);
     if (rc != UMX_OK) {
@@ -312,19 +298,12 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
         return UMX_OK;
       }
     }
-    bool retried = false;
-    for (size_t i = 0u; i < count; ++i) {
-      NotifyHub *hub = nodes[i].hub;
-      if (hub && hub->NeedLazyRetry()) {
-        const umx_err retry_rc =
-            hub->StartDispatcher(nullptr, /*wait_if_starting=*/false);
-        if (retry_rc != UMX_OK) {
-          return retry_rc;
-        }
-        retried = true;
+    if (hub->NeedLazyRetry()) {
+      const umx_err retry_rc =
+          hub->StartDispatcher(nullptr, /*wait_if_starting=*/false);
+      if (retry_rc != UMX_OK) {
+        return retry_rc;
       }
-    }
-    if (retried) {
       continue;
     }
 
@@ -343,10 +322,9 @@ umx_err SubscriberBase::WaitForData(int64_t timeout_ns,
                                     const std::atomic<bool> *cancel) const
     noexcept {
   if (!valid()) return error() != UMX_OK ? error() : UMX_ERR_INVALID;
-  return WaitChannelBellForDomain(backing_->domain, &backing_->hot,
-                                  &SubHasDataPred,
-                                  const_cast<SubscriberBase *>(this),
-                                  timeout_ns, cancel);
+  return WaitChannelBell(&backing_->hot, &SubHasDataPred,
+                         const_cast<SubscriberBase *>(this), timeout_ns,
+                         cancel);
 }
 
 umx_err SubscriberBase::RecvFixed(void *out, size_t size, int64_t timeout_ns,
@@ -375,17 +353,6 @@ umx_err SubscriberBase::RecvVarView(BytesView *out, int64_t timeout_ns,
                                     const std::atomic<bool> *cancel) noexcept {
   for (;;) {
     const umx_err rc = TryRecvVarView(out);
-    if (rc != UMX_ERR_EMPTY) return rc;
-    const umx_err wrc = WaitForData(timeout_ns, cancel);
-    if (wrc != UMX_OK) return wrc;
-  }
-}
-
-umx_err SubscriberBase::RecvVarCopy(void *out, size_t buf_cap, uint32_t *out_len,
-                                    int64_t timeout_ns, SampleMeta *meta_out,
-                                    const std::atomic<bool> *cancel) noexcept {
-  for (;;) {
-    const umx_err rc = TryRecvVarCopy(out, buf_cap, out_len, meta_out);
     if (rc != UMX_ERR_EMPTY) return rc;
     const umx_err wrc = WaitForData(timeout_ns, cancel);
     if (wrc != UMX_OK) return wrc;

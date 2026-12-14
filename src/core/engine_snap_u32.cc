@@ -21,8 +21,8 @@ struct SnapU32Channel {
   std::atomic<uint32_t> value{0u};
 };
 
-static_assert(sizeof(SnapU32Channel) == (sizeof(void *) == 4u ? 40u : 56u),
-              "SnapU32Channel must be 40 B (M3) / 56 B (x86-64)");
+static_assert(sizeof(SnapU32Channel) == (sizeof(void *) == 4u ? 36u : 48u),
+              "SnapU32Channel must be 36 B (M3) / 48 B (x86-64)");
 
 bool ComputeSnapU32Layout(const RawChannelConfig &cfg, bool /*is_static*/,
                           EngineLayoutInfo *out) noexcept {
@@ -142,7 +142,6 @@ extern "C" const struct umx_engine_ops_s umx_engine_snap_u32_ops = {
     nullptr,
     nullptr,
     &umx::detail::TryRecvSnapU32Fixed,
-    nullptr,
     nullptr,
     nullptr,
     nullptr,

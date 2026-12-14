@@ -23,11 +23,8 @@
 
 namespace umx {
 
-constexpr const char *kDefaultDomainName = "default";
-
 namespace detail {
 struct ChannelBacking;
-struct DomainContext;
 class NotifyHub;
 struct RawChannelConfig;
 struct EngineAccess;
@@ -50,14 +47,12 @@ class Loan;
 class BytesLoan;
 class BytesPublisher;
 class BytesSubscriber;
-class RawSubscriber;
 
 // ============================================================================
 // Node Options & Discovery Metadata
 // ============================================================================
 
 struct NodeOptions {
-  const char *domain{kDefaultDomainName};
   DispatcherMode dispatcher_mode{DispatcherMode::kLazy};
   DispatcherOptions dispatcher{};
 };
@@ -111,7 +106,6 @@ class BytesView {
   friend class detail::SubscriberBase;
   friend struct detail::SubOps;
   friend struct detail::EngineAccess;
-  friend class RawSubscriber;
   friend class BytesSubscriber;
   void MoveFrom(BytesView &other) noexcept;
 
@@ -133,7 +127,6 @@ class WaitItem {
   template <typename T>
   explicit WaitItem(const Subscriber<T> &sub) noexcept;
   explicit WaitItem(const BytesSubscriber &sub) noexcept;
-  explicit WaitItem(const RawSubscriber &sub) noexcept;
 
   bool valid() const noexcept;
   explicit operator bool() const noexcept { return valid(); }
@@ -159,9 +152,6 @@ class WakerRegistration {
                    bool wake_on_add = false) noexcept;
 
   inline umx_err Register(const BytesSubscriber &sub,
-                          const umx_waker_t &waker,
-                          bool wake_on_add = false) noexcept;
-  inline umx_err Register(const RawSubscriber &sub,
                           const umx_waker_t &waker,
                           bool wake_on_add = false) noexcept;
 
@@ -309,7 +299,6 @@ class PublisherBase {
   void Close() noexcept;
 
   TopicInfo Info() const noexcept;
-  PayloadKind payload_kind() const noexcept;
   uint32_t SubscriberCount() const noexcept { return Info().active_subs; }
 
   umx_err LoanFixed(LoanBase *out) noexcept;
@@ -363,7 +352,6 @@ class SubscriberBase {
   void Close() noexcept;
 
   TopicInfo Info() const noexcept;
-  PayloadKind payload_kind() const noexcept;
 
   bool HasData() const noexcept;
   uint32_t dropped_count() const noexcept;
@@ -392,15 +380,6 @@ class SubscriberBase {
   umx_err TryRecvConstructRaw(void *uninit_dst, SampleMeta *meta_out = nullptr,
                               bool latest_only = false) noexcept;
 
-  umx_err TryRecvVarCopy(void *out, size_t buf_cap, uint32_t *out_len,
-                         SampleMeta *meta_out = nullptr) noexcept;
-  umx_err TryRecvLatestVarCopy(void *out, size_t buf_cap, uint32_t *out_len,
-                               SampleMeta *meta_out = nullptr) noexcept;
-
-  umx_err RecvVarCopy(void *out, size_t buf_cap, uint32_t *out_len,
-                      int64_t timeout_ns = -1, SampleMeta *meta_out = nullptr,
-                      const std::atomic<bool> *cancel = nullptr) noexcept;
-
   umx_err TryRecvVarView(BytesView *out) noexcept;
   umx_err TryRecvLatestVarView(BytesView *out) noexcept;
   umx_err RecvVarView(BytesView *out, int64_t timeout_ns = -1,
@@ -411,7 +390,6 @@ class SubscriberBase {
   template <typename T>
   friend class umx::Subscriber;
   friend class umx::BytesSubscriber;
-  friend class umx::RawSubscriber;
   friend class umx::WakerRegistration;
   friend struct NodeAccess;
   friend struct EngineAccess;
@@ -795,118 +773,11 @@ class BytesSubscriber {
   detail::SubscriberBase base_{};
 };
 
-class RawSubscriber {
- public:
-  RawSubscriber() noexcept = default;
-  ~RawSubscriber() noexcept = default;
-
-  RawSubscriber(const RawSubscriber &) = delete;
-  RawSubscriber &operator=(const RawSubscriber &) = delete;
-  RawSubscriber(RawSubscriber &&) noexcept = default;
-  RawSubscriber &operator=(RawSubscriber &&) noexcept = default;
-
-  bool valid() const noexcept { return base_.valid(); }
-  explicit operator bool() const noexcept { return valid(); }
-  umx_err error() const noexcept { return base_.error(); }
-  void Close() noexcept { base_.Close(); }
-
-  TopicInfo Info() const noexcept { return base_.Info(); }
-  PayloadKind payload_kind() const noexcept { return base_.payload_kind(); }
-  bool HasData() const noexcept { return base_.HasData(); }
-  uint32_t dropped_count() const noexcept { return base_.dropped_count(); }
-  bool has_backpressure() const noexcept { return base_.has_backpressure(); }
-
-  umx_err WaitForData(int64_t timeout_ns = -1,
-                      const std::atomic<bool> *cancel = nullptr) const noexcept {
-    return base_.WaitForData(timeout_ns, cancel);
-  }
-  umx_err AttachWaker(const umx_waker_t &waker,
-                      WakerRegistration *out_reg) const noexcept {
-    return base_.AttachWaker(waker, out_reg);
-  }
-
-  umx_err TryRecv(void *out_buf, size_t buf_cap,
-                  SampleMeta *meta_out = nullptr) noexcept {
-    const PayloadKind k = base_.payload_kind();
-    if (k == PayloadKind::kBytes) {
-      return base_.TryRecvVarCopy(out_buf, buf_cap, nullptr, meta_out);
-    }
-    if (k == PayloadKind::kFixed) {
-      return base_.TryRecvFixed(out_buf, buf_cap, meta_out);
-    }
-    return UMX_ERR_UNSUPPORTED;
-  }
-
-  umx_err TryRecv(void *out_buf, size_t buf_cap, uint32_t *out_len,
-                  SampleMeta *meta_out = nullptr) noexcept {
-    SampleMeta local_meta{};
-    const umx_err rc = TryRecv(out_buf, buf_cap, &local_meta);
-    if (rc == UMX_OK) {
-      if (out_len) *out_len = local_meta.payload_len;
-      if (meta_out) *meta_out = local_meta;
-    }
-    return rc;
-  }
-
-  umx_err TryRecvLatest(void *out_buf, size_t buf_cap,
-                        SampleMeta *meta_out = nullptr) noexcept {
-    const PayloadKind k = base_.payload_kind();
-    if (k == PayloadKind::kBytes) {
-      return base_.TryRecvLatestVarCopy(out_buf, buf_cap, nullptr, meta_out);
-    }
-    if (k == PayloadKind::kFixed) {
-      return base_.TryRecvLatestFixed(out_buf, buf_cap, meta_out);
-    }
-    return UMX_ERR_UNSUPPORTED;
-  }
-
-  umx_err TryRecvLatest(void *out_buf, size_t buf_cap, uint32_t *out_len,
-                        SampleMeta *meta_out = nullptr) noexcept {
-    SampleMeta local_meta{};
-    const umx_err rc = TryRecvLatest(out_buf, buf_cap, &local_meta);
-    if (rc == UMX_OK) {
-      if (out_len) *out_len = local_meta.payload_len;
-      if (meta_out) *meta_out = local_meta;
-    }
-    return rc;
-  }
-
-  umx_err TryRecvView(BytesView *out) noexcept {
-    return base_.TryRecvVarView(out);
-  }
-  umx_err TryRecvLatestView(BytesView *out) noexcept {
-    return base_.TryRecvLatestVarView(out);
-  }
-  umx_err Recv(void *out_buf, size_t buf_cap, int64_t timeout_ns = -1,
-               SampleMeta *meta_out = nullptr,
-               const std::atomic<bool> *cancel = nullptr) noexcept {
-    const PayloadKind k = base_.payload_kind();
-    if (k == PayloadKind::kBytes) {
-      return base_.RecvVarCopy(out_buf, buf_cap, nullptr, timeout_ns, meta_out,
-                               cancel);
-    }
-    if (k == PayloadKind::kFixed) {
-      return base_.RecvFixed(out_buf, buf_cap, timeout_ns, meta_out, cancel);
-    }
-    return UMX_ERR_UNSUPPORTED;
-  }
-
- private:
-  friend class Node;
-  friend class WaitItem;
-  friend class WakerRegistration;
-  friend struct detail::NodeAccess;
-  detail::SubscriberBase base_{};
-};
-
 template <typename T>
 inline WaitItem::WaitItem(const Subscriber<T> &sub) noexcept
     : sub_(&sub.base_) {}
 
 inline WaitItem::WaitItem(const BytesSubscriber &sub) noexcept
-    : sub_(&sub.base_) {}
-
-inline WaitItem::WaitItem(const RawSubscriber &sub) noexcept
     : sub_(&sub.base_) {}
 
 template <typename T>
@@ -922,20 +793,12 @@ inline umx_err WakerRegistration::Register(const BytesSubscriber &sub,
   return RegisterBase(sub.base_, waker, wake_on_add);
 }
 
-inline umx_err WakerRegistration::Register(const RawSubscriber &sub,
-                                           const umx_waker_t &waker,
-                                           bool wake_on_add) noexcept {
-  return RegisterBase(sub.base_, waker, wake_on_add);
-}
-
 // ============================================================================
 // Node (Scoped Domain Coordinator & Factory)
 // ============================================================================
 
 class Node {
  public:
-  using TopicListCallback = bool (*)(const TopicInfo *info, void *user_ctx);
-
   explicit Node(const NodeOptions &opts = NodeOptions{}) noexcept;
   ~Node() noexcept;
 
@@ -944,10 +807,9 @@ class Node {
   Node(Node &&other) noexcept;
   Node &operator=(Node &&other) noexcept;
 
-  bool valid() const noexcept { return domain_ != nullptr && err_ == UMX_OK; }
+  bool valid() const noexcept { return open_ && err_ == UMX_OK; }
   explicit operator bool() const noexcept { return valid(); }
   umx_err error() const noexcept { return err_; }
-  const char *domain() const noexcept;
   DispatcherMode dispatcher_mode() const noexcept { return dispatcher_mode_; }
   void Close() noexcept;
 
@@ -1065,20 +927,6 @@ class Node {
     return Subscribe(BytesTopic(path, cfg, type_hash), opts);
   }
 
-  RawSubscriber SubscribeRaw(
-      const char *path,
-      const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
-    RawSubscriber sub;
-    const umx_err rc = OpenDynamicSubscriberRaw(path, opts, &sub.base_);
-    if (rc != UMX_OK) sub.base_.SetError(rc);
-    return sub;
-  }
-
-  // ---- Discovery ----
-
-  umx_err ListTopics(const char *prefix, TopicListCallback cb,
-                     void *user_ctx) const noexcept;
-
   // ---- Static Zero-Heap Registration ----
 
   template <typename T>
@@ -1186,9 +1034,6 @@ class Node {
                             const detail::RawChannelConfig &cfg,
                             const SubscribeOptions &opts,
                             detail::SubscriberBase *out) noexcept;
-  umx_err OpenDynamicSubscriberRaw(const char *path,
-                                   const SubscribeOptions &opts,
-                                   detail::SubscriberBase *out) noexcept;
   umx_err GetTopicRaw(const char *path, const detail::RawChannelConfig &cfg,
                       void *out_buf) noexcept;
 
@@ -1233,7 +1078,7 @@ class Node {
                                            const SubscribeOptions &opts,
                                            detail::SubscriberBase *out) noexcept;
 
-  detail::DomainContext *domain_{nullptr};
+  bool open_{false};
   DispatcherMode dispatcher_mode_{DispatcherMode::kLazy};
   umx_err err_{UMX_ERR_INVALID};
 };
@@ -1282,11 +1127,6 @@ struct NodeAccess {
                                 const SubscribeOptions &opts,
                                 SubscriberBase *out) noexcept {
     return node.OpenSubscriberRaw(path, cfg, opts, out);
-  }
-  static umx_err OpenDynamicSubscriber(Node &node, const char *path,
-                                       const SubscribeOptions &opts,
-                                       SubscriberBase *out) noexcept {
-    return node.OpenDynamicSubscriberRaw(path, opts, out);
   }
   static umx_err GetTopic(Node &node, const char *path,
                           const RawChannelConfig &cfg, void *out_buf) noexcept {

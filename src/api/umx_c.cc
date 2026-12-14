@@ -1,7 +1,7 @@
 /**
  * @file umx_c.cc
  * Unified C11 ABI implementation delegating to UMX C++17 Node,
- * PublisherBase, SubscriberBase, BytesPublisher/Subscriber, and RawSubscriber.
+ * PublisherBase, SubscriberBase, and BytesPublisher/BytesSubscriber.
  */
 
 #include <umx/umx_c.h>
@@ -50,12 +50,6 @@ struct umx_bytes_sub_s {
   umx::BytesSubscriber impl{};
   explicit umx_bytes_sub_s(umx::BytesSubscriber &&s) noexcept
       : impl(static_cast<umx::BytesSubscriber &&>(s)) {}
-};
-
-struct umx_raw_sub_s {
-  umx::RawSubscriber impl{};
-  explicit umx_raw_sub_s(umx::RawSubscriber &&s) noexcept
-      : impl(static_cast<umx::RawSubscriber &&>(s)) {}
 };
 
 struct umx_sample_view_s {
@@ -108,34 +102,6 @@ void CopyMetaToC(const umx::SampleMeta &src,
                  umx_sample_meta_t *dst) noexcept {
   if (!dst) return;
   dst->payload_len = src.payload_len;
-}
-
-void CopyTopicInfoToC(const umx::TopicInfo &src,
-                      umx_topic_info_t *dst) noexcept {
-  if (!dst) return;
-  dst->topic = src.topic;
-  dst->type_hash = src.type_hash;
-  dst->payload_size = src.payload_size;
-  dst->payload_align = src.payload_align;
-  dst->queue_depth = src.queue_depth;
-  dst->payload_kind = static_cast<umx_payload_kind_t>(src.payload_kind);
-  dst->encoding = static_cast<umx_encoding_t>(src.encoding);
-  dst->flags = src.flags;
-  dst->active_pubs = src.active_pubs;
-  dst->active_subs = src.active_subs;
-}
-
-struct TopicListBridgeCtx {
-  umx_topic_list_cb cb;
-  void *ctx;
-};
-
-bool TopicListBridge(const umx::TopicInfo *info, void *raw) noexcept {
-  auto *b = static_cast<TopicListBridgeCtx *>(raw);
-  if (!b || !b->cb || !info) return false;
-  umx_topic_info_t cinfo{};
-  CopyTopicInfoToC(*info, &cinfo);
-  return b->cb(&cinfo, b->ctx);
 }
 
 const struct umx_engine_ops_s *SelectCAbiFixedEngineOps(
@@ -370,7 +336,6 @@ umx_err umx_node_create(const umx_node_options_t *opts, umx_node_t **out_node) {
 
   umx::NodeOptions cpp_opts{};
   if (opts) {
-    cpp_opts.domain = opts->domain;
     cpp_opts.dispatcher_mode =
         static_cast<umx::DispatcherMode>(opts->dispatcher_mode);
     ToCppDispatcherOpts(opts->dispatcher, &cpp_opts.dispatcher);
@@ -391,19 +356,6 @@ void umx_node_destroy(umx_node_t *node) {
   if (node && node->owned) {
     umx::pal::Delete(node);
   }
-}
-
-const char *umx_node_domain(const umx_node_t *node) {
-  const umx::Node *n = ResolveConstNode(node);
-  return n ? n->domain() : "";
-}
-
-umx_err umx_node_list_topics(const umx_node_t *node, const char *prefix,
-                             umx_topic_list_cb cb, void *ctx) {
-  const umx::Node *n = ResolveConstNode(node);
-  if (!n || !cb) return UMX_ERR_INVALID;
-  TopicListBridgeCtx bridge{cb, ctx};
-  return n->ListTopics(prefix, &TopicListBridge, &bridge);
 }
 
 umx_err umx_node_start_dispatcher(umx_node_t *node,
@@ -743,78 +695,6 @@ uint32_t umx_bytes_sub_dropped_count(const umx_bytes_sub_t *sub) {
 umx_err umx_bytes_sub_attach_waker(umx_bytes_sub_t *sub,
                                    const umx_waker_t *waker,
                                    umx_waker_handle_t **out_handle) {
-  const umx::detail::SubscriberBase *base =
-      sub ? umx::detail::NodeAccess::SubBase(umx::WaitItem(sub->impl))
-          : nullptr;
-  return AttachSubBaseWaker(base, waker, out_handle);
-}
-
-// ============================================================================
-// Type-Erased Raw Subscriber
-// ============================================================================
-
-umx_err umx_raw_sub_open(umx_node_t *node, const char *topic,
-                         const umx_sub_options_t *opts,
-                         umx_raw_sub_t **out_sub) {
-  umx::Node *n = ResolveNode(node);
-  if (!n || !topic || !out_sub) return UMX_ERR_INVALID;
-  *out_sub = nullptr;
-  umx::RawSubscriber s = n->SubscribeRaw(topic, MakeSubOptions(opts));
-  if (!s) return s.error();
-  auto *handle =
-      umx::pal::New<umx_raw_sub_s>(static_cast<umx::RawSubscriber &&>(s));
-  if (!handle) return UMX_ERR_NO_MEM;
-  *out_sub = handle;
-  return UMX_OK;
-}
-
-void umx_raw_sub_destroy(umx_raw_sub_t *sub) {
-  if (sub) umx::pal::Delete(sub);
-}
-
-void umx_raw_sub_info(const umx_raw_sub_t *sub, umx_topic_info_t *info_out) {
-  if (!sub || !info_out) return;
-  CopyTopicInfoToC(sub->impl.Info(), info_out);
-}
-
-bool umx_raw_sub_has_data(const umx_raw_sub_t *sub) {
-  return sub ? sub->impl.HasData() : false;
-}
-
-umx_err umx_raw_sub_wait(const umx_raw_sub_t *sub, int64_t timeout_ns) {
-  if (!sub) return UMX_ERR_INVALID;
-  return sub->impl.WaitForData(timeout_ns);
-}
-
-umx_err umx_raw_sub_try_recv(umx_raw_sub_t *sub, void *dst, uint32_t dst_cap,
-                             umx_sample_meta_t *meta_out) {
-  if (!sub) return UMX_ERR_INVALID;
-  umx::SampleMeta m{};
-  return FinishFixedRecv(
-      sub->impl.TryRecv(dst, dst_cap, meta_out ? &m : nullptr), m, meta_out);
-}
-
-umx_err umx_raw_sub_try_recv_latest(umx_raw_sub_t *sub, void *dst,
-                                    uint32_t dst_cap,
-                                    umx_sample_meta_t *meta_out) {
-  if (!sub) return UMX_ERR_INVALID;
-  umx::SampleMeta m{};
-  return FinishFixedRecv(
-      sub->impl.TryRecvLatest(dst, dst_cap, meta_out ? &m : nullptr), m,
-      meta_out);
-}
-
-umx_err umx_raw_sub_recv(umx_raw_sub_t *sub, void *dst, uint32_t dst_cap,
-                         int64_t timeout_ns, umx_sample_meta_t *meta_out) {
-  if (!sub) return UMX_ERR_INVALID;
-  umx::SampleMeta m{};
-  return FinishFixedRecv(
-      sub->impl.Recv(dst, dst_cap, timeout_ns, meta_out ? &m : nullptr), m,
-      meta_out);
-}
-
-umx_err umx_raw_sub_attach_waker(umx_raw_sub_t *sub, const umx_waker_t *waker,
-                                 umx_waker_handle_t **out_handle) {
   const umx::detail::SubscriberBase *base =
       sub ? umx::detail::NodeAccess::SubBase(umx::WaitItem(sub->impl))
           : nullptr;

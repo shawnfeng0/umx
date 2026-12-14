@@ -97,7 +97,6 @@ bool PollEventfdRetryEintr(int efd, int timeout_ms) noexcept {
 
 TEST(NotifyIsrTest, SigalrmPublishWakesRecvEventLoopAndEventfd) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_isr_sigalrm";
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -203,7 +202,6 @@ TEST(NotifyIsrTest, SigalrmPublishWakesRecvEventLoopAndEventfd) {
 
 TEST(NotifyIsrTest, Sigusr1BurstFromThreadPreemptingReceiver) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_isr_sigusr1";
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 

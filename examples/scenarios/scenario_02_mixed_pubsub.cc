@@ -32,7 +32,6 @@ UMX_ASSERT_WIRE_POD(SensorMsg, 8);
 
 int main() {
   umx::NodeOptions opts{};
-  opts.domain = "example_scen02_mixed";
   umx::Node node(opts);
   if (!node) return 1;
 

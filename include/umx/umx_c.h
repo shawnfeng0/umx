@@ -36,7 +36,6 @@ typedef struct umx_topic_sub_s umx_topic_sub_t;
 typedef struct umx_bytes_pub_s umx_bytes_pub_t;
 typedef struct umx_bytes_loan_s umx_bytes_loan_t;
 typedef struct umx_bytes_sub_s umx_bytes_sub_t;
-typedef struct umx_raw_sub_s umx_raw_sub_t;
 typedef struct umx_sample_view_s umx_sample_view_t;
 typedef struct umx_waker_handle_s umx_waker_handle_t;
 
@@ -45,7 +44,6 @@ typedef struct umx_waker_handle_s umx_waker_handle_t;
 // ============================================================================
 
 typedef struct {
-  const char *domain; /**< NULL => "default" */
   umx_dispatcher_mode_t dispatcher_mode;
   umx_dispatcher_options_t dispatcher;
 } umx_node_options_t;
@@ -59,21 +57,6 @@ typedef struct {
   uint32_t payload_len;
 } umx_sample_meta_t;
 
-typedef struct {
-  const char *topic;
-  uint32_t type_hash;
-  uint32_t payload_size;
-  uint32_t payload_align;
-  uint32_t queue_depth;
-  umx_payload_kind_t payload_kind;
-  umx_encoding_t encoding;
-  uint8_t flags;
-  uint16_t active_pubs;
-  uint16_t active_subs;
-} umx_topic_info_t;
-
-typedef bool (*umx_topic_list_cb)(const umx_topic_info_t *info, void *user_ctx);
-
 void umx_dispatcher_options_default(umx_dispatcher_options_t *opts);
 void umx_node_options_default(umx_node_options_t *opts);
 void umx_sub_options_default(umx_sub_options_t *opts);
@@ -85,10 +68,6 @@ void umx_sub_options_default(umx_sub_options_t *opts);
 umx_node_t *umx_node_default(void);
 umx_err umx_node_create(const umx_node_options_t *opts, umx_node_t **out_node);
 void umx_node_destroy(umx_node_t *node);
-
-const char *umx_node_domain(const umx_node_t *node);
-umx_err umx_node_list_topics(const umx_node_t *node, const char *prefix,
-                             umx_topic_list_cb cb, void *ctx);
 
 umx_err umx_node_start_dispatcher(umx_node_t *node,
                                   const umx_dispatcher_options_t *opts);
@@ -189,28 +168,6 @@ uint32_t umx_bytes_sub_dropped_count(const umx_bytes_sub_t *sub);
 umx_err umx_bytes_sub_attach_waker(umx_bytes_sub_t *sub,
                                    const umx_waker_t *waker,
                                    umx_waker_handle_t **out_handle);
-
-// ============================================================================
-// Type-Erased Raw Subscriber (Auto-Detects Fixed vs Bytes Channel)
-// Passing node == NULL automatically resolves to umx_node_default().
-// ============================================================================
-
-umx_err umx_raw_sub_open(umx_node_t *node, const char *topic,
-                         const umx_sub_options_t *opts,
-                         umx_raw_sub_t **out_sub);
-void umx_raw_sub_destroy(umx_raw_sub_t *sub);
-void umx_raw_sub_info(const umx_raw_sub_t *sub, umx_topic_info_t *info_out);
-bool umx_raw_sub_has_data(const umx_raw_sub_t *sub);
-umx_err umx_raw_sub_wait(const umx_raw_sub_t *sub, int64_t timeout_ns);
-umx_err umx_raw_sub_try_recv(umx_raw_sub_t *sub, void *dst, uint32_t dst_cap,
-                             umx_sample_meta_t *meta_out);
-umx_err umx_raw_sub_try_recv_latest(umx_raw_sub_t *sub, void *dst,
-                                    uint32_t dst_cap,
-                                    umx_sample_meta_t *meta_out);
-umx_err umx_raw_sub_recv(umx_raw_sub_t *sub, void *dst, uint32_t dst_cap,
-                         int64_t timeout_ns, umx_sample_meta_t *meta_out);
-umx_err umx_raw_sub_attach_waker(umx_raw_sub_t *sub, const umx_waker_t *waker,
-                                 umx_waker_handle_t **out_handle);
 
 void umx_waker_detach(umx_waker_handle_t *handle);
 

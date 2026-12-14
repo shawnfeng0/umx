@@ -25,20 +25,11 @@ uint64_t ReadWakeSimClock() {
   return g_sim_clock_ns.load(std::memory_order_acquire);
 }
 
-std::string MakeWakeDomain(const char *tag) {
-  static std::atomic<uint32_t> counter{1u};
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "wake_%s_%u", tag,
-                counter.fetch_add(1u, std::memory_order_relaxed));
-  return std::string(buf);
-}
 
 }  // namespace
 
 TEST(UmxWakeTest, FastPathZeroBellMutationWhenNoWaiters) {
-  const std::string dom = MakeWakeDomain("fast");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
@@ -77,9 +68,7 @@ TEST(UmxWakeTest, FastPathZeroBellMutationWhenNoWaiters) {
 }
 
 TEST(UmxWakeTest, TimeoutZeroRealTimeoutAndSimClockHook) {
-  const std::string dom = MakeWakeDomain("timeout");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
@@ -126,9 +115,7 @@ TEST(UmxWakeTest, TimeoutZeroRealTimeoutAndSimClockHook) {
 }
 
 TEST(UmxWakeTest, CancelFlagWakesBlockedReaderImmediately) {
-  const std::string dom = MakeWakeDomain("cancel");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
@@ -158,9 +145,7 @@ TEST(UmxWakeTest, IntraProcessFixedAndBytesWaitForDataPingPong) {
   for (int mode = 0; mode < 2; ++mode) {
     const uint32_t flags = (mode == 0) ? UMX_BACKPRESSURE : UMX_LOSSLESS;
 
-    const std::string dom = MakeWakeDomain("pp");
     umx::NodeOptions opts{};
-    opts.domain = dom.c_str();
     umx::Node node(opts);
     ASSERT_TRUE(node.valid());
 
@@ -209,9 +194,7 @@ TEST(UmxWakeTest, IntraProcessFixedAndBytesWaitForDataPingPong) {
 }
 
 TEST(UmxWakeTest, WaitAnyMixedFixedAndBytesChannels) {
-  const std::string dom = MakeWakeDomain("any");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 

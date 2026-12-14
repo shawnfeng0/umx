@@ -31,27 +31,13 @@ struct alignas(4) ChannelHotHeader {
   static constexpr uint32_t kFlagHasDirect = (1u << 2);
   static constexpr uint32_t kFlagAnyActive = kFlagHasWatchers | kFlagHasDirect;
 
-  static constexpr uint32_t kTopicIdMask = 0x000FFFFFu;
-  static constexpr uint32_t kHubIdShift = 20u;
-
   std::atomic<uint32_t> published_count{0u};   // +0:  total committed publications (wraps)
   std::atomic<uint32_t> notify_flags{0u};      // +4:  kFlagHasWatchers | kFlagDirty | kFlagHasDirect
-  std::atomic<uint32_t> notify_topic_id{0u};   // +8:  bits 20..31 = hub_id, bits 0..19 = 1-based topic_id (0=unbound)
+  std::atomic<uint32_t> notify_topic_id{0u};   // +8:  1-based topic_id in NotifyHub (0=unbound)
   std::atomic<uint32_t> active_endpoints{0u};  // +12: low 16b = active_pubs, high 16b = active_subs
 
   static constexpr uint32_t kPubStep = 1u;
   static constexpr uint32_t kSubStep = 1u << 16u;
-
-  static constexpr uint32_t PackNotifyId(uint32_t hub_id,
-                                         uint32_t topic_id) noexcept {
-    return ((hub_id & 0xFFFu) << kHubIdShift) | (topic_id & kTopicIdMask);
-  }
-  static constexpr uint32_t UnpackHubId(uint32_t packed) noexcept {
-    return packed >> kHubIdShift;
-  }
-  static constexpr uint32_t UnpackTopicId(uint32_t packed) noexcept {
-    return packed & kTopicIdMask;
-  }
 
   bool has_watchers() const noexcept {
     return (notify_flags.load(std::memory_order_acquire) & kFlagAnyActive) != 0u;

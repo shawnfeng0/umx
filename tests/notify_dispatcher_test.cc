@@ -27,6 +27,12 @@
 #include <semaphore.h>
 #endif
 
+namespace umx {
+namespace detail {
+void ResetDefaultNodeForTest() noexcept;
+}  // namespace detail
+}  // namespace umx
+
 namespace {
 
 struct TestPod {
@@ -167,7 +173,6 @@ TEST(NotifyRingTest, ExternalHeapCapacityAllocationWorks) {
 
 TEST(NotifyDispatcherTest, ConcurrentAddRemovePublishStormZeroUaf) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_disp_storm_uaf";
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -222,7 +227,6 @@ TEST(NotifyDispatcherTest, ConcurrentAddRemovePublishStormZeroUaf) {
 
 TEST(NotifyDispatcherTest, SelfAndSiblingUnregisterInsideCallback) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_self_sibling_unreg";
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -275,7 +279,6 @@ TEST(NotifyDispatcherTest, SelfAndSiblingUnregisterInsideCallback) {
 
 TEST(NotifyDispatcherTest, EdgeTriggeredPublishDuringCallbackRetriggers) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_retrigger_edge";
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -332,7 +335,6 @@ TEST(NotifyDispatcherTest, EdgeTriggeredPublishDuringCallbackRetriggers) {
 
 TEST(NotifyDispatcherTest, EventRingOverflowTriggersRescanAll) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_ring_overflow_rescan";
   nopts.dispatcher_mode = umx::DispatcherMode::kExternal;
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
@@ -398,7 +400,6 @@ TEST(NotifyDispatcherTest, EventRingOverflowTriggersRescanAll) {
 
 TEST(NotifyDispatcherTest, LazyStartupZeroThreadUntilFirstCallbackAndConcurrentContention) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_lazy_contention";
   nopts.dispatcher_mode = umx::DispatcherMode::kLazy;
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
@@ -496,7 +497,6 @@ TEST(NotifyDispatcherTest, ExplicitStartDispatcherIdempotentStaticStackAndStop) 
   alignas(4096) static uint8_t s_disp_stack[262144];
 
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_explicit_static_stack";
   nopts.dispatcher_mode = umx::DispatcherMode::kExplicitOnly;
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
@@ -548,7 +548,6 @@ TEST(NotifyDispatcherTest, ExplicitStartDispatcherIdempotentStaticStackAndStop) 
 
 TEST(NotifyDispatcherTest, ExplicitOnlyRejectsUntilStarted) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_explicit_only_state";
   nopts.dispatcher_mode = umx::DispatcherMode::kExplicitOnly;
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
@@ -603,7 +602,6 @@ TEST(NotifyDispatcherTest, ExplicitOnlyRejectsUntilStarted) {
 
 TEST(NotifyDispatcherTest, ExternalModeDrainsOnCallerThread) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_external_mode";
   nopts.dispatcher_mode = umx::DispatcherMode::kExternal;
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
@@ -649,7 +647,6 @@ TEST(NotifyDispatcherTest, PlanAFailureSingleAndConcurrentRetry) {
   {
     FailResetGuard fail_guard(1u);
     umx::NodeOptions nopts{};
-    nopts.domain = "notify_plan_a_single";
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
 
@@ -693,7 +690,6 @@ TEST(NotifyDispatcherTest, PlanAFailureSingleAndConcurrentRetry) {
   {
     FailResetGuard fail_guard(1u);
     umx::NodeOptions nopts{};
-    nopts.domain = "notify_plan_a_two_threads";
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
 
@@ -760,7 +756,6 @@ TEST(NotifyDispatcherTest, PlanAFailureSingleAndConcurrentRetry) {
   {
     FailResetGuard fail_guard(16u);
     umx::NodeOptions nopts{};
-    nopts.domain = "notify_plan_a_persistent";
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
 
@@ -800,7 +795,6 @@ TEST(NotifyDispatcherTest, DefaultNodeSingletonAndPubSubCallback) {
   umx::Node &n2 = umx::DefaultNode();
   ASSERT_EQ(&n1, &n2);
   ASSERT_TRUE(n1.valid());
-  ASSERT_STREQ(n1.domain(), "default");
 
   const auto cfg = umx::TopicConfig{4u};
   auto pub = n1.Advertise<TestPod>("/notify_test/default_node_topic", cfg);
@@ -835,11 +829,13 @@ TEST(NotifyDispatcherTest, DefaultNodeSingletonAndPubSubCallback) {
   ASSERT_TRUE(ctx.ev.WaitForNs(2000ULL * umx::pal::kNsPerMs));
   reg.Unregister();
   ASSERT_EQ(ctx.got.load(std::memory_order_acquire), expected_seq);
+  sub.Close();
+  pub.Close();
+  umx::detail::ResetDefaultNodeForTest();
 }
 
 TEST(NotifyDispatcherTest, EventLoopWith40WatchersAllFire) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_event_loop_40";
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -884,7 +880,6 @@ TEST(NotifyDispatcherTest, EventLoopWith40WatchersAllFire) {
 #if defined(__linux__)
 TEST(NotifyDirectWakerTest, EventfdPollExplicitOnlyZeroDispatcherThread) {
   umx::NodeOptions nopts{};
-  nopts.domain = "notify_direct_eventfd";
   nopts.dispatcher_mode = umx::DispatcherMode::kExplicitOnly;
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
@@ -929,7 +924,6 @@ TEST(NotifyDirectWakerTest, PosixSemStormAndMultiDirectAdapterOverflowToDispatch
   // 1) Publish + register/unregister storm with DirectSlot refcount draining.
   {
     umx::NodeOptions nopts{};
-    nopts.domain = "notify_direct_sem_storm";
     nopts.dispatcher_mode = umx::DispatcherMode::kExplicitOnly;
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
@@ -967,7 +961,6 @@ TEST(NotifyDirectWakerTest, PosixSemStormAndMultiDirectAdapterOverflowToDispatch
   //    overflows cleanly to dispatcher under kLazy, and both wake on publish.
   {
     umx::NodeOptions nopts{};
-    nopts.domain = "notify_direct_multi_overflow";
     nopts.dispatcher_mode = umx::DispatcherMode::kLazy;
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
@@ -1024,7 +1017,6 @@ TEST(UmxNotifyDispatcherTest, HandlesWakersAndEventLoopOutlivingCustomDomainNode
 
   {
     umx::NodeOptions nopts{};
-    nopts.domain = "notify_custom_dom_outlive";
     nopts.dispatcher_mode = umx::DispatcherMode::kLazy;
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
@@ -1093,7 +1085,6 @@ TEST(UmxNotifyDispatcherTest, ConcurrentPublishWhileClosingCustomDomainNode) {
     char dom[48];
     std::snprintf(dom, sizeof(dom), "dom_close_race_%u", it);
     umx::NodeOptions nopts{};
-    nopts.domain = dom;
     nopts.dispatcher_mode = umx::DispatcherMode::kLazy;
 
     auto node = new umx::Node(nopts);
@@ -1139,11 +1130,11 @@ TEST(UmxNotifyDispatcherTest, ConcurrentPublishWhileClosingCustomDomainNode) {
 }
 
 TEST(UmxNotifyDispatcherTest, ResetForReuseClearsModeStatsAndState) {
-  umx::detail::NotifyHub hub(0u);
-  uint32_t dyn_id = 0u;
-  ASSERT_TRUE(umx::detail::RegisterDynamicHub(&hub, &dyn_id));
+  umx::detail::NotifyHub *hub = umx::detail::DefaultNotifyHub();
+  ASSERT_NE(hub, nullptr);
+  hub->ResetForReuse();
   umx::DispatcherOptions opts{};
-  ASSERT_EQ(hub.Configure(opts, umx::DispatcherMode::kLazy, 0u), UMX_OK);
+  ASSERT_EQ(hub->Configure(opts, umx::DispatcherMode::kLazy, 0u), UMX_OK);
 
   umx::detail::ChannelHotHeader hot{};
   umx::detail::WatcherNode node{};
@@ -1154,10 +1145,10 @@ TEST(UmxNotifyDispatcherTest, ResetForReuseClearsModeStatsAndState) {
             1u, std::memory_order_relaxed);
       },
       &hits);
-  ASSERT_EQ(hub.RegisterWatcher(&hot, &node, waker, /*wake_on_add=*/false),
+  ASSERT_EQ(hub->RegisterWatcher(&hot, &node, waker, /*wake_on_add=*/false),
             UMX_OK);
-  ASSERT_TRUE(hub.running() ||
-              hub.StartDispatcher(nullptr, true) == UMX_OK);
+  ASSERT_TRUE(hub->running() ||
+              hub->StartDispatcher(nullptr, true) == UMX_OK);
   hot.published_count.store(1u, std::memory_order_release);
   umx::detail::NotifyHotHeader(&hot);
 
@@ -1167,25 +1158,25 @@ TEST(UmxNotifyDispatcherTest, ResetForReuseClearsModeStatsAndState) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   ASSERT_GE(hits.load(std::memory_order_acquire), 1u);
-  ASSERT_GE(hub.stats().dispatched_events, 1u);
+  ASSERT_GE(hub->stats().dispatched_events, 1u);
 
-  hub.UnregisterWatcher(&node);
-  hub.UnbindTopicSlot(&hot);
+  hub->UnregisterWatcher(&node);
+  hub->UnbindTopicSlot(&hot);
 
-  hub.ResetForReuse();
-  ASSERT_FALSE(hub.running());
-  ASSERT_EQ(hub.stats().dispatched_events, 0u);
-  ASSERT_EQ(hub.stats().rescan_all_count, 0u);
-  ASSERT_EQ(hub.stats().event_overflow_count, 0u);
+  hub->ResetForReuse();
+  ASSERT_FALSE(hub->running());
+  ASSERT_EQ(hub->stats().dispatched_events, 0u);
+  ASSERT_EQ(hub->stats().rescan_all_count, 0u);
+  ASSERT_EQ(hub->stats().event_overflow_count, 0u);
 
   // Reuse in kExplicitOnly mode: RegisterWatcher before StartDispatcher must
   // fail with UMX_ERR_STATE, then succeed after StartDispatcher().
   ASSERT_EQ(
-      hub.Configure(opts, umx::DispatcherMode::kExplicitOnly, 0u), UMX_OK);
-  ASSERT_EQ(hub.RegisterWatcher(&hot, &node, waker, false), UMX_ERR_STATE);
-  ASSERT_EQ(hub.StartDispatcher(&opts, true), UMX_OK);
-  ASSERT_TRUE(hub.running());
-  ASSERT_EQ(hub.RegisterWatcher(&hot, &node, waker, false), UMX_OK);
+      hub->Configure(opts, umx::DispatcherMode::kExplicitOnly, 0u), UMX_OK);
+  ASSERT_EQ(hub->RegisterWatcher(&hot, &node, waker, false), UMX_ERR_STATE);
+  ASSERT_EQ(hub->StartDispatcher(&opts, true), UMX_OK);
+  ASSERT_TRUE(hub->running());
+  ASSERT_EQ(hub->RegisterWatcher(&hot, &node, waker, false), UMX_OK);
   hits.store(0u, std::memory_order_release);
   hot.published_count.store(2u, std::memory_order_release);
   umx::detail::NotifyHotHeader(&hot);
@@ -1196,26 +1187,25 @@ TEST(UmxNotifyDispatcherTest, ResetForReuseClearsModeStatsAndState) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   ASSERT_GE(hits.load(std::memory_order_acquire), 1u);
-  hub.UnregisterWatcher(&node);
-  hub.UnbindTopicSlot(&hot);
+  hub->UnregisterWatcher(&node);
+  hub->UnbindTopicSlot(&hot);
 
   // Reuse in kExternal mode.
-  hub.ResetForReuse();
-  ASSERT_EQ(hub.Configure(opts, umx::DispatcherMode::kExternal, 0u), UMX_OK);
-  ASSERT_EQ(hub.RegisterWatcher(&hot, &node, waker, false), UMX_OK);
+  hub->ResetForReuse();
+  ASSERT_EQ(hub->Configure(opts, umx::DispatcherMode::kExternal, 0u), UMX_OK);
+  ASSERT_EQ(hub->RegisterWatcher(&hot, &node, waker, false), UMX_OK);
   hits.store(0u, std::memory_order_release);
   hot.published_count.store(3u, std::memory_order_release);
   umx::detail::NotifyHotHeader(&hot);
-  ASSERT_EQ(hub.DrainExternal(), UMX_OK);
+  ASSERT_EQ(hub->DrainExternal(), UMX_OK);
   ASSERT_GE(hits.load(std::memory_order_acquire), 1u);
-  hub.UnregisterWatcher(&node);
-  hub.UnbindTopicSlot(&hot);
-  hub.Shutdown();
+  hub->UnregisterWatcher(&node);
+  hub->UnbindTopicSlot(&hot);
+  hub->ResetForReuse();
 }
 
 TEST(UmxNotifyDispatcherTest, IntrusiveControlQueueUnlimitedStorm) {
   umx::NodeOptions nopts{};
-  nopts.domain = "ctrl_storm_dom";
   nopts.dispatcher_mode = umx::DispatcherMode::kExplicitOnly;
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());

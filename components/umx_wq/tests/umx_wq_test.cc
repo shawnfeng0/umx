@@ -5,7 +5,7 @@
  *      ordering, Cancel & CancelAndWait (incl. self-cancel safety)
  *   2. Multiple UMX subscriptions sharing one priority WorkQueue thread via
  *      TypedSubWorkItem & BytesSubWorkItem (callbacks off publisher stack!)
- *   3. AsyncDispatcher thread options (priority, name, stack_bytes)
+ *   3. EventLoop + pal::Thread options (priority, name, stack_bytes)
  *   4. Targeted multi-EventLoop wakeup (REQ-CORE-08): high-rate topic on Loop A
  *      causes ZERO spurious wakeups on sleeping Loop B!
  */
@@ -31,13 +31,6 @@
 
 namespace {
 
-std::string UniqueWqDomain(const char *tag) {
-  static std::atomic<uint32_t> counter{0};
-  char buf[96];
-  std::snprintf(buf, sizeof(buf), "umx_wq_%s_%u", tag,
-                static_cast<unsigned>(counter.fetch_add(1u)));
-  return std::string(buf);
-}
 
 struct FastPod {
   uint32_t seq;
@@ -174,9 +167,7 @@ TEST(UmxWqTest, MultiThreadInFlightRescheduleAndCancelAndWait) {
 }
 
 TEST(UmxWqTest, SharedWorkQueueDrainsMultipleUmxSubscriptionsOffPublisherStack) {
-  const std::string dom = UniqueWqDomain("sub");
   umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node);
 
@@ -257,10 +248,8 @@ TEST(UmxWqTest, SharedWorkQueueDrainsMultipleUmxSubscriptionsOffPublisherStack) 
   shared_wq.Stop();
 }
 
-TEST(UmxWqTest, TieredAsyncDispatchersAndTargetedMultiEventLoopWakeup) {
-  const std::string dom = UniqueWqDomain("targeted");
+TEST(UmxWqTest, TieredEventLoopsAndTargetedMultiEventLoopWakeup) {
   umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node);
 
@@ -273,15 +262,18 @@ TEST(UmxWqTest, TieredAsyncDispatchersAndTargetedMultiEventLoopWakeup) {
   auto sub_slow = node.Subscribe(t_slow);
   ASSERT_TRUE(pub_fast && pub_slow && sub_fast && sub_slow);
 
-  // Two tiered AsyncDispatchers (High & Low) with names + priorities!
-  umx::AsyncDispatcher disp_hi;
-  umx::DispatcherOptions opts_hi{};
+  // High-priority EventLoop on a dedicated pal::Thread with name + priority!
+  umx::EventLoop loop_hi;
+  umx::pal::Thread th_hi;
+  umx::pal::ThreadOptions opts_hi{};
   opts_hi.name = "umx_disp_hi";
   opts_hi.priority = 20;
-  ASSERT_EQ(disp_hi.Start(opts_hi), UMX_OK);
+  ASSERT_TRUE(th_hi.Start(
+      [](void *ctx) { (void)static_cast<umx::EventLoop *>(ctx)->Run(); },
+      &loop_hi, opts_hi));
 
   std::atomic<uint32_t> fast_rx{0};
-  auto h_fast = disp_hi.OnData(sub_fast, [&](const FastPod & /*m*/) {
+  auto h_fast = loop_hi.OnData(sub_fast, [&](const FastPod & /*m*/) {
     fast_rx.fetch_add(1u, std::memory_order_release);
   });
   ASSERT_TRUE(h_fast);
@@ -332,13 +324,12 @@ TEST(UmxWqTest, TieredAsyncDispatchersAndTargetedMultiEventLoopWakeup) {
   (void)loop_slow.RunOnce(200LL * static_cast<int64_t>(umx::pal::kNsPerMs));
   ASSERT_EQ(slow_rx.load(), 1u);
 
-  disp_hi.Stop();
+  loop_hi.Stop();
+  th_hi.Join();
 }
 
 TEST(UmxWqTest, AutoWakerDrivesWorkQueueForTypedNonTrivialAndBytesWithoutManualNotify) {
-  const std::string dom = UniqueWqDomain("autowaker");
   umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 

@@ -129,7 +129,6 @@ static int RunQueueBackpressureDemo(umx::Node &node) {
 
 int main() {
   umx::NodeOptions opts{};
-  opts.domain = "example_scen01_log";
   umx::Node node(opts);
   if (!node) return 1;
 

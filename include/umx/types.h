@@ -19,7 +19,6 @@ extern "C" {
 
 enum {
   UMX_MAX_TOPIC_LENGTH = 120,
-  UMX_MAX_DOMAIN_LENGTH = 48,
 };
 
 // ============================================================================
@@ -126,7 +125,6 @@ void umx_set_log_hook(umx_log_fn fn, void *user_ctx);
 namespace umx {
 
 constexpr size_t kMaxTopicLength = UMX_MAX_TOPIC_LENGTH;
-constexpr size_t kMaxDomainLength = UMX_MAX_DOMAIN_LENGTH;
 
 /// Validate a canonical UMX topic name:
 ///   - Must start with '/' and not end with '/'
@@ -134,9 +132,6 @@ constexpr size_t kMaxDomainLength = UMX_MAX_DOMAIN_LENGTH;
 ///   - Allowed chars: [A-Za-z0-9_./@-] (no '~', spaces, or control chars)
 ///   - No empty segments ("//") or dot segments ("/." or "/..")
 bool ValidateTopicName(const char *topic) noexcept;
-
-/// Validate a domain identifier ([A-Za-z0-9_-], length in [1, kMaxDomainLength]).
-bool ValidateDomainName(const char *domain) noexcept;
 
 enum class History : uint8_t {
   kDefault = UMX_HISTORY_DEFAULT,

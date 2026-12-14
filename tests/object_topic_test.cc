@@ -62,11 +62,6 @@ std::atomic<int> TrackedCallbackTask::live_instances{0};
 
 int DoubleIt(int x) { return x * 2; }
 
-std::string UniqueObjDomain(const char *tag) {
-  static std::atomic<uint32_t> counter{1};
-  return std::string("umx_obj_") + tag + "_" +
-         std::to_string(counter.fetch_add(1u));
-}
 
 // Compile-time type classification invariants.
 static_assert(umx::IsWireSafePod<PlainWirePod>::value,
@@ -100,8 +95,6 @@ TEST(UmxObjectTopicTest, LocalObjectRingFunctionPointersLifecycleAndGroups) {
   TrackedCallbackTask::live_instances.store(0);
   {
     umx::NodeOptions nopts{};
-    const std::string dom = UniqueObjDomain("obj_cb");
-    nopts.domain = dom.c_str();
     umx::Node node(nopts);
     ASSERT_TRUE(node.valid());
 
@@ -166,8 +159,6 @@ TEST(UmxObjectTopicTest, LocalObjectRingFunctionPointersLifecycleAndGroups) {
 
 TEST(UmxObjectTopicTest, LocalObjectRingMoveOnlyUniquePtr) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueObjDomain("obj_uptr");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 

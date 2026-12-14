@@ -38,18 +38,11 @@ struct HygienePod {
 };
 UMX_ASSERT_WIRE_POD(HygienePod, 8);
 
-std::string MakeHygieneDomain(const char *tag) {
-  static std::atomic<uint32_t> ctr{1u};
-  return std::string("hyg_") + tag + "_" +
-         std::to_string(ctr.fetch_add(1u, std::memory_order_relaxed));
-}
 
 }  // namespace
 
 TEST(HeaderHygieneTest, PublicWaitItemAndWaitAnyWorkWithoutDetailHeaders) {
-  const std::string dom = MakeHygieneDomain("waitany");
   umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 

@@ -23,21 +23,11 @@ namespace detail {
 
 namespace {
 
-#if UMX_SINGLE_CORE_MCU
-constexpr uint32_t kMaxNotifyHubs = 16u;
-#else
-constexpr uint32_t kMaxNotifyHubs = 256u;
-#endif
-
-std::atomic<NotifyHub *> g_hubs[kMaxNotifyHubs]{};
-std::atomic<uint32_t> g_hub_claimed[kMaxNotifyHubs]{};
 std::atomic<uint32_t> g_disp_start_fail_count{0u};
-
-static_assert(sizeof(std::atomic<NotifyHub *>) == sizeof(void *),
-              "atomic<NotifyHub*> must be pointer-sized");
 
 struct DefaultHubStorage {
   std::atomic<uint32_t> init_state{0u};  // 0=uninit, 1=initing, 2=ready, 3=destroyed
+  std::atomic<bool> configured{false};
   alignas(NotifyHub) uint8_t raw[sizeof(NotifyHub)];
 };
 
@@ -46,7 +36,7 @@ DefaultHubStorage g_default_hub;
 static constexpr NotifyRuntimeOps kNotifyRuntimeOps{
     &NotifyHotHeader,
     &UnbindHotHeader,
-    &ReleaseDomainNotifyHub,
+    &ResetDefaultNotifyHub,
 };
 
 #if !UMX_SINGLE_CORE_MCU
@@ -56,8 +46,7 @@ void AtExitShutdownDefaultHub() noexcept {
           expected, 3u, std::memory_order_acq_rel, std::memory_order_acquire)) {
     return;
   }
-  g_hubs[0].store(nullptr, std::memory_order_seq_cst);
-  auto *h = reinterpret_cast<NotifyHub *>(g_default_hub.raw);
+  auto *h = std::launder(reinterpret_cast<NotifyHub *>(g_default_hub.raw));
   h->Shutdown();
   h->~NotifyHub();
 }
@@ -92,10 +81,18 @@ uint32_t GetDispatcherStartFailCountForTest() noexcept {
   return g_disp_start_fail_count.load(std::memory_order_acquire);
 }
 
+NotifyHub *DefaultNotifyHubIfReady() noexcept {
+  if (UMX_LIKELY(g_default_hub.init_state.load(std::memory_order_acquire) ==
+                 2u)) {
+    return std::launder(reinterpret_cast<NotifyHub *>(g_default_hub.raw));
+  }
+  return nullptr;
+}
+
 NotifyHub *DefaultNotifyHub() noexcept {
   const uint32_t st = g_default_hub.init_state.load(std::memory_order_acquire);
   if (UMX_LIKELY(st == 2u)) {
-    return g_hubs[0].load(std::memory_order_acquire);
+    return std::launder(reinterpret_cast<NotifyHub *>(g_default_hub.raw));
   }
   if (st == 3u) {
     return nullptr;
@@ -103,8 +100,7 @@ NotifyHub *DefaultNotifyHub() noexcept {
   uint32_t expected = 0u;
   if (g_default_hub.init_state.compare_exchange_strong(
           expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-    auto *h = ::new (static_cast<void *>(g_default_hub.raw)) NotifyHub(0u);
-    g_hubs[0].store(h, std::memory_order_release);
+    auto *h = ::new (static_cast<void *>(g_default_hub.raw)) NotifyHub();
     g_notify_ops.store(&kNotifyRuntimeOps, std::memory_order_release);
 #if !UMX_SINGLE_CORE_MCU
     (void)::atexit(&AtExitShutdownDefaultHub);
@@ -116,7 +112,7 @@ NotifyHub *DefaultNotifyHub() noexcept {
     const uint32_t cur =
         g_default_hub.init_state.load(std::memory_order_acquire);
     if (cur == 2u) {
-      return g_hubs[0].load(std::memory_order_acquire);
+      return std::launder(reinterpret_cast<NotifyHub *>(g_default_hub.raw));
     }
     if (cur == 3u) {
       return nullptr;
@@ -125,119 +121,32 @@ NotifyHub *DefaultNotifyHub() noexcept {
   }
 }
 
-NotifyHub *ResolveHubForHot(const ChannelHotHeader *hot) noexcept {
-  if (!hot) {
-    return nullptr;
+NotifyHub *EnsureDefaultNotifyHub() noexcept {
+  NotifyHub *h = DefaultNotifyHubIfReady();
+  if (UMX_LIKELY(h != nullptr &&
+                 g_default_hub.configured.load(std::memory_order_acquire))) {
+    return h;
   }
-  const uint32_t packed = hot->notify_topic_id.load(std::memory_order_acquire);
-  const uint32_t hub_id = ChannelHotHeader::UnpackHubId(packed);
-  if (hub_id == 0u) {
-    return DefaultNotifyHub();
-  }
-  if (hub_id >= kMaxNotifyHubs) {
-    return nullptr;
-  }
-  return g_hubs[hub_id].load(std::memory_order_acquire);
-}
-
-NotifyHub *EnsureDomainNotifyHub(DomainContext *domain) noexcept {
-  if (!domain) {
-    return DefaultNotifyHub();
-  }
-  NotifyHub *existing = domain->notify_hub.load(std::memory_order_acquire);
-  if (UMX_LIKELY(existing != nullptr)) {
-    return existing;
-  }
-
   pal::LockGuard<pal::Mutex> lk(RegistryMutex());
-  existing = domain->notify_hub.load(std::memory_order_acquire);
-  if (existing != nullptr) {
-    return existing;
+  h = DefaultNotifyHub();
+  if (!h) {
+    return nullptr;
   }
-
-  g_notify_ops.store(&kNotifyRuntimeOps, std::memory_order_release);
-
-  if (domain->is_default_domain) {
-    NotifyHub *def = DefaultNotifyHub();
-    if (!def) {
-      return nullptr;
-    }
-    (void)def->Configure(domain->dispatcher_opts, domain->dispatcher_mode, 0u);
-    domain->hub_id.store(0u, std::memory_order_release);
-    domain->owns_hub = false;
-    domain->notify_hub.store(def, std::memory_order_release);
-    return def;
+  if (!g_default_hub.configured.load(std::memory_order_acquire)) {
+    DispatcherOptions opts{};
+    DispatcherMode mode = DispatcherMode::kLazy;
+    GetDispatcherConfig(&opts, &mode);
+    (void)h->Configure(opts, mode, 0u);
+    g_default_hub.configured.store(true, std::memory_order_release);
   }
-
-  uint32_t dyn_hub_id = 0u;
-  auto *hub = pal::New<NotifyHub>(0u);
-  if (hub && RegisterDynamicHub(hub, &dyn_hub_id)) {
-    const umx_err cfg_rc = hub->Configure(
-        domain->dispatcher_opts, domain->dispatcher_mode,
-        MpscEventRing::kDefaultCapacity);
-    if (cfg_rc != UMX_OK) {
-      hub->Shutdown();
-      pal::Delete(hub);
-      return nullptr;
-    }
-    domain->hub_id.store(dyn_hub_id, std::memory_order_release);
-    domain->owns_hub = true;
-    domain->notify_hub.store(hub, std::memory_order_release);
-    return hub;
-  }
-
-  if (hub) {
-    pal::Delete(hub);
-  }
-  NotifyHub *fallback = DefaultNotifyHub();
-  domain->hub_id.store(0u, std::memory_order_release);
-  domain->owns_hub = false;
-  domain->notify_hub.store(fallback, std::memory_order_release);
-  return fallback;
+  return h;
 }
 
-void ReleaseDomainNotifyHub(DomainContext *domain) noexcept {
-  if (!domain) {
-    return;
-  }
-  NotifyHub *hub = domain->notify_hub.load(std::memory_order_acquire);
-  if (!hub) {
-    return;
-  }
-  if (domain->owns_hub) {
-    domain->notify_hub.store(nullptr, std::memory_order_release);
-    hub->Shutdown();
-    pal::Delete(hub);
-  } else if (domain->is_default_domain) {
-    domain->notify_hub.store(nullptr, std::memory_order_release);
-    if (g_default_hub.init_state.load(std::memory_order_acquire) == 2u) {
-      hub->ResetForReuse();
-    }
-  }
-}
-
-bool RegisterDynamicHub(NotifyHub *hub, uint32_t *out_hub_id) noexcept {
-  if (!hub || !out_hub_id) {
-    return false;
-  }
-  for (uint32_t i = 1u; i < kMaxNotifyHubs; ++i) {
-    uint32_t expected = 0u;
-    if (g_hub_claimed[i].compare_exchange_strong(expected, 1u,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_relaxed)) {
-      hub->SetHubId(i);
-      *out_hub_id = i;
-      g_hubs[i].store(hub, std::memory_order_release);
-      return true;
-    }
-  }
-  return false;
-}
-
-void UnregisterDynamicHub(uint32_t hub_id) noexcept {
-  if (hub_id > 0u && hub_id < kMaxNotifyHubs) {
-    g_hubs[hub_id].store(nullptr, std::memory_order_seq_cst);
-    g_hub_claimed[hub_id].store(0u, std::memory_order_release);
+void ResetDefaultNotifyHub() noexcept {
+  NotifyHub *h = DefaultNotifyHubIfReady();
+  if (h) {
+    h->ResetForReuse();
+    g_default_hub.configured.store(false, std::memory_order_release);
   }
 }
 
@@ -245,7 +154,7 @@ void UnregisterDynamicHub(uint32_t hub_id) noexcept {
 // NotifyHub Implementation
 // ============================================================================
 
-NotifyHub::NotifyHub(uint32_t hub_id) noexcept : hub_id_(hub_id) {
+NotifyHub::NotifyHub() noexcept {
   for (uint32_t i = 0u; i < kMaxChunks; ++i) {
     chunks_[i].store(nullptr, std::memory_order_relaxed);
   }
@@ -299,10 +208,9 @@ NotifyHub::TopicNotifySlot *NotifyHub::GetSlot(
 }
 
 uint32_t NotifyHub::BindTopicSlotLocked(ChannelHotHeader *hot) noexcept {
-  const uint32_t packed = hot->notify_topic_id.load(std::memory_order_acquire);
-  const uint32_t existing_tid = ChannelHotHeader::UnpackTopicId(packed);
-  if (existing_tid != 0u &&
-      ChannelHotHeader::UnpackHubId(packed) == hub_id_) {
+  const uint32_t existing_tid =
+      hot->notify_topic_id.load(std::memory_order_acquire);
+  if (existing_tid != 0u) {
     TopicNotifySlot *s = GetSlot(existing_tid);
     if (s && s->IsInUse() && s->hot.load(std::memory_order_acquire) == hot) {
       return existing_tid;
@@ -322,8 +230,7 @@ uint32_t NotifyHub::BindTopicSlotLocked(ChannelHotHeader *hot) noexcept {
       s->direct_state.store(TopicNotifySlot::kSlotInUse,
                             std::memory_order_release);
       const uint32_t tid = idx + 1u;
-      hot->notify_topic_id.store(ChannelHotHeader::PackNotifyId(hub_id_, tid),
-                                 std::memory_order_release);
+      hot->notify_topic_id.store(tid, std::memory_order_release);
       return tid;
     }
   }
@@ -351,11 +258,10 @@ uint32_t NotifyHub::BindTopicSlotLocked(ChannelHotHeader *hot) noexcept {
   chunk[0].direct_extra = 0u;
   chunk[0].hot.store(hot, std::memory_order_release);
   chunk[0].direct_state.store(TopicNotifySlot::kSlotInUse,
-                               std::memory_order_release);
+                              std::memory_order_release);
   allocated_slots_.store(cur_alloc + kDynamicChunkSlots,
                          std::memory_order_release);
-  hot->notify_topic_id.store(ChannelHotHeader::PackNotifyId(hub_id_, tid),
-                             std::memory_order_release);
+  hot->notify_topic_id.store(tid, std::memory_order_release);
   return tid;
 }
 
@@ -363,8 +269,7 @@ void NotifyHub::UnbindTopicSlot(ChannelHotHeader *hot) noexcept {
   if (!hot) {
     return;
   }
-  const uint32_t packed = hot->notify_topic_id.load(std::memory_order_acquire);
-  const uint32_t tid = ChannelHotHeader::UnpackTopicId(packed);
+  const uint32_t tid = hot->notify_topic_id.load(std::memory_order_acquire);
   if (tid == 0u) {
     hot->notify_flags.store(0u, std::memory_order_seq_cst);
     return;
@@ -372,8 +277,7 @@ void NotifyHub::UnbindTopicSlot(ChannelHotHeader *hot) noexcept {
 
   pal::LockGuard<pal::Mutex> lk(ctrl_mu_);
   hot->notify_flags.store(0u, std::memory_order_seq_cst);
-  hot->notify_topic_id.store(ChannelHotHeader::PackNotifyId(hub_id_, 0u),
-                             std::memory_order_release);
+  hot->notify_topic_id.store(0u, std::memory_order_release);
   TopicNotifySlot *s = GetSlot(tid);
   if (s && s->hot.load(std::memory_order_acquire) == hot) {
     pal::LockGuard<pal::Mutex> dlk(direct_mu_);
@@ -777,9 +681,6 @@ void NotifyHub::Shutdown() noexcept {
     }
   }
   allocated_slots_.store(kInlineSlots, std::memory_order_release);
-  if (hub_id_ > 0u) {
-    UnregisterDynamicHub(hub_id_);
-  }
 }
 
 void NotifyHub::ResetForReuse() noexcept {
@@ -1266,13 +1167,11 @@ void NotifyHotHeader(ChannelHotHeader *hot) noexcept {
     return;
   }
 
-  const uint32_t packed = hot->notify_topic_id.load(std::memory_order_acquire);
-  const uint32_t hub_id = ChannelHotHeader::UnpackHubId(packed);
-  const uint32_t tid = ChannelHotHeader::UnpackTopicId(packed);
-  if (tid == 0u || hub_id >= kMaxNotifyHubs) {
+  const uint32_t tid = hot->notify_topic_id.load(std::memory_order_acquire);
+  if (tid == 0u) {
     return;
   }
-  NotifyHub *hub = g_hubs[hub_id].load(std::memory_order_acquire);
+  NotifyHub *hub = DefaultNotifyHubIfReady();
   if (!hub) {
     return;
   }
@@ -1323,14 +1222,12 @@ void UnbindHotHeader(ChannelHotHeader *hot) noexcept {
   if (!hot) {
     return;
   }
-  const uint32_t packed = hot->notify_topic_id.load(std::memory_order_acquire);
-  const uint32_t tid = ChannelHotHeader::UnpackTopicId(packed);
-  const uint32_t hub_id = ChannelHotHeader::UnpackHubId(packed);
-  if (tid == 0u || hub_id >= kMaxNotifyHubs) {
+  const uint32_t tid = hot->notify_topic_id.load(std::memory_order_acquire);
+  if (tid == 0u) {
     hot->notify_flags.store(0u, std::memory_order_seq_cst);
     return;
   }
-  NotifyHub *hub = g_hubs[hub_id].load(std::memory_order_acquire);
+  NotifyHub *hub = DefaultNotifyHubIfReady();
   if (hub) {
     hub->UnbindTopicSlot(hot);
   }
@@ -1373,7 +1270,7 @@ umx_err WakerRegistration::RegisterBase(const detail::SubscriberBase &sub,
   }
   detail::ChannelBacking *b = detail::EngineAccess::SubBacking(sub);
   if (!b) return UMX_ERR_INVALID;
-  detail::NotifyHub *hub = detail::EnsureDomainNotifyHub(b->domain);
+  detail::NotifyHub *hub = detail::EnsureDefaultNotifyHub();
   if (!hub) return UMX_ERR_INVALID;
   detail::ChannelHotHeader *hot = &b->hot;
   detail::RetainBacking(b);
@@ -1409,14 +1306,14 @@ bool WakerRegistration::active() const noexcept {
 
 umx_err Node::StartDispatcher(const DispatcherOptions &opts) noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  detail::NotifyHub *hub = detail::EnsureDomainNotifyHub(domain_);
+  detail::NotifyHub *hub = detail::EnsureDefaultNotifyHub();
   if (!hub) return UMX_ERR_NO_MEM;
   return hub->StartDispatcher(&opts, /*wait_if_starting=*/true);
 }
 
 void Node::StopDispatcher() noexcept {
   if (!valid()) return;
-  detail::NotifyHub *hub = detail::EnsureDomainNotifyHub(domain_);
+  detail::NotifyHub *hub = detail::DefaultNotifyHubIfReady();
   if (hub) {
     hub->StopDispatcher();
   }
@@ -1424,20 +1321,20 @@ void Node::StopDispatcher() noexcept {
 
 umx_err Node::DrainDispatcher() noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  detail::NotifyHub *hub = detail::EnsureDomainNotifyHub(domain_);
+  detail::NotifyHub *hub = detail::EnsureDefaultNotifyHub();
   if (!hub) return UMX_ERR_NO_MEM;
   return hub->DrainExternal();
 }
 
 bool Node::dispatcher_running() const noexcept {
-  if (!valid() || !domain_) return false;
-  detail::NotifyHub *hub = domain_->notify_hub.load(std::memory_order_acquire);
+  if (!valid()) return false;
+  detail::NotifyHub *hub = detail::DefaultNotifyHubIfReady();
   return hub ? hub->running() : false;
 }
 
 NotifyStats Node::notify_stats() const noexcept {
-  if (!valid() || !domain_) return NotifyStats{};
-  detail::NotifyHub *hub = domain_->notify_hub.load(std::memory_order_acquire);
+  if (!valid()) return NotifyStats{};
+  detail::NotifyHub *hub = detail::DefaultNotifyHubIfReady();
   return hub ? hub->stats() : NotifyStats{};
 }
 

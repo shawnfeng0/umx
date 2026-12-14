@@ -16,6 +16,12 @@
 #include <thread>
 #include <vector>
 
+namespace umx {
+namespace detail {
+void ResetDefaultNodeForTest() noexcept;
+}  // namespace detail
+}  // namespace umx
+
 namespace {
 
 struct UtPod {
@@ -52,13 +58,6 @@ struct NoDefaultObj {
 
 std::atomic<uint32_t> g_ut_init_calls{0u};
 
-std::string MakeUtDomain(const char *tag) {
-  static std::atomic<uint32_t> seq{1u};
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "ut_%s_%u", tag,
-                seq.fetch_add(1u, std::memory_order_relaxed));
-  return std::string(buf);
-}
 
 }  // namespace
 
@@ -92,12 +91,8 @@ TEST(UnifiedTopicTest, MacroDefinitionsAndLazyInitPerNodeWithZeroWakeup) {
   // Confirm zero eager invocation before any Node touches UMX_ID(ut_init_counter).
   const uint32_t base_calls = g_ut_init_calls.load(std::memory_order_acquire);
 
-  const std::string dom_a = MakeUtDomain("macro_a");
-  const std::string dom_b = MakeUtDomain("macro_b");
   umx::NodeOptions opt_a{};
-  opt_a.domain = dom_a.c_str();
   umx::NodeOptions opt_b{};
-  opt_b.domain = dom_b.c_str();
   umx::Node node_a(opt_a);
   umx::Node node_b(opt_b);
   ASSERT_TRUE(node_a.valid() && node_b.valid());
@@ -148,8 +143,8 @@ TEST(UnifiedTopicTest, MacroDefinitionsAndLazyInitPerNodeWithZeroWakeup) {
 
   uint32_t cnt_val_b = 0u;
   ASSERT_EQ(node_b.Get(UMX_ID(ut_init_counter), &cnt_val_b), UMX_OK);
-  ASSERT_EQ(cnt_val_b, base_calls + 101u);
-  ASSERT_EQ(g_ut_init_calls.load(std::memory_order_acquire), base_calls + 2u);
+  ASSERT_EQ(cnt_val_b, base_calls + 100u);
+  ASSERT_EQ(g_ut_init_calls.load(std::memory_order_acquire), base_calls + 1u);
 
   // 3-arg UMX_DEFINE_TOPIC (no UMX_INIT) returns EMPTY before publish
   uint32_t empty_snap = 0u;
@@ -214,12 +209,11 @@ TEST(UnifiedTopicTest, MacroDefinitionsAndLazyInitPerNodeWithZeroWakeup) {
     ASSERT_EQ(reinterpret_cast<uintptr_t>(bv.data()) % 32u, 0u);
     ASSERT_EQ(std::memcmp(bv.data(), txt, sizeof(txt)), 0);
   }
+  umx::detail::ResetDefaultNodeForTest();
 }
 
 TEST(UnifiedTopicTest, SnapU32AndSnapPodConcurrencyAndBusyLoans) {
-  const std::string dom = MakeUtDomain("snap_pod");
   umx::NodeOptions opt{};
-  opt.domain = dom.c_str();
   umx::Node node(opt);
   ASSERT_TRUE(node.valid());
 
@@ -382,9 +376,7 @@ TEST(UnifiedTopicTest, SnapU32AndSnapPodConcurrencyAndBusyLoans) {
 }
 
 TEST(UnifiedTopicTest, SnapObjSharedPtrEagerDropOverflowAndStaticBusy) {
-  const std::string dom = MakeUtDomain("snap_obj");
   umx::NodeOptions opt{};
-  opt.domain = dom.c_str();
 
   auto sp1 = std::make_shared<int>(101);
   auto sp2 = std::make_shared<int>(202);
@@ -508,9 +500,7 @@ TEST(UnifiedTopicTest, SnapObjSharedPtrEagerDropOverflowAndStaticBusy) {
 }
 
 TEST(UnifiedTopicTest, SlotRingMpmcRingObjRingAndGetMatrix) {
-  const std::string dom = MakeUtDomain("rings_get");
   umx::NodeOptions opt{};
-  opt.domain = dom.c_str();
   umx::Node node(opt);
   ASSERT_TRUE(node.valid());
 
@@ -665,7 +655,6 @@ TEST(UnifiedTopicTest, CompactHandleAndMetaFootprints) {
   ASSERT_LE(sizeof(umx::Subscriber<uint32_t>), kMaxSubBytes);
   ASSERT_LE(sizeof(umx::BytesPublisher), 16u);
   ASSERT_LE(sizeof(umx::BytesSubscriber), kMaxSubBytes);
-  ASSERT_LE(sizeof(umx::RawSubscriber), kMaxSubBytes);
 }
 
 TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
@@ -681,7 +670,6 @@ TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
   std::unique_ptr<uint8_t[]> many_arena(new uint8_t[many_bytes + 64u]{});
 
   umx::NodeOptions opts{};
-  opts.domain = "ut_scheme_x";
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 

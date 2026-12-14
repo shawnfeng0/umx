@@ -104,9 +104,7 @@ EventHandle EventLoop::AddWatcher(
   if (!backing) {
     return EventHandle{};
   }
-  detail::NotifyHub *hub = item.domain
-                               ? detail::EnsureDomainNotifyHub(item.domain)
-                               : detail::ResolveHubForHot(item.hot);
+  detail::NotifyHub *hub = detail::EnsureDefaultNotifyHub();
   if (!hub) {
     detail::ReleaseChannelBacking(backing);
     return EventHandle{};
@@ -615,45 +613,6 @@ void EventLoop::Stop() noexcept {
 
 void EventLoop::ResetStop() noexcept {
   stop_requested_.store(false, std::memory_order_seq_cst);
-}
-
-// ============================================================================
-// AsyncDispatcher
-// ============================================================================
-
-void AsyncDispatcher::WorkerEntry(void *ctx) noexcept {
-  auto *self = static_cast<AsyncDispatcher *>(ctx);
-  (void)self->loop_.Run();
-  self->running_.store(false, std::memory_order_release);
-}
-
-umx_err AsyncDispatcher::Start(const DispatcherOptions &opts) noexcept {
-  pal::LockGuard<pal::Mutex> lk(state_mu_);
-  if (thread_.joinable()) {
-    return UMX_ERR_BUSY;
-  }
-  loop_.ResetStop();
-  running_.store(true, std::memory_order_release);
-
-  pal::ThreadOptions topts{};
-  topts.stack_bytes = opts.stack_bytes;
-  topts.stack_buf = opts.stack_buf;
-  topts.priority = opts.priority;
-  topts.name = opts.name;
-  if (!thread_.Start(&AsyncDispatcher::WorkerEntry, this, topts)) {
-    running_.store(false, std::memory_order_release);
-    return UMX_ERR_NO_MEM;
-  }
-  return UMX_OK;
-}
-
-void AsyncDispatcher::Stop() noexcept {
-  pal::LockGuard<pal::Mutex> lk(state_mu_);
-  loop_.Stop();
-  if (thread_.joinable()) {
-    thread_.Join();
-  }
-  running_.store(false, std::memory_order_release);
 }
 
 }  // namespace umx

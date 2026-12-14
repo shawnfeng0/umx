@@ -46,7 +46,7 @@ TEST(UmxTypesTest, ErrorStringsAndLogHook) {
   ASSERT_EQ(cap.calls, 1);
 }
 
-TEST(UmxTypesTest, TopicAndDomainValidation) {
+TEST(UmxTypesTest, TopicValidation) {
   ASSERT_TRUE(umx::ValidateTopicName("/sensor/imu/0"));
   ASSERT_TRUE(umx::ValidateTopicName("/@rpc/ctrl/req"));
   ASSERT_TRUE(umx::ValidateTopicName("/a"));
@@ -63,10 +63,4 @@ TEST(UmxTypesTest, TopicAndDomainValidation) {
   ASSERT_FALSE(umx::ValidateTopicName("/."));
   ASSERT_FALSE(umx::ValidateTopicName("/sensor/im~u"));
   ASSERT_FALSE(umx::ValidateTopicName("/sensor/imu name"));
-
-  ASSERT_TRUE(umx::ValidateDomainName("default"));
-  ASSERT_TRUE(umx::ValidateDomainName("robot_01-sim"));
-  ASSERT_FALSE(umx::ValidateDomainName(""));
-  ASSERT_FALSE(umx::ValidateDomainName("../escape"));
-  ASSERT_FALSE(umx::ValidateDomainName("a/b"));
 }

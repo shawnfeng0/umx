@@ -97,13 +97,6 @@ struct Codec<VarTelemetry> {
 
 namespace {
 
-std::string MakeUniqueDomain(const char *tag) {
-  static std::atomic<uint32_t> counter{1u};
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "nt_%s_%u", tag,
-                counter.fetch_add(1u, std::memory_order_relaxed));
-  return std::string(buf);
-}
 
 
 // ============================================================================
@@ -121,9 +114,7 @@ TEST(UmxNodeTest, TypeHashAndMismatchProtection) {
   ASSERT_EQ(h_named, umx_type_hash("umx.test.ImuNamed", sizeof(ImuNamed),
                                    alignof(ImuNamed), 3u));
 
-  const std::string dom = MakeUniqueDomain("type");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
@@ -153,18 +144,10 @@ TEST(UmxNodeTest, TypeHashAndMismatchProtection) {
 // 2. Intra-process Pub/Sub, Loan<T>, History::kLatest, Domain Isolation & TSan
 // ============================================================================
 
-TEST(UmxNodeTest, IntraProcessPubSubLoanAndDomainIsolation) {
-  const std::string dom_a = MakeUniqueDomain("domA");
-  const std::string dom_b = MakeUniqueDomain("domB");
-
-  umx::NodeOptions opts_a{};
-  opts_a.domain = dom_a.c_str();
-  umx::Node node_a1(opts_a);
-  umx::Node node_a2(opts_a);
-
-  umx::NodeOptions opts_b{};
-  opts_b.domain = dom_b.c_str();
-  umx::Node node_b(opts_b);
+TEST(UmxNodeTest, IntraProcessPubSubLoanAndMultiNodeSharing) {
+  umx::Node node_a1;
+  umx::Node node_a2;
+  umx::Node node_b;
 
   ASSERT_TRUE(node_a1 && node_a2 && node_b);
 
@@ -208,11 +191,13 @@ TEST(UmxNodeTest, IntraProcessPubSubLoanAndDomainIsolation) {
   ASSERT_FLOAT_EQ(out.accel[0], 4.5f);
   ASSERT_EQ(meta.payload_len, sizeof(ImuV1));
 
-  // Domain B is strictly isolated: sees nothing on the same topic name.
+  // Another Node instance shares the single process-wide topic namespace.
   auto sub_b = node_b.Subscribe(kTopic);
   ASSERT_TRUE(sub_b);
-  ASSERT_FALSE(sub_b.HasData());
-  ASSERT_EQ(sub_b.TryRecv(&out), UMX_ERR_EMPTY);
+  ASSERT_TRUE(sub_b.HasData());
+  ImuV1 out_b{};
+  ASSERT_EQ(sub_b.TryRecv(&out_b), UMX_OK);
+  ASSERT_EQ(out_b.seq_id, 20u);
 
   // Cross-thread blocking Recv() + concurrent Node::Advertise on same Node (TSan test).
   std::thread producer([&]() {
@@ -238,13 +223,11 @@ TEST(UmxNodeTest, IntraProcessPubSubLoanAndDomainIsolation) {
 }
 
 // ============================================================================
-// 3. TopicGroup<T> & Node::ListTopics prefix boundary + deadlock-free callback
+// 3. TopicGroup<T> Instances & Named Keys Isolation
 // ============================================================================
 
-TEST(UmxNodeTest, TopicGroupAndListTopicsPrefixBoundary) {
-  const std::string dom = MakeUniqueDomain("grp");
+TEST(UmxNodeTest, TopicGroupInstancesAndNamedKeys) {
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
@@ -257,56 +240,30 @@ TEST(UmxNodeTest, TopicGroupAndListTopicsPrefixBoundary) {
   auto p_decoy = node.Advertise<ImuV1>("/sensor/imu_raw", cfg);
   ASSERT_TRUE(p0 && p1 && p_aux && p_decoy);
 
+  ASSERT_STREQ(kImu[0].name(), "/sensor/imu/0");
+  ASSERT_STREQ(kImu[1].name(), "/sensor/imu/1");
+  ASSERT_STREQ(kImu["aux"].name(), "/sensor/imu/aux");
+
+  auto s0 = node.Subscribe(kImu[0]);
+  auto s1 = node.Subscribe(kImu[1]);
+  auto s_aux = node.Subscribe(kImu["aux"]);
+  auto s_decoy = node.Subscribe<ImuV1>("/sensor/imu_raw", cfg);
+  ASSERT_TRUE(s0 && s1 && s_aux && s_decoy);
+
   ASSERT_EQ(p0.Publish(ImuV1{100u, {1, 0, 0}}), UMX_OK);
   ASSERT_EQ(p1.Publish(ImuV1{101u, {0, 1, 0}}), UMX_OK);
   ASSERT_EQ(p_aux.Publish(ImuV1{102u, {0, 0, 1}}), UMX_OK);
+  ASSERT_EQ(p_decoy.Publish(ImuV1{999u, {9, 9, 9}}), UMX_OK);
 
-  struct ListCtx {
-    umx::Node *node;
-    std::vector<std::string> found;
-    int raw_sub_ok{0};
-  } ctx{&node, {}, 0};
-
-  const umx_err rc = node.ListTopics(
-      "/sensor/imu",
-      [](const umx::TopicInfo *info, void *raw) -> bool {
-        auto *c = static_cast<ListCtx *>(raw);
-        c->found.emplace_back(info->topic);
-        // Verify calling SubscribeRaw inside ListTopics callback does NOT deadlock!
-        auto rsub = c->node->SubscribeRaw(info->topic);
-        if (rsub.valid() && rsub.HasData()) {
-          ++c->raw_sub_ok;
-        }
-        return true;
-      },
-      &ctx);
-  ASSERT_EQ(rc, UMX_OK);
-  ASSERT_EQ(ctx.found.size(), 3u);
-  ASSERT_EQ(ctx.raw_sub_ok, 3);
-
-  bool saw_0 = false, saw_1 = false, saw_aux = false, saw_decoy = false;
-  for (const auto &t : ctx.found) {
-    if (t == "/sensor/imu/0") saw_0 = true;
-    if (t == "/sensor/imu/1") saw_1 = true;
-    if (t == "/sensor/imu/aux") saw_aux = true;
-    if (t == "/sensor/imu_raw") saw_decoy = true;
-  }
-  ASSERT_TRUE(saw_0);
-  ASSERT_TRUE(saw_1);
-  ASSERT_TRUE(saw_aux);
-  ASSERT_FALSE(saw_decoy);
-
-  // Verify early stop when callback returns false.
-  int early_count = 0;
-  ASSERT_EQ(node.ListTopics(
-                "/",
-                [](const umx::TopicInfo * /*info*/, void *raw) -> bool {
-                  ++(*static_cast<int *>(raw));
-                  return false;
-                },
-                &early_count),
-            UMX_OK);
-  ASSERT_EQ(early_count, 1);
+  ImuV1 v{};
+  ASSERT_EQ(s0.TryRecv(&v), UMX_OK);
+  ASSERT_EQ(v.seq_id, 100u);
+  ASSERT_EQ(s1.TryRecv(&v), UMX_OK);
+  ASSERT_EQ(v.seq_id, 101u);
+  ASSERT_EQ(s_aux.TryRecv(&v), UMX_OK);
+  ASSERT_EQ(v.seq_id, 102u);
+  ASSERT_EQ(s_decoy.TryRecv(&v), UMX_OK);
+  ASSERT_EQ(v.seq_id, 999u);
 }
 
 // ============================================================================
@@ -314,9 +271,7 @@ TEST(UmxNodeTest, TopicGroupAndListTopicsPrefixBoundary) {
 // ============================================================================
 
 TEST(UmxNodeTest, StaticBufferRegistration) {
-  const std::string dom = MakeUniqueDomain("static");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node);
 
@@ -365,12 +320,10 @@ TEST(UmxNodeTest, StaticBufferRegistration) {
 // ============================================================================
 
 TEST(UmxNodeTest, BytesCodecZeroExtraCopyAndViewOutlivesNode) {
-  const std::string dom = MakeUniqueDomain("bytes");
   umx::BytesView surviving_view;
 
   {
     umx::NodeOptions opts{};
-    opts.domain = dom.c_str();
     umx::Node node(opts);
     ASSERT_TRUE(node);
 
@@ -421,100 +374,11 @@ TEST(UmxNodeTest, BytesCodecZeroExtraCopyAndViewOutlivesNode) {
 }
 
 // ============================================================================
-// 6. Type-Erased RawPublisher / RawSubscriber Auto-Detection (Bridge Pattern)
-// ============================================================================
-
-TEST(UmxNodeTest, RawPubSubAutoDetectsFixedAndBytes) {
-  const std::string dom = MakeUniqueDomain("raw");
-  umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
-  umx::Node node(opts);
-  ASSERT_TRUE(node);
-
-  // Fixed-size topic
-  const umx::TopicConfig icfg{4u};
-  auto ipub = node.Advertise<ImuV1>("/bridge/imu", icfg);
-  ASSERT_TRUE(ipub);
-
-  // Variable-length Bytes topic
-  const umx::BytesTopicConfig bcfg{2048u, UMX_BACKPRESSURE};
-  auto bpub = node.Advertise(
-      "/bridge/image", bcfg, umx::Encoding::kProtobuf, 0xABCD1234u);
-  ASSERT_TRUE(bpub);
-
-  // RawSubscriber opens both WITHOUT knowing their types or payload kinds.
-  auto rsub_inline = node.SubscribeRaw("/bridge/imu");
-  auto rsub_zc = node.SubscribeRaw("/bridge/image");
-  ASSERT_TRUE(rsub_inline && rsub_zc);
-
-  ASSERT_EQ(rsub_inline.payload_kind(), umx::PayloadKind::kFixed);
-  ASSERT_EQ(rsub_zc.payload_kind(), umx::PayloadKind::kBytes);
-
-  const umx::TopicInfo info_i = rsub_inline.Info();
-  ASSERT_STREQ(info_i.topic, "/bridge/imu");
-  ASSERT_EQ(info_i.payload_kind, umx::PayloadKind::kFixed);
-  ASSERT_EQ(info_i.type_hash, umx::TypeHash<ImuV1>());
-  ASSERT_EQ(info_i.payload_size, sizeof(ImuV1));
-  ASSERT_EQ(info_i.active_pubs, 1u);
-  ASSERT_EQ(info_i.active_subs, 1u);
-
-  const umx::TopicInfo info_z = rsub_zc.Info();
-  ASSERT_STREQ(info_z.topic, "/bridge/image");
-  ASSERT_EQ(info_z.payload_kind, umx::PayloadKind::kBytes);
-  ASSERT_EQ(info_z.encoding, umx::Encoding::kProtobuf);
-  ASSERT_EQ(info_z.type_hash, 0xABCD1234u);
-
-  // Publish on fixed-size channel.
-  const ImuV1 sample{555u, {1.0f, -2.0f, 3.0f}};
-  ASSERT_EQ(ipub.Publish(sample), UMX_OK);
-
-  // Buffer too small -> UMX_ERR_NO_MEM + exact payload_len reported, sample preserved!
-  uint8_t tiny[4]{};
-  umx::SampleMeta meta{};
-  ASSERT_EQ(rsub_inline.TryRecv(tiny, sizeof(tiny), &meta), UMX_ERR_NO_MEM);
-  ASSERT_EQ(meta.payload_len, sizeof(ImuV1));
-
-  // TryRecvView on PayloadKind::kFixed returns UMX_ERR_UNSUPPORTED.
-  umx::BytesView bv;
-  ASSERT_EQ(rsub_inline.TryRecvView(&bv), UMX_ERR_UNSUPPORTED);
-
-  // Retry with full buffer succeeds and preserves payload_len.
-  ImuV1 raw_out{};
-  ASSERT_EQ(rsub_inline.TryRecv(&raw_out, sizeof(raw_out), &meta), UMX_OK);
-  ASSERT_EQ(raw_out.seq_id, 555u);
-  ASSERT_EQ(meta.payload_len, sizeof(ImuV1));
-
-  // Publish variable-length frames on BytesTopic and read both via TryRecvView and TryRecv.
-  const char frame1[] = "zero_copy_bridge_frame_1";
-  const char frame2[] = "copy_bridge_frame_2";
-  ASSERT_EQ(bpub.Publish(frame1, sizeof(frame1)), UMX_OK);
-  ASSERT_EQ(bpub.Publish(frame2, sizeof(frame2)), UMX_OK);
-
-  ASSERT_EQ(rsub_zc.TryRecvView(&bv), UMX_OK);
-  ASSERT_EQ(bv.size(), sizeof(frame1));
-  ASSERT_EQ(::memcmp(bv.data(), frame1, sizeof(frame1)), 0);
-  ASSERT_EQ(bv.meta().payload_len, sizeof(frame1));
-  bv.Release();
-
-  char copy_buf[64]{};
-  ASSERT_EQ(rsub_zc.TryRecv(copy_buf, sizeof(copy_buf), &meta), UMX_OK);
-  ASSERT_EQ(meta.payload_len, sizeof(frame2));
-  ASSERT_STREQ(copy_buf, frame2);
-
-  // Non-existent topic returns UMX_ERR_NOT_FOUND.
-  auto missing = node.SubscribeRaw("/bridge/does_not_exist");
-  ASSERT_FALSE(missing.valid());
-  ASSERT_EQ(missing.error(), UMX_ERR_NOT_FOUND);
-}
-
-// ============================================================================
-// 7. Default 0-Byte Bare Payload & Multi-Slot Variable-Length Best-Effort
+// 6. Default 0-Byte Bare Payload & Multi-Slot Variable-Length Best-Effort
 // ============================================================================
 
 TEST(UmxNodeTest, DefaultZeroMetadataBarePayloadAndMultiSlotVarLenBroadcast) {
-  const std::string dom = MakeUniqueDomain("bare_var");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
@@ -594,9 +458,7 @@ TEST(UmxNodeTest, DefaultZeroMetadataBarePayloadAndMultiSlotVarLenBroadcast) {
 // ============================================================================
 
 TEST(UmxNodeTest, TopicModeContractAndRelaxedSubscriberMatching) {
-  const std::string dom = MakeUniqueDomain("mode_match");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
@@ -626,20 +488,6 @@ TEST(UmxNodeTest, TopicModeContractAndRelaxedSubscriberMatching) {
   auto bad_sub2 = node.Subscribe<ImuV1>("/mode/bc_topic", bc_cfg, bp_opts);
   ASSERT_FALSE(bad_sub2.valid());
   ASSERT_EQ(bad_sub2.error(), UMX_ERR_MODE_MISMATCH);
-
-  // Dynamic untyped attach via SubscribeRaw without repeating TopicConfig.
-  const umx::TopicConfig rich_stream{32u, UMX_BACKPRESSURE};
-  auto spub = node.Advertise<ImuV1>("/mode/rich_stream", rich_stream);
-  ASSERT_TRUE(spub.valid());
-
-  auto bare_sub = node.SubscribeRaw("/mode/rich_stream");
-  ASSERT_TRUE(bare_sub.valid());
-  ASSERT_EQ(spub.Publish(ImuV1{88u, {1, 2, 3}}), UMX_OK);
-  ImuV1 got{};
-  umx::SampleMeta got_meta{};
-  ASSERT_EQ(bare_sub.TryRecv(&got, sizeof(got), &got_meta), UMX_OK);
-  ASSERT_EQ(got.seq_id, 88u);
-  ASSERT_EQ(got_meta.payload_len, sizeof(ImuV1));
 }
 
 // ============================================================================
@@ -647,9 +495,7 @@ TEST(UmxNodeTest, TopicModeContractAndRelaxedSubscriberMatching) {
 // ============================================================================
 
 TEST(UmxNodeTest, WatchPresetAndRuntimeTryRecvTryRecvLatestMixing) {
-  const std::string dom = MakeUniqueDomain("watch_mix");
   umx::NodeOptions opts{};
-  opts.domain = dom.c_str();
   umx::Node node(opts);
   ASSERT_TRUE(node.valid());
 
@@ -676,8 +522,7 @@ TEST(UmxNodeTest, WatchPresetAndRuntimeTryRecvTryRecvLatestMixing) {
     const umx::SubscribeOptions no_hist{false, umx::History::kNone};
     auto fpub = node.Advertise<ImuV1>(tpath.c_str(), fcfg);
     auto fsub = node.Subscribe<ImuV1>(tpath.c_str(), fcfg, no_hist);
-    auto rsub = node.SubscribeRaw(tpath.c_str(), no_hist);
-    ASSERT_TRUE(fpub && fsub && rsub);
+    ASSERT_TRUE(fpub && fsub);
 
     for (uint32_t i = 1u; i <= 5u; ++i) {
       ASSERT_EQ(fpub.Publish(ImuV1{i, {0, 0, 0}}), UMX_OK);
@@ -691,9 +536,6 @@ TEST(UmxNodeTest, WatchPresetAndRuntimeTryRecvTryRecvLatestMixing) {
     ASSERT_EQ(v.seq_id, 5u);
     ASSERT_EQ(fsub.dropped_count(), 3u);
     ASSERT_EQ(fsub.TryRecv(&v), UMX_ERR_EMPTY);
-
-    ASSERT_EQ(rsub.TryRecvLatest(&v, sizeof(v)), UMX_OK);
-    ASSERT_EQ(v.seq_id, 5u);
 
     ASSERT_EQ(fpub.Publish(ImuV1{6u, {0, 0, 0}}), UMX_OK);
     ASSERT_EQ(fsub.TryRecv(&v), UMX_OK);

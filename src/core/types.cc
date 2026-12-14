@@ -16,11 +16,6 @@ bool IsAllowedTopicSegmentChar(char c) noexcept {
          (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '@';
 }
 
-bool IsAllowedDomainChar(char c) noexcept {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-         (c >= '0' && c <= '9') || c == '_' || c == '-';
-}
-
 }  // namespace
 
 extern "C" const char *umx_strerror(umx_err err) {
@@ -108,23 +103,6 @@ bool ValidateTopicName(const char *topic) noexcept {
   // Must have at least 1 non-empty trailing segment and not end with "." or "..".
   if (seg_len == 0 || (seg_dots == seg_len && seg_len <= 2)) {
     return false;
-  }
-  return true;
-}
-
-bool ValidateDomainName(const char *domain) noexcept {
-  if (!domain || domain[0] == '\0') {
-    return false;
-  }
-  size_t len = 0;
-  for (size_t i = 0; domain[i] != '\0'; ++i) {
-    if (!IsAllowedDomainChar(domain[i])) {
-      return false;
-    }
-    ++len;
-    if (len > kMaxDomainLength) {
-      return false;
-    }
   }
   return true;
 }

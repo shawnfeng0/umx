@@ -71,30 +71,6 @@ umx_err PublishSlotVar(ChannelBacking *b, const void *data,
   return UMX_OK;
 }
 
-umx_err TryRecvSlotVarCopy(SubscriberBase *sub, void *out, size_t buf_cap,
-                           uint32_t *out_len, SampleMeta *meta_out,
-                           bool latest_only) noexcept {
-  ChannelBacking *b = EngineAccess::SubBacking(*sub);
-  auto *r = reinterpret_cast<SlotRingChannel *>(b);
-  auto s = RestoreSlotSub(&r->slot_core, sub);
-  const auto res = latest_only ? s.try_read_latest_var_raw(out, buf_cap)
-                               : s.try_read_var_raw(out, buf_cap);
-  SaveSlotSub(s, sub);
-  if (res.truncated) {
-    const uint32_t req = static_cast<uint32_t>(res.required);
-    if (out_len) *out_len = req;
-    if (meta_out) meta_out->payload_len = req;
-    return UMX_ERR_NO_MEM;
-  }
-  if (res.count == 0u) {
-    return UMX_ERR_EMPTY;
-  }
-  const uint32_t actual_len = static_cast<uint32_t>(res.count);
-  if (out_len) *out_len = actual_len;
-  if (meta_out) meta_out->payload_len = actual_len;
-  return UMX_OK;
-}
-
 umx_err TryRecvSlotVarView(SubscriberBase *sub, BytesView *out,
                            bool latest_only) noexcept {
   ChannelBacking *b = EngineAccess::SubBacking(*sub);
@@ -144,7 +120,6 @@ extern "C" const struct umx_engine_ops_s umx_engine_slot_bytes_ops = {
     &umx::detail::PublishSlotVar,
     nullptr,
     nullptr,
-    &umx::detail::TryRecvSlotVarCopy,
     &umx::detail::TryRecvSlotVarView,
     nullptr,
 };

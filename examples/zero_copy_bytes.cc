@@ -63,7 +63,6 @@ struct Codec<PointBatch> {
 
 int main() {
   umx::NodeOptions opts{};
-  opts.domain = "example_zc";
   umx::Node node(opts);
 
   umx::BytesTopicConfig cfg{8192u, UMX_BACKPRESSURE, 64u};

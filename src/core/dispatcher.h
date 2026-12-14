@@ -106,7 +106,7 @@ class NotifyHub {
     kStopped = 3u,
   };
 
-  explicit NotifyHub(uint32_t hub_id = 0u) noexcept;
+  NotifyHub() noexcept;
   ~NotifyHub() noexcept;
 
   NotifyHub(const NotifyHub &) = delete;
@@ -115,7 +115,6 @@ class NotifyHub {
   umx_err Configure(const DispatcherOptions &opts, DispatcherMode mode,
                     uint32_t event_ring_cap = 0u) noexcept;
 
-  uint32_t hub_id() const noexcept { return hub_id_; }
   DispatcherMode mode() const noexcept { return mode_; }
   const DispatcherOptions &default_opts() const noexcept {
     return default_opts_;
@@ -146,8 +145,6 @@ class NotifyHub {
  private:
   friend void NotifyHotHeader(ChannelHotHeader *hot) noexcept;
   friend void UnbindHotHeader(ChannelHotHeader *hot) noexcept;
-  friend bool RegisterDynamicHub(NotifyHub *hub, uint32_t *out_hub_id) noexcept;
-  void SetHubId(uint32_t id) noexcept { hub_id_ = id; }
 
   struct TopicNotifySlot {
     static constexpr uint32_t kDirectClosing = 0x80000000u;
@@ -242,16 +239,13 @@ class NotifyHub {
 
   DispatcherMode mode_{DispatcherMode::kLazy};
   DispatcherOptions default_opts_{};
-  uint32_t hub_id_{0u};
 };
 
-/// Global hub table helpers. Hub 0 is the process-wide DefaultNotifyHub().
+/// Single process-wide NotifyHub accessors.
 NotifyHub *DefaultNotifyHub() noexcept;
-NotifyHub *ResolveHubForHot(const ChannelHotHeader *hot) noexcept;
-NotifyHub *EnsureDomainNotifyHub(DomainContext *domain) noexcept;
-void ReleaseDomainNotifyHub(DomainContext *domain) noexcept;
-bool RegisterDynamicHub(NotifyHub *hub, uint32_t *out_hub_id) noexcept;
-void UnregisterDynamicHub(uint32_t hub_id) noexcept;
+NotifyHub *DefaultNotifyHubIfReady() noexcept;
+NotifyHub *EnsureDefaultNotifyHub() noexcept;
+void ResetDefaultNotifyHub() noexcept;
 
 /// Publish-side / ISR-safe notification hook operating on ChannelHotHeader.
 void NotifyHotHeader(ChannelHotHeader *hot) noexcept;

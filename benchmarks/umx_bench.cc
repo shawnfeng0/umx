@@ -54,7 +54,6 @@ void PrintRow(const char *label, const Percentiles &s, const char *budget) {
 void BenchIntraProcess(const char *label, const char *path,
                        const umx::TopicConfig &cfg) {
   umx::NodeOptions opts{};
-  opts.domain = "bench_inproc";
   umx::Node node(opts);
 
   const umx::Topic<SmallPod> kTopic(path, cfg);

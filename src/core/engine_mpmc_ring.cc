@@ -767,25 +767,6 @@ umx_err TryRecvMpmcVarView(SubscriberBase *sub, BytesView *out,
   return UMX_OK;
 }
 
-umx_err TryRecvMpmcVarCopy(SubscriberBase *sub, void *out, size_t buf_cap,
-                           uint32_t *out_len, SampleMeta *meta_out,
-                           bool latest_only) noexcept {
-  BytesView view;
-  const umx_err rc = TryRecvMpmcVarView(sub, &view, latest_only);
-  if (rc != UMX_OK) return rc;
-  if (view.size() > buf_cap) {
-    if (out_len) *out_len = view.size();
-    if (meta_out) *meta_out = view.meta();
-    return UMX_ERR_NO_MEM;
-  }
-  if (view.size() > 0u) {
-    ::memcpy(out, view.data(), view.size());
-  }
-  if (out_len) *out_len = view.size();
-  if (meta_out) *meta_out = view.meta();
-  return UMX_OK;
-}
-
 void ReleaseMpmcViewPin(ChannelBacking *b, void *pin) noexcept {
   reinterpret_cast<MpmcRingChannel *>(b)->mpmc_core.release_pin_batch(
       static_cast<PinSlot *>(pin));
@@ -817,7 +798,6 @@ extern "C" const struct umx_engine_ops_s umx_engine_mpmc_ring_ops = {
     &umx::detail::PublishMpmcVar,
     &umx::detail::TryRecvMpmcFixed,
     &umx::detail::TryRecvMpmcObject,
-    &umx::detail::TryRecvMpmcVarCopy,
     &umx::detail::TryRecvMpmcVarView,
     &umx::detail::ReleaseMpmcViewPin,
 };

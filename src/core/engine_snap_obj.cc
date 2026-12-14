@@ -407,5 +407,4 @@ extern "C" const struct umx_engine_ops_s umx_engine_snap_obj_ops = {
     &umx::detail::TryRecvSnapObj,
     nullptr,
     nullptr,
-    nullptr,
 };

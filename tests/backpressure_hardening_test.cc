@@ -20,11 +20,6 @@ struct KafkaMsg {
 };
 UMX_ASSERT_WIRE_POD(KafkaMsg, 8);
 
-std::string UniqueDomain(const char *tag) {
-  static std::atomic<uint32_t> counter{1};
-  return std::string("umx_bp_hard_") + tag + "_" +
-         std::to_string(counter.fetch_add(1u));
-}
 
 // ============================================================================
 // 1. PAL Hardening
@@ -65,8 +60,6 @@ TEST(UmxV02Step2Test, PalCondVarHugeDeadlineDoesNotOverflow) {
 
 TEST(UmxV02Step2Test, StreamSameTopicMixedBackpressureAndOverwrite) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueDomain("mixed_inline");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -130,8 +123,6 @@ TEST(UmxV02Step2Test, StreamSameTopicMixedBackpressureAndOverwrite) {
 
 TEST(UmxV02Step2Test, StreamBackpressureHandlerWithLossyDebugMonitor) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueDomain("stream_dbg");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
   const umx::TopicConfig cfg{4u, UMX_BACKPRESSURE};
@@ -185,8 +176,6 @@ TEST(UmxV02Step2Test, StreamBackpressureHandlerWithLossyDebugMonitor) {
 
 TEST(UmxV02Step2Test, BytesStreamSameTopicMixedBackpressureAndOverwrite) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueDomain("mixed_zc");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
   // 512B arena with 64B alignment -> 4 x 128B frames (64B header + 64B aligned payload)
@@ -246,8 +235,6 @@ TEST(UmxV02Step2Test, BytesStreamSameTopicMixedBackpressureAndOverwrite) {
 
 TEST(UmxV02Step2Test, QueueZeroSubscriberRetentionFixedAndBytes) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueDomain("queue_retain");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
   // --- Fixed-Size Topic<T> (UMX_LOSSLESS) ---
@@ -311,8 +298,6 @@ TEST(UmxV02Step2Test, QueueZeroSubscriberRetentionFixedAndBytes) {
 
 TEST(UmxV02Step2Test, InitialHistoryAllLatestAndNone) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueDomain("history_pos");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
   for (int m = 0; m < 2; ++m) {
@@ -367,8 +352,6 @@ TEST(UmxV02Step2Test, InitialHistoryAllLatestAndNone) {
 
 TEST(UmxV02Step2Test, StreamConsumerGroupsCompetingAndIndependentBroadcast) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueDomain("kafka_inline");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
   const umx::TopicConfig cfg{32u, UMX_BACKPRESSURE};
@@ -456,8 +439,6 @@ TEST(UmxV02Step2Test, StreamConsumerGroupsCompetingAndIndependentBroadcast) {
 
 TEST(UmxV02Step2Test, BytesStreamConsumerGroupCompetingWorkers) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueDomain("kafka_zc");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
 
   const umx::BytesTopicConfig cfg{16384u, UMX_BACKPRESSURE, 64u};

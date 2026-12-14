@@ -1,6 +1,6 @@
 /**
  * @file node.cc
- * Core UMX runtime: DomainContext, ProcessRegistry, generic EngineOps dispatch,
+ * Core UMX runtime: ProcessRegistry, generic EngineOps dispatch,
  * lazy NotifyRuntimeOps hook (zero Dispatcher/ZeroRing link dependency for polling).
  */
 
@@ -37,7 +37,11 @@ using namespace detail;
 
 struct ProcessRegistry {
   pal::Mutex mu{};
-  DomainContext *domains_head{nullptr};
+  uint32_t node_refcount{0u};
+  uint32_t live_backings{0u};
+  ChannelBacking *channels_head{nullptr};
+  DispatcherOptions dispatcher_opts{};
+  DispatcherMode dispatcher_mode{DispatcherMode::kLazy};
 };
 
 ProcessRegistry g_registry;
@@ -66,33 +70,14 @@ inline bool IsValidPublicFlags(uint32_t flags) noexcept {
   return flags == 0u || flags == UMX_BACKPRESSURE || flags == UMX_LOSSLESS;
 }
 
-inline void RetainDomainStorage(DomainContext *d) noexcept {
-  if (d) {
-    d->live_refcount.fetch_add(1u, std::memory_order_relaxed);
-  }
-}
-
-void ReleaseDomainStorage(DomainContext *d) noexcept {
-  if (!d) return;
-  if (d->live_refcount.fetch_sub(1u, std::memory_order_acq_rel) != 1u) {
-    return;
-  }
-  const NotifyRuntimeOps *nops =
-      g_notify_ops.load(std::memory_order_acquire);
-  if (nops && nops->release_domain_hub) {
-    nops->release_domain_hub(d);
-  }
-  pal::Delete(d);
-}
-
-void DestroyChannelBacking(ChannelBacking *b) noexcept {
+void DestroyChannelBacking(ChannelBacking *b,
+                           bool count_as_live = true) noexcept {
   if (!b) return;
   const NotifyRuntimeOps *nops =
       g_notify_ops.load(std::memory_order_acquire);
   if (nops && nops->unbind_hot) {
     nops->unbind_hot(&b->hot);
   }
-  DomainContext *dom = b->domain;
   const bool is_static = b->is_static();
   const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
   if (ops && ops->destroy) {
@@ -101,8 +86,19 @@ void DestroyChannelBacking(ChannelBacking *b) noexcept {
   if (!is_static) {
     pal::FreeAligned(b);
   }
-  if (dom) {
-    ReleaseDomainStorage(dom);
+  if (count_as_live) {
+    bool should_reset = false;
+    {
+      pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+      if (g_registry.live_backings > 0u &&
+          --g_registry.live_backings == 0u &&
+          g_registry.node_refcount == 0u) {
+        should_reset = true;
+      }
+    }
+    if (should_reset && nops && nops->reset_default_hub) {
+      nops->reset_default_hub();
+    }
   }
 }
 
@@ -151,7 +147,7 @@ bool BuildFullLayoutPlan(const RawChannelConfig &cfg, bool is_static,
   return true;
 }
 
-ChannelBacking *CreateEngineChannel(DomainContext *domain, const char *path,
+ChannelBacking *CreateEngineChannel(const char *path,
                                     const RawChannelConfig &cfg,
                                     void *static_buf, size_t static_bytes,
                                     umx_err *out_err) noexcept {
@@ -226,17 +222,12 @@ ChannelBacking *CreateEngineChannel(DomainContext *domain, const char *path,
   b->encoding = static_cast<uint8_t>(cfg.encoding);
   b->backing_flags = bflags;
   b->meta = meta_ptr;
-  b->domain = domain;
-  RetainDomainStorage(domain);
   b->next = nullptr;
-  b->hot.notify_topic_id.store(
-      ChannelHotHeader::PackNotifyId(
-          domain ? domain->hub_id.load(std::memory_order_acquire) : 0u, 0u),
-      std::memory_order_release);
+  b->hot.notify_topic_id.store(0u, std::memory_order_release);
 
   if (cfg.init_fn != nullptr && cfg.engine_ops->seed_init != nullptr) {
     if (!cfg.engine_ops->seed_init(b, cfg.init_fn, cfg)) {
-      DestroyChannelBacking(b);
+      DestroyChannelBacking(b, /*count_as_live=*/false);
       if (out_err) *out_err = UMX_ERR_NO_MEM;
       return nullptr;
     }
@@ -276,9 +267,8 @@ umx_err CheckContractCompat(const ChannelBacking *b,
   return UMX_OK;
 }
 
-ChannelBacking *FindChannelLocked(DomainContext *d,
-                                  const char *path) noexcept {
-  for (ChannelBacking *b = d->channels_head; b != nullptr; b = b->next) {
+ChannelBacking *FindChannelLocked(const char *path) noexcept {
+  for (ChannelBacking *b = g_registry.channels_head; b != nullptr; b = b->next) {
     if (b->meta && b->meta->name && ::strcmp(b->meta->name, path) == 0) {
       return b;
     }
@@ -286,15 +276,14 @@ ChannelBacking *FindChannelLocked(DomainContext *d,
   return nullptr;
 }
 
-umx_err EnsureChannelRetained(DomainContext *d, const char *path,
-                              const RawChannelConfig &cfg,
+umx_err EnsureChannelRetained(const char *path, const RawChannelConfig &cfg,
                               ChannelBacking **out_b) noexcept {
   const umx_err vrc = ValidateRawConfig(path, cfg);
   if (vrc != UMX_OK) return vrc;
 
   {
     pal::LockGuard<pal::Mutex> lk(g_registry.mu);
-    if (ChannelBacking *ex = FindChannelLocked(d, path)) {
+    if (ChannelBacking *ex = FindChannelLocked(path)) {
       const umx_err crc = CheckContractCompat(ex, cfg);
       if (crc != UMX_OK) return crc;
       RetainBacking(ex);
@@ -304,13 +293,13 @@ umx_err EnsureChannelRetained(DomainContext *d, const char *path,
   }
 
   umx_err crc = UMX_OK;
-  ChannelBacking *cand = CreateEngineChannel(d, path, cfg, nullptr, 0u, &crc);
+  ChannelBacking *cand = CreateEngineChannel(path, cfg, nullptr, 0u, &crc);
   if (!cand) return crc;
 
   ChannelBacking *winner = nullptr;
   {
     pal::LockGuard<pal::Mutex> lk(g_registry.mu);
-    if (ChannelBacking *ex = FindChannelLocked(d, path)) {
+    if (ChannelBacking *ex = FindChannelLocked(path)) {
       const umx_err krc = CheckContractCompat(ex, cfg);
       if (krc != UMX_OK) {
         winner = nullptr;
@@ -320,86 +309,54 @@ umx_err EnsureChannelRetained(DomainContext *d, const char *path,
         winner = ex;
       }
     } else {
-      cand->next = d->channels_head;
-      d->channels_head = cand;
-      RetainBacking(cand);  // 1 ref for domain list, 1 ref for caller
+      cand->next = g_registry.channels_head;
+      g_registry.channels_head = cand;
+      ++g_registry.live_backings;
+      RetainBacking(cand);  // 1 ref for registry list, 1 ref for caller
       winner = cand;
       cand = nullptr;
     }
   }
 
   if (cand) {
-    DestroyChannelBacking(cand);
+    DestroyChannelBacking(cand, /*count_as_live=*/false);
   }
   if (!winner) return crc;
   *out_b = winner;
   return UMX_OK;
 }
 
-DomainContext *AcquireDomain(const NodeOptions &opts,
-                             umx_err *out_err) noexcept {
-  const char *dname = (opts.domain && opts.domain[0] != '\0')
-                          ? opts.domain
-                          : kDefaultDomainName;
-  if (!ValidateDomainName(dname)) {
-    if (out_err) *out_err = UMX_ERR_INVALID;
-    return nullptr;
-  }
+bool AcquireNodeRef(const NodeOptions &opts, DispatcherMode *out_effective_mode,
+                    umx_err *out_err) noexcept {
   if (opts.dispatcher_mode != DispatcherMode::kLazy &&
       opts.dispatcher_mode != DispatcherMode::kExplicitOnly &&
       opts.dispatcher_mode != DispatcherMode::kExternal) {
     if (out_err) *out_err = UMX_ERR_INVALID;
-    return nullptr;
+    return false;
   }
 
   pal::LockGuard<pal::Mutex> lk(g_registry.mu);
-  for (DomainContext *d = g_registry.domains_head; d != nullptr; d = d->next) {
-    if (::strcmp(d->name, dname) == 0) {
-      d->node_refcount.fetch_add(1u, std::memory_order_relaxed);
-      if (out_err) *out_err = UMX_OK;
-      return d;
-    }
+  if (g_registry.node_refcount == 0u) {
+    g_registry.dispatcher_opts = opts.dispatcher;
+    g_registry.dispatcher_mode = opts.dispatcher_mode;
   }
-
-  auto *d = pal::New<DomainContext>();
-  if (!d) {
-    if (out_err) *out_err = UMX_ERR_NO_MEM;
-    return nullptr;
-  }
-  const size_t dlen = ::strlen(dname);
-  ::memcpy(d->name, dname, dlen + 1u);
-  d->dispatcher_opts = opts.dispatcher;
-  d->dispatcher_mode = opts.dispatcher_mode;
-  d->is_default_domain = (::strcmp(dname, kDefaultDomainName) == 0);
-  d->notify_hub.store(nullptr, std::memory_order_relaxed);
-  d->hub_id.store(0u, std::memory_order_relaxed);
-  d->owns_hub = false;
-
-  d->next = g_registry.domains_head;
-  g_registry.domains_head = d;
+  ++g_registry.node_refcount;
+  if (out_effective_mode) *out_effective_mode = g_registry.dispatcher_mode;
   if (out_err) *out_err = UMX_OK;
-  return d;
+  return true;
 }
 
-void ReleaseDomain(DomainContext *d) noexcept {
-  if (!d) return;
+void ReleaseNodeRef() noexcept {
   ChannelBacking *channels_to_release = nullptr;
+  bool should_reset = false;
   {
     pal::LockGuard<pal::Mutex> lk(g_registry.mu);
-    if (d->node_refcount.fetch_sub(1u, std::memory_order_acq_rel) != 1u) {
+    if (g_registry.node_refcount == 0u || --g_registry.node_refcount != 0u) {
       return;
     }
-    DomainContext **pp = &g_registry.domains_head;
-    while (*pp != nullptr) {
-      if (*pp == d) {
-        *pp = d->next;
-        d->next = nullptr;
-        break;
-      }
-      pp = &((*pp)->next);
-    }
-    channels_to_release = d->channels_head;
-    d->channels_head = nullptr;
+    channels_to_release = g_registry.channels_head;
+    g_registry.channels_head = nullptr;
+    should_reset = (g_registry.live_backings == 0u);
   }
 
   ChannelBacking *cur = channels_to_release;
@@ -410,7 +367,13 @@ void ReleaseDomain(DomainContext *d) noexcept {
     cur = nxt;
   }
 
-  ReleaseDomainStorage(d);
+  if (should_reset) {
+    const NotifyRuntimeOps *nops =
+        g_notify_ops.load(std::memory_order_acquire);
+    if (nops && nops->reset_default_hub) {
+      nops->reset_default_hub();
+    }
+  }
 }
 
 TopicInfo MakeTopicInfo(const ChannelBacking *b) noexcept {
@@ -439,6 +402,21 @@ namespace detail {
 // ============================================================================
 
 pal::Mutex &RegistryMutex() noexcept { return g_registry.mu; }
+
+void GetDispatcherConfig(DispatcherOptions *out_opts,
+                         DispatcherMode *out_mode) noexcept {
+  if (out_opts) *out_opts = g_registry.dispatcher_opts;
+  if (out_mode) *out_mode = g_registry.dispatcher_mode;
+}
+
+void ResetDefaultNodeForTest() noexcept {
+  uint32_t st = g_default_node.state.load(std::memory_order_acquire);
+  if (st == 2u && g_default_node.state.compare_exchange_strong(
+                      st, 0u, std::memory_order_acq_rel,
+                      std::memory_order_acquire)) {
+    reinterpret_cast<Node *>(g_default_node.buf)->~Node();
+  }
+}
 
 void RetainBacking(ChannelBacking *b) noexcept {
   if (b) {
@@ -712,10 +690,6 @@ TopicInfo PublisherBase::Info() const noexcept {
   return MakeTopicInfo(backing_);
 }
 
-PayloadKind PublisherBase::payload_kind() const noexcept {
-  return backing_ ? backing_->payload_kind() : PayloadKind::kFixed;
-}
-
 umx_err PublisherBase::LoanFixed(LoanBase *out) noexcept {
   if (!out) return UMX_ERR_INVALID;
   out->Discard();
@@ -829,10 +803,6 @@ TopicInfo SubscriberBase::Info() const noexcept {
   return MakeTopicInfo(backing_);
 }
 
-PayloadKind SubscriberBase::payload_kind() const noexcept {
-  return backing_ ? backing_->payload_kind() : PayloadKind::kFixed;
-}
-
 bool SubscriberBase::HasData() const noexcept {
   if (!valid()) return false;
   const EngineOps *ops = GetRegisteredEngineOps(backing_->engine_kind);
@@ -915,21 +885,6 @@ struct SubOps {
     if (!ops || !ops->try_recv_var_view) return UMX_ERR_UNSUPPORTED;
     return ops->try_recv_var_view(self, out, latest_only);
   }
-
-  static umx_err TryRecvVarCopy(SubscriberBase *self, void *out, size_t buf_cap,
-                                uint32_t *out_len, SampleMeta *meta_out,
-                                bool latest_only) noexcept {
-    if (!self->valid()) {
-      return self->error() != UMX_OK ? self->error() : UMX_ERR_INVALID;
-    }
-    ChannelBacking *b = self->backing_;
-    if (b->payload_kind() != PayloadKind::kBytes) return UMX_ERR_UNSUPPORTED;
-    if (buf_cap > 0u && !out) return UMX_ERR_INVALID;
-    const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
-    if (!ops || !ops->try_recv_var_copy) return UMX_ERR_UNSUPPORTED;
-    return ops->try_recv_var_copy(self, out, buf_cap, out_len, meta_out,
-                                  latest_only);
-  }
 };
 
 umx_err SubscriberBase::TryRecvFixed(void *out, size_t size,
@@ -965,18 +920,6 @@ umx_err SubscriberBase::TryRecvLatestVarView(BytesView *out) noexcept {
   return SubOps::TryRecvVarView(this, out, true);
 }
 
-umx_err SubscriberBase::TryRecvVarCopy(void *out, size_t buf_cap,
-                                       uint32_t *out_len,
-                                       SampleMeta *meta_out) noexcept {
-  return SubOps::TryRecvVarCopy(this, out, buf_cap, out_len, meta_out, false);
-}
-
-umx_err SubscriberBase::TryRecvLatestVarCopy(void *out, size_t buf_cap,
-                                             uint32_t *out_len,
-                                             SampleMeta *meta_out) noexcept {
-  return SubOps::TryRecvVarCopy(this, out, buf_cap, out_len, meta_out, true);
-}
-
 }  // namespace detail
 
 // ============================================================================
@@ -985,41 +928,38 @@ umx_err SubscriberBase::TryRecvLatestVarCopy(void *out, size_t buf_cap,
 
 Node::Node(const NodeOptions &opts) noexcept {
   umx_err rc = UMX_OK;
-  domain_ = AcquireDomain(opts, &rc);
+  DispatcherMode eff_mode = opts.dispatcher_mode;
+  open_ = AcquireNodeRef(opts, &eff_mode, &rc);
   err_ = rc;
-  dispatcher_mode_ = domain_ ? domain_->dispatcher_mode : opts.dispatcher_mode;
+  dispatcher_mode_ = eff_mode;
 }
 
 Node::~Node() noexcept { Close(); }
 
 Node::Node(Node &&other) noexcept
-    : domain_(other.domain_),
+    : open_(other.open_),
       dispatcher_mode_(other.dispatcher_mode_),
       err_(other.err_) {
-  other.domain_ = nullptr;
+  other.open_ = false;
   other.err_ = UMX_ERR_INVALID;
 }
 
 Node &Node::operator=(Node &&other) noexcept {
   if (this != &other) {
     Close();
-    domain_ = other.domain_;
+    open_ = other.open_;
     dispatcher_mode_ = other.dispatcher_mode_;
     err_ = other.err_;
-    other.domain_ = nullptr;
+    other.open_ = false;
     other.err_ = UMX_ERR_INVALID;
   }
   return *this;
 }
 
-const char *Node::domain() const noexcept {
-  return domain_ ? domain_->name : "";
-}
-
 void Node::Close() noexcept {
-  if (domain_) {
-    ReleaseDomain(domain_);
-    domain_ = nullptr;
+  if (open_) {
+    ReleaseNodeRef();
+    open_ = false;
   }
   err_ = UMX_ERR_INVALID;
 }
@@ -1033,7 +973,7 @@ umx_err Node::OpenPublisherRaw(const char *path, const RawChannelConfig &cfg,
     return out->err_;
   }
   ChannelBacking *b = nullptr;
-  const umx_err rc = EnsureChannelRetained(domain_, path, cfg, &b);
+  const umx_err rc = EnsureChannelRetained(path, cfg, &b);
   if (rc != UMX_OK) {
     out->err_ = rc;
     return rc;
@@ -1082,41 +1022,10 @@ umx_err Node::OpenSubscriberRaw(const char *path, const RawChannelConfig &cfg,
     return nrc;
   }
   ChannelBacking *b = nullptr;
-  const umx_err rc = EnsureChannelRetained(domain_, path, cfg, &b);
+  const umx_err rc = EnsureChannelRetained(path, cfg, &b);
   if (rc != UMX_OK) {
     out->SetError(rc);
     return rc;
-  }
-  const umx_err arc = AttachSubscriberToBacking(b, opts, out);
-  if (arc != UMX_OK) {
-    out->SetError(arc);
-  }
-  return arc;
-}
-
-umx_err Node::OpenDynamicSubscriberRaw(const char *path,
-                                       const SubscribeOptions &opts,
-                                       SubscriberBase *out) noexcept {
-  if (!out) return UMX_ERR_INVALID;
-  out->Close();
-  if (!valid()) {
-    const umx_err nrc = err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-    out->SetError(nrc);
-    return nrc;
-  }
-  if (!path || !ValidateTopicName(path)) {
-    out->SetError(UMX_ERR_INVALID);
-    return UMX_ERR_INVALID;
-  }
-  ChannelBacking *b = nullptr;
-  {
-    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
-    b = FindChannelLocked(domain_, path);
-    if (!b) {
-      out->SetError(UMX_ERR_NOT_FOUND);
-      return UMX_ERR_NOT_FOUND;
-    }
-    detail::RetainBacking(b);
   }
   const umx_err arc = AttachSubscriberToBacking(b, opts, out);
   if (arc != UMX_OK) {
@@ -1132,7 +1041,7 @@ umx_err Node::GetTopicRaw(const char *path, const RawChannelConfig &cfg,
   if (cfg.payload_kind == PayloadKind::kBytes) return UMX_ERR_UNSUPPORTED;
 
   ChannelBacking *b = nullptr;
-  const umx_err rc = EnsureChannelRetained(domain_, path, cfg, &b);
+  const umx_err rc = EnsureChannelRetained(path, cfg, &b);
   if (rc != UMX_OK) return rc;
 
   if (b->public_flags() == UMX_LOSSLESS) {
@@ -1145,69 +1054,6 @@ umx_err Node::GetTopicRaw(const char *path, const RawChannelConfig &cfg,
       (ops && ops->get_topic) ? ops->get_topic(b, out_buf) : UMX_ERR_UNSUPPORTED;
   detail::ReleaseBacking(b);
   return grc;
-}
-
-umx_err Node::ListTopics(const char *prefix, TopicListCallback cb,
-                         void *user_ctx) const noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  if (!cb) return UMX_ERR_INVALID;
-
-  const char *pfx = (prefix && prefix[0] != '\0') ? prefix : "/";
-  if (::strcmp(pfx, "/") != 0 && !ValidateTopicName(pfx)) {
-    return UMX_ERR_INVALID;
-  }
-  const size_t plen = ::strlen(pfx);
-  const bool match_all = (plen == 1u && pfx[0] == '/');
-
-  constexpr size_t kStackSnap = 32u;
-  ChannelBacking *stack_list[kStackSnap]{};
-  size_t cap = kStackSnap;
-  size_t count = 0u;
-  ChannelBacking **list = stack_list;
-  bool heap_list = false;
-
-  {
-    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
-    for (ChannelBacking *b = domain_->channels_head; b != nullptr;
-         b = b->next) {
-      if (!b->meta || !b->meta->name) continue;
-      const char *name = b->meta->name;
-      if (!match_all) {
-        if (::strncmp(name, pfx, plen) != 0) continue;
-        if (name[plen] != '\0' && name[plen] != '/') continue;
-      }
-      if (count == cap) {
-        const size_t new_cap = cap * 2u;
-        auto *grown = static_cast<ChannelBacking **>(
-            pal::Alloc(new_cap * sizeof(ChannelBacking *)));
-        if (!grown) {
-          for (size_t i = 0u; i < count; ++i) detail::ReleaseBacking(list[i]);
-          if (heap_list) pal::Free(list);
-          return UMX_ERR_NO_MEM;
-        }
-        ::memcpy(grown, list, count * sizeof(ChannelBacking *));
-        if (heap_list) pal::Free(list);
-        list = grown;
-        cap = new_cap;
-        heap_list = true;
-      }
-      detail::RetainBacking(b);
-      list[count++] = b;
-    }
-  }
-
-  for (size_t i = 0u; i < count; ++i) {
-    const TopicInfo info = MakeTopicInfo(list[i]);
-    const bool keep_going = cb(&info, user_ctx);
-    if (!keep_going) {
-      for (size_t j = i; j < count; ++j) detail::ReleaseBacking(list[j]);
-      if (heap_list) pal::Free(list);
-      return UMX_OK;
-    }
-    detail::ReleaseBacking(list[i]);
-  }
-  if (heap_list) pal::Free(list);
-  return UMX_OK;
 }
 
 size_t Node::RequiredStaticBytesRaw(const RawChannelConfig &cfg,
@@ -1253,28 +1099,29 @@ umx_err Node::RegisterStaticRaw(const char *path, const RawChannelConfig &cfg,
 
   {
     pal::LockGuard<pal::Mutex> lk(g_registry.mu);
-    if (FindChannelLocked(domain_, path) != nullptr) {
+    if (FindChannelLocked(path) != nullptr) {
       return UMX_ERR_EXIST;
     }
   }
 
   umx_err crc = UMX_OK;
-  ChannelBacking *cand = CreateEngineChannel(domain_, path, cfg, static_buf,
-                                             static_bytes, &crc);
+  ChannelBacking *cand =
+      CreateEngineChannel(path, cfg, static_buf, static_bytes, &crc);
   if (!cand) return crc;
 
   bool existed = false;
   {
     pal::LockGuard<pal::Mutex> lk(g_registry.mu);
-    if (FindChannelLocked(domain_, path) != nullptr) {
+    if (FindChannelLocked(path) != nullptr) {
       existed = true;
     } else {
-      cand->next = domain_->channels_head;
-      domain_->channels_head = cand;
+      cand->next = g_registry.channels_head;
+      g_registry.channels_head = cand;
+      ++g_registry.live_backings;
     }
   }
   if (existed) {
-    DestroyChannelBacking(cand);
+    DestroyChannelBacking(cand, /*count_as_live=*/false);
     return UMX_ERR_EXIST;
   }
   return UMX_OK;

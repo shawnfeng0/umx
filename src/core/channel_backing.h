@@ -31,7 +31,6 @@ namespace umx {
 namespace detail {
 
 struct ChannelBacking;
-struct DomainContext;
 class NotifyHub;
 
 enum class EngineKind : uint8_t {
@@ -60,7 +59,6 @@ struct ChannelBacking {
   uint8_t backing_flags{0u};
   uint8_t reserved{0u};
   const umx_topic_meta_t *meta{nullptr};
-  DomainContext *domain{nullptr};
   ChannelBacking *next{nullptr};
   ChannelHotHeader hot{};
 
@@ -81,22 +79,8 @@ struct ChannelBacking {
 
 static_assert(!std::is_polymorphic<ChannelBacking>::value,
               "ChannelBacking must have zero vptr overhead");
-static_assert(sizeof(ChannelBacking) == (sizeof(void *) == 4u ? 36u : 48u),
-              "ChannelBacking must be 36 B (M3) / 48 B (x86-64)");
-
-struct DomainContext {
-  char name[kMaxDomainLength + 1u]{};
-  std::atomic<uint32_t> node_refcount{1u};
-  std::atomic<uint32_t> live_refcount{1u};
-  ChannelBacking *channels_head{nullptr};
-  std::atomic<NotifyHub *> notify_hub{nullptr};
-  std::atomic<uint32_t> hub_id{0u};
-  DispatcherOptions dispatcher_opts{};
-  DispatcherMode dispatcher_mode{DispatcherMode::kLazy};
-  bool is_default_domain{false};
-  bool owns_hub{false};
-  DomainContext *next{nullptr};
-};
+static_assert(sizeof(ChannelBacking) == (sizeof(void *) == 4u ? 32u : 40u),
+              "ChannelBacking must be 32 B (M3) / 40 B (x86-64)");
 
 struct EngineLayoutInfo {
   size_t block_align{8u};
@@ -114,7 +98,7 @@ struct EngineLayoutInfo {
 struct NotifyRuntimeOps {
   void (*notify_hot)(ChannelHotHeader *hot) noexcept;
   void (*unbind_hot)(ChannelHotHeader *hot) noexcept;
-  void (*release_domain_hub)(DomainContext *dom) noexcept;
+  void (*reset_default_hub)() noexcept;
 };
 
 extern std::atomic<const NotifyRuntimeOps *> g_notify_ops;
@@ -245,9 +229,6 @@ struct EngineAccess {
   }
 
   // Node helpers (used by dispatcher.cc)
-  static DomainContext *NodeDomain(const Node &n) noexcept {
-    return n.domain_;
-  }
   static bool NodeValid(const Node &n) noexcept { return n.valid(); }
   static umx_err NodeError(const Node &n) noexcept { return n.error(); }
 };
@@ -278,6 +259,8 @@ inline bool IsPow2In(uint32_t v, uint32_t lo, uint32_t hi) noexcept {
 
 // Shared runtime primitives implemented in node.cc
 pal::Mutex &RegistryMutex() noexcept;
+void GetDispatcherConfig(DispatcherOptions *out_opts,
+                         DispatcherMode *out_mode) noexcept;
 void RetainBacking(ChannelBacking *b) noexcept;
 void ReleaseBacking(ChannelBacking *b) noexcept;
 void RegisterEngineOps(const struct umx_engine_ops_s *ops) noexcept;
@@ -351,10 +334,6 @@ struct umx_engine_ops_s {
   umx_err (*try_recv_object)(umx::detail::SubscriberBase *sub, void *dst,
                              umx::SampleMeta *meta_out, bool latest_only,
                              bool construct) noexcept;
-  umx_err (*try_recv_var_copy)(umx::detail::SubscriberBase *sub, void *out,
-                               size_t buf_cap, uint32_t *out_len,
-                               umx::SampleMeta *meta_out,
-                               bool latest_only) noexcept;
   umx_err (*try_recv_var_view)(umx::detail::SubscriberBase *sub,
                                umx::BytesView *out, bool latest_only) noexcept;
   void (*release_view_pin)(umx::detail::ChannelBacking *b, void *pin) noexcept;

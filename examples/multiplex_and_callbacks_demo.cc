@@ -5,7 +5,7 @@
  *   1. WaitAny single-thread multi-topic waiting
  *   2. WakerRegistration + MakeCallbackWaker (lazy dispatcher thread startup)
  *   3. Direct OS event-loop integration (Linux eventfd + poll, 0 dispatcher thread)
- *   4. EventLoop (OnData, OnDataWithDeadline, AddPeriodic) & AsyncDispatcher
+ *   4. EventLoop (OnData, OnDataWithDeadline, AddPeriodic; sync & cross-thread)
  *   5. umx_wq::WorkQueue + TypedSubWorkItem zero-heap worker dispatch
  */
 
@@ -111,7 +111,6 @@ void OnWorkItemSample(const ImuSample &msg, const umx::SampleMeta & /*meta*/,
 
 int DemoWaitAny() noexcept {
   umx::NodeOptions opts{};
-  opts.domain = "demo_wait_any";
   umx::Node node(opts);
   DEMO_CHECK(node.valid());
 
@@ -150,7 +149,6 @@ int DemoWaitAny() noexcept {
 
 int DemoCallbackWakerLazy() noexcept {
   umx::NodeOptions opts{};
-  opts.domain = "demo_waker_cb";
   umx::Node node(opts);
   DEMO_CHECK(node.valid());
   DEMO_CHECK(!node.dispatcher_running());
@@ -180,7 +178,6 @@ int DemoCallbackWakerLazy() noexcept {
 int DemoExternalOsPoll() noexcept {
 #if defined(__linux__)
   umx::NodeOptions opts{};
-  opts.domain = "demo_ext_poll";
   umx::Node node_ext(opts);
   DEMO_CHECK(node_ext.valid());
   DEMO_CHECK(!node_ext.dispatcher_running());
@@ -217,7 +214,6 @@ int DemoExternalOsPoll() noexcept {
   std::printf("[3/5] Direct umx_waker_eventfd + poll (0 dispatcher thread) ok\n");
 #else
   umx::NodeOptions opts{};
-  opts.domain = "demo_ext_poll";
   opts.dispatcher_mode = umx::DispatcherMode::kExternal;
   umx::Node node_ext(opts);
   DEMO_CHECK(node_ext.valid());
@@ -258,9 +254,8 @@ int DemoExternalOsPoll() noexcept {
   return 0;
 }
 
-int DemoEventLoopAndAsyncDispatcher() noexcept {
+int DemoEventLoop() noexcept {
   umx::NodeOptions opts{};
-  opts.domain = "demo_event_loop";
   umx::Node node(opts);
   DEMO_CHECK(node.valid());
 
@@ -306,10 +301,10 @@ int DemoEventLoopAndAsyncDispatcher() noexcept {
   DEMO_CHECK(loop.Remove(h_batt));
   DEMO_CHECK(loop.Remove(h_tick));
 
-  umx::AsyncDispatcher disp;
-  DEMO_CHECK(disp.Start() == UMX_OK);
+  umx::EventLoop bg_loop;
+  std::thread bg_th([&]() { (void)bg_loop.Run(); });
   std::atomic<uint32_t> async_hits{0u};
-  auto h_async = disp.OnData(sub_imu, [&](const ImuSample &msg) {
+  auto h_async = bg_loop.OnData(sub_imu, [&](const ImuSample &msg) {
     if (msg.seq == 200u) {
       async_hits.fetch_add(1u, std::memory_order_acq_rel);
     }
@@ -319,16 +314,16 @@ int DemoEventLoopAndAsyncDispatcher() noexcept {
   DEMO_CHECK(WaitUntil([&]() {
     return async_hits.load(std::memory_order_acquire) == 1u;
   }));
-  DEMO_CHECK(disp.Remove(h_async));
-  disp.Stop();
+  DEMO_CHECK(bg_loop.Remove(h_async));
+  bg_loop.Stop();
+  bg_th.join();
 
-  std::printf("[4/5] EventLoop (data/deadline/periodic) + AsyncDispatcher ok\n");
+  std::printf("[4/5] EventLoop (sync & cross-thread) ok\n");
   return 0;
 }
 
 int DemoWorkQueueSubItem() noexcept {
   umx::NodeOptions opts{};
-  opts.domain = "demo_wq";
   umx::Node node(opts);
   DEMO_CHECK(node.valid());
 
@@ -366,7 +361,7 @@ int main() {
   if (DemoWaitAny() != 0) return 1;
   if (DemoCallbackWakerLazy() != 0) return 1;
   if (DemoExternalOsPoll() != 0) return 1;
-  if (DemoEventLoopAndAsyncDispatcher() != 0) return 1;
+  if (DemoEventLoop() != 0) return 1;
   if (DemoWorkQueueSubItem() != 0) return 1;
   std::printf("multiplex_and_callbacks_demo: ALL 5 PATTERNS PASSED\n");
   return 0;

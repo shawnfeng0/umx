@@ -26,7 +26,6 @@ UMX_DEFINE_BYTES_TOPIC(frame_bus, 4096u);
 int main(void) {
   umx_node_options_t nopts;
   umx_node_options_default(&nopts);
-  nopts.domain = "example_c11";
 
   umx_node_t *node = NULL;
   if (umx_node_create(&nopts, &node) != UMX_OK) {

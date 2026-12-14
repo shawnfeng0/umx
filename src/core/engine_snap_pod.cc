@@ -313,5 +313,4 @@ extern "C" const struct umx_engine_ops_s umx_engine_snap_pod_ops = {
     nullptr,
     nullptr,
     nullptr,
-    nullptr,
 };

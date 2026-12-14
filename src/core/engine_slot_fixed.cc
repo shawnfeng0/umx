@@ -133,5 +133,4 @@ extern "C" const struct umx_engine_ops_s umx_engine_slot_fixed_ops = {
     nullptr,
     nullptr,
     nullptr,
-    nullptr,
 };

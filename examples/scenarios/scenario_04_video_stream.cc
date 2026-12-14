@@ -17,7 +17,6 @@
 
 int main() {
   umx::NodeOptions opts{};
-  opts.domain = "example_scen04_video";
   umx::Node node(opts);
   if (!node) return 1;
 

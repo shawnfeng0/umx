@@ -35,14 +35,6 @@
 
 namespace {
 
-std::string UniqueScenarioDomain(const char *tag) {
-  static std::atomic<uint32_t> counter{0};
-  char buf[96];
-  const unsigned pid = 1u;
-  std::snprintf(buf, sizeof(buf), "umx_scen_%s_%u_%u", tag, pid,
-                static_cast<unsigned>(counter.fetch_add(1u)));
-  return std::string(buf);
-}
 
 // ============================================================================
 // Scenario 1 (REQ-SCENARIO-01): In-Process Log Collection
@@ -59,9 +51,7 @@ struct LogRecord {
 UMX_ASSERT_WIRE_POD(LogRecord, 92);
 
 TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
-  const std::string dom = UniqueScenarioDomain("log");
   umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -251,9 +241,7 @@ struct ImuSample {
 UMX_ASSERT_WIRE_POD(ImuSample, 16);
 
 TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
-  const std::string dom = UniqueScenarioDomain("mixed");
   umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -405,9 +393,7 @@ static uint32_t ComputeAudioChecksum(uint32_t frame_id, const int16_t *pcm,
 }
 
 TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
-  const std::string dom = UniqueScenarioDomain("mic5");
   umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -654,9 +640,7 @@ static uint32_t SimpleVideoHash(const uint8_t *p, uint32_t len) {
 }
 
 TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkAndResync) {
-  const std::string dom = UniqueScenarioDomain("video");
   umx::NodeOptions nopts{};
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 

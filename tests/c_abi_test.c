@@ -59,24 +59,6 @@ UMX_DEFINE_BYTES_TOPIC(c_macro_bytes, 2048);
 UMX_DEFINE_BYTES_TOPIC(c_macro_bytes_bp, 2048, UMX_BACKPRESSURE);
 
 typedef struct {
-  int count;
-  bool saw_vel;
-  bool saw_frame;
-} list_ctx_t;
-
-static bool on_topic(const umx_topic_info_t *info, void *raw_ctx) {
-  list_ctx_t *ctx = (list_ctx_t *)raw_ctx;
-  ctx->count++;
-  if (strcmp(info->topic, "/c_test/vel") == 0) {
-    ctx->saw_vel = (info->payload_kind == UMX_PAYLOAD_FIXED &&
-                    info->payload_size == sizeof(c_vel_t));
-  } else if (strcmp(info->topic, "/c_test/frame") == 0) {
-    ctx->saw_frame = (info->payload_kind == UMX_PAYLOAD_BYTES);
-  }
-  return true;
-}
-
-typedef struct {
   umx_topic_sub_t *sub;
   uint32_t last_seq;
   uint32_t hits;
@@ -122,30 +104,13 @@ int main(void) {
   /* 2. Node creation */
   umx_node_options_t nopts;
   umx_node_options_default(&nopts);
-  nopts.domain = "c11_abi_test_dom";
 
   umx_node_t *node = NULL;
   C_CHECK(umx_node_create(&nopts, &node) == UMX_OK);
   C_CHECK(node != NULL);
-  C_CHECK(strcmp(umx_node_domain(node), "c11_abi_test_dom") == 0);
 
   /* 2b. Unified macros, lazy UMX_INIT (0 spurious wakeup), and umx_topic_get */
   {
-    uint32_t def_snap = 0u;
-    C_CHECK(umx_topic_get(NULL, UMX_ID(c_stat_snap), &def_snap,
-                          sizeof(def_snap)) == UMX_ERR_EMPTY);
-
-    umx_topic_pub_t *def_pub = NULL;
-    C_CHECK(umx_topic_pub_create(NULL, UMX_ID(c_stat_snap), &def_pub) == UMX_OK);
-    const uint32_t val_555 = 555u;
-    C_CHECK(umx_topic_pub_publish(def_pub, &val_555, sizeof(val_555)) ==
-            UMX_OK);
-    C_CHECK(umx_topic_get(NULL, UMX_ID(c_stat_snap), &def_snap,
-                          sizeof(def_snap)) == UMX_OK);
-    C_CHECK(def_snap == 555u);
-    umx_topic_pub_destroy(def_pub);
-
-    /* Explicit node domain is isolated from default node */
     uint32_t iso_snap = 0u;
     C_CHECK(umx_topic_get(node, UMX_ID(c_stat_snap), &iso_snap,
                           sizeof(iso_snap)) == UMX_ERR_EMPTY);
@@ -194,23 +159,23 @@ int main(void) {
     C_CHECK(ctrl_out.seq_id == 9u && ctrl_out.vy == 2.5f);
 
     /* 2-arg Bytes macro defaults to 8 B alignment; 3-arg enables UMX_BACKPRESSURE */
+    C_CHECK(UMX_ID(c_macro_bytes)->payload_align == 8u);
     umx_bytes_pub_t *mb2_pub = NULL;
+    umx_bytes_sub_t *mb2_sub = NULL;
     C_CHECK(umx_bytes_pub_create(node, UMX_ID(c_macro_bytes), &mb2_pub) ==
+            UMX_OK);
+    C_CHECK(umx_bytes_sub_create(node, UMX_ID(c_macro_bytes), NULL, &mb2_sub) ==
             UMX_OK);
     const char mb2_msg[] = "macro_2arg";
     C_CHECK(umx_bytes_pub_publish(mb2_pub, mb2_msg, (uint32_t)sizeof(mb2_msg)) ==
             UMX_OK);
-    umx_raw_sub_t *mb2_raw = NULL;
-    C_CHECK(umx_raw_sub_open(node, "/c_macro_bytes", NULL, &mb2_raw) == UMX_OK);
-    umx_topic_info_t mb2_info;
-    umx_raw_sub_info(mb2_raw, &mb2_info);
-    C_CHECK(mb2_info.payload_kind == UMX_PAYLOAD_BYTES);
-    C_CHECK(mb2_info.payload_align == 8u);
-    char mb2_buf[32];
-    C_CHECK(umx_raw_sub_try_recv(mb2_raw, mb2_buf, (uint32_t)sizeof(mb2_buf),
-                                 NULL) == UMX_OK);
-    C_CHECK(strcmp(mb2_buf, "macro_2arg") == 0);
-    umx_raw_sub_destroy(mb2_raw);
+    umx_sample_view_t *mb2_view = NULL;
+    C_CHECK(umx_bytes_sub_try_recv(mb2_sub, &mb2_view) == UMX_OK);
+    C_CHECK(umx_sample_view_size(mb2_view) == (uint32_t)sizeof(mb2_msg));
+    C_CHECK(strcmp((const char *)umx_sample_view_data(mb2_view), "macro_2arg") ==
+            0);
+    umx_sample_view_release(mb2_view);
+    umx_bytes_sub_destroy(mb2_sub);
     umx_bytes_pub_destroy(mb2_pub);
 
     umx_bytes_pub_t *mb3_pub = NULL;
@@ -338,35 +303,7 @@ int main(void) {
   umx_sample_view_release(view);
   C_CHECK(umx_bytes_sub_dropped_count(bsub) == 1u);
 
-  /* 5. Type-erased Raw Subscriber auto-detects both channels */
-  umx_raw_sub_t *rsub_vel = NULL;
-  C_CHECK(umx_raw_sub_open(node, "/c_test/vel", NULL, &rsub_vel) == UMX_OK);
-  umx_topic_info_t info;
-  umx_raw_sub_info(rsub_vel, &info);
-  C_CHECK(strcmp(info.topic, "/c_test/vel") == 0);
-  C_CHECK(info.payload_kind == UMX_PAYLOAD_FIXED);
-  C_CHECK(info.type_hash == h1);
-
-  /* Buffer too small -> UMX_ERR_NO_MEM + payload_len populated */
-  uint8_t small_buf[4];
-  C_CHECK(umx_raw_sub_try_recv(rsub_vel, small_buf, (uint32_t)sizeof(small_buf),
-                               &meta) == UMX_ERR_NO_MEM);
-  C_CHECK(meta.payload_len == sizeof(c_vel_t));
-
-  c_vel_t raw_vel;
-  memset(&raw_vel, 0, sizeof(raw_vel));
-  C_CHECK(umx_raw_sub_try_recv(rsub_vel, &raw_vel, (uint32_t)sizeof(raw_vel),
-                               &meta) == UMX_OK);
-  C_CHECK(raw_vel.seq_id == 42u);
-
-  /* 6. Topic Discovery via umx_node_list_topics */
-  list_ctx_t lctx = {0, false, false};
-  C_CHECK(umx_node_list_topics(node, "/c_test", &on_topic, &lctx) == UMX_OK);
-  C_CHECK(lctx.count == 2);
-  C_CHECK(lctx.saw_vel);
-  C_CHECK(lctx.saw_frame);
-
-  /* 7. UMX_LOSSLESS 0-subscriber retention, backpressure & UMX_ERR_UNSUPPORTED on get */
+  /* 5. UMX_LOSSLESS 0-subscriber retention, backpressure & UMX_ERR_UNSUPPORTED on get */
   {
     c_vel_t qget;
     memset(&qget, 0, sizeof(qget));
@@ -433,17 +370,17 @@ int main(void) {
     umx_bytes_pub_destroy(qbpub);
   }
 
-  /* 8. DefaultNode, Dispatcher Control, Callback Waker & Eventfd Direct Waker */
-  {
-    umx_node_t *def_node = umx_node_default();
-    C_CHECK(def_node != NULL);
-    C_CHECK(def_node == umx_node_default());
-    C_CHECK(strcmp(umx_node_domain(def_node), "default") == 0);
-    C_CHECK(strcmp(umx_node_domain(NULL), "default") == 0);
+  /* Teardown main node before testing ExplicitOnly & DefaultNode */
+  umx_bytes_sub_destroy(bsub);
+  umx_bytes_pub_destroy(bpub);
+  umx_topic_sub_destroy(sub);
+  umx_topic_pub_destroy(pub);
+  umx_node_destroy(node);
 
+  /* 8. Dispatcher Control, Callback Waker & Eventfd Direct Waker */
+  {
     umx_node_options_t w_nopts;
     umx_node_options_default(&w_nopts);
-    w_nopts.domain = "c_test_waker_dom";
     w_nopts.dispatcher_mode = UMX_DISPATCHER_EXPLICIT_ONLY;
     umx_node_t *w_node = NULL;
     C_CHECK(umx_node_create(&w_nopts, &w_node) == UMX_OK);
@@ -509,7 +446,6 @@ int main(void) {
   {
     umx_node_options_t e_nopts;
     umx_node_options_default(&e_nopts);
-    e_nopts.domain = "c_test_eventfd_dom";
     e_nopts.dispatcher_mode = UMX_DISPATCHER_EXPLICIT_ONLY;
     umx_node_t *e_node = NULL;
     C_CHECK(umx_node_create(&e_nopts, &e_node) == UMX_OK);
@@ -559,13 +495,25 @@ int main(void) {
   }
 #endif
 
-  /* Teardown */
-  umx_raw_sub_destroy(rsub_vel);
-  umx_bytes_sub_destroy(bsub);
-  umx_bytes_pub_destroy(bpub);
-  umx_topic_sub_destroy(sub);
-  umx_topic_pub_destroy(pub);
-  umx_node_destroy(node);
+  /* 9. DefaultNode (NULL node) + unified macros + umx_topic_get */
+  {
+    umx_node_t *def_node = umx_node_default();
+    C_CHECK(def_node != NULL);
+    C_CHECK(def_node == umx_node_default());
+
+    uint32_t def_snap = 0u;
+    C_CHECK(umx_topic_get(NULL, UMX_ID(c_stat_snap), &def_snap,
+                          sizeof(def_snap)) == UMX_ERR_EMPTY);
+
+    umx_topic_pub_t *def_pub = NULL;
+    C_CHECK(umx_topic_pub_create(NULL, UMX_ID(c_stat_snap), &def_pub) == UMX_OK);
+    const uint32_t val_555 = 555u;
+    C_CHECK(umx_topic_pub_publish(def_pub, &val_555, sizeof(val_555)) == UMX_OK);
+    C_CHECK(umx_topic_get(NULL, UMX_ID(c_stat_snap), &def_snap,
+                          sizeof(def_snap)) == UMX_OK);
+    C_CHECK(def_snap == 555u);
+    umx_topic_pub_destroy(def_pub);
+  }
 
   printf("[PASS] UMX pure C11 ABI test suite passed!\n");
   return 0;

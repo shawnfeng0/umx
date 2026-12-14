@@ -37,18 +37,11 @@ struct UmxChurnPod {
 };
 UMX_ASSERT_WIRE_POD(UmxChurnPod, 16);
 
-std::string UniqueChurnDomain(const char *tag) {
-  static std::atomic<uint32_t> ctr{1u};
-  return std::string("umx_churn_") + tag + "_" +
-         std::to_string(ctr.fetch_add(1u, std::memory_order_relaxed));
-}
 
 // 1. Node + kStream Typed Topic: Dynamic Advertise/Subscribe + Scaling Competing Group + Unlimited Subscribers
 TEST(UmxDynamicParticipantChurnTest,
      NodeStreamTypedDynamicPubSubAndScalingGroupExactDelivery) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueChurnDomain("inline");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -229,8 +222,6 @@ TEST(UmxDynamicParticipantChurnTest,
 TEST(UmxDynamicParticipantChurnTest,
      NodeStreamBytesDynamicWritersAndOutlivingBytesViewChurn) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueChurnDomain("bytes_rel");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 
@@ -365,8 +356,6 @@ TEST(UmxDynamicParticipantChurnTest,
 TEST(UmxDynamicParticipantChurnTest,
      NodeBroadcastSlotPubSubDynamicMultiPublisherAndVarLenChurn) {
   umx::NodeOptions nopts{};
-  const std::string dom = UniqueChurnDomain("slot_be");
-  nopts.domain = dom.c_str();
   umx::Node node(nopts);
   ASSERT_TRUE(node.valid());
 

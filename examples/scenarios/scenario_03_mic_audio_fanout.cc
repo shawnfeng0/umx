@@ -23,7 +23,6 @@
 
 int main() {
   umx::NodeOptions opts{};
-  opts.domain = "example_scen03_mic";
   umx::Node node(opts);
   if (!node) return 1;
 
