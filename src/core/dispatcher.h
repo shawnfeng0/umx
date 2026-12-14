@@ -1,13 +1,7 @@
 /**
  * @file dispatcher.h
- * Internal Node-level notification hub & dispatcher thread (lock-free hot path
- * for publishers/ISRs via MpscEventRing + intrusive watcher lists + vetted
- * single-slot direct fast-path notifiers).
- *
- * Embedded & 32-bit MCU invariants:
- *   - 32-bit atomics ONLY (zero std::atomic<uint64_t> -> zero __atomic_*_8)
- *   - Zero STL containers, zero exceptions, zero RTTI, zero spin-waits
- *   - Compact inline capacity on MCU, chunked growth without pointer invalidation
+ * Process-scoped / domain-scoped NotifyHub, packed TopicNotifySlot bitmap,
+ * intrusive O(1) control queues, and direct hardware/RTOS/OS waker fast path.
  */
 
 #pragma once
@@ -17,9 +11,9 @@
 
 #include <atomic>
 
+#include "core/channel_backing.h"
 #include "core/channel_header.h"
 #include "core/notify_ring.h"
-#include <umx/types.h>
 #include <umx/waker.h>
 #include <umx_pal/pal.h>
 
@@ -28,31 +22,80 @@ namespace detail {
 
 class NotifyHub;
 
-/// Intrusive watcher node embedded inside subscriber wait contexts, EventLoop
-/// entries, and WakerRegistration objects (zero heap allocation).
 struct WatcherNode {
+  static constexpr uint8_t kFlagWakeOnAdd = (1u << 0);
+  static constexpr uint8_t kFlagDirectSlot = (1u << 1);
+  static constexpr uint8_t kFlagRegistered = (1u << 2);
+
+  static constexpr uint8_t kFlagPendingAdd = (1u << 0);
+
+  static constexpr uint8_t kFlagLinked = (1u << 0);
+  static constexpr uint8_t kFlagRefHeld = (1u << 1);
+
   WatcherNode *prev{nullptr};
   WatcherNode *next{nullptr};
   NotifyHub *hub{nullptr};
   ChannelHotHeader *hot{nullptr};
   uint32_t topic_id{0u};
-  umx_waker_t waker{};
   uint32_t add_epoch_snap{0u};
-  bool wake_on_add{false};
-  bool is_direct_slot{false};
-  bool linked{false};
-  bool registered{false};
+  umx_waker_t waker{};
+  uint8_t owner_flags{0u};
+  uint8_t ctrl_flags{0u};
+  uint8_t disp_flags{0u};
+
+  bool wake_on_add() const noexcept {
+    return (owner_flags & kFlagWakeOnAdd) != 0u;
+  }
+  bool is_direct_slot() const noexcept {
+    return (owner_flags & kFlagDirectSlot) != 0u;
+  }
+  bool is_registered() const noexcept {
+    return (owner_flags & kFlagRegistered) != 0u;
+  }
+  bool is_pending_add() const noexcept {
+    return (ctrl_flags & kFlagPendingAdd) != 0u;
+  }
+  bool is_linked() const noexcept { return (disp_flags & kFlagLinked) != 0u; }
+  bool is_ref_held() const noexcept {
+    return (disp_flags & kFlagRefHeld) != 0u;
+  }
+
+  void set_linked(bool v) noexcept {
+    if (v) {
+      disp_flags |= kFlagLinked;
+    } else {
+      disp_flags &= static_cast<uint8_t>(~kFlagLinked);
+    }
+  }
+  void clear_pending_add() noexcept {
+    ctrl_flags &= static_cast<uint8_t>(~kFlagPendingAdd);
+  }
+  void clear_ref_held() noexcept {
+    disp_flags &= static_cast<uint8_t>(~kFlagRefHeld);
+  }
+  void ResetFlags() noexcept {
+    owner_flags = 0u;
+    ctrl_flags = 0u;
+    disp_flags = 0u;
+  }
 };
 
 class NotifyHub {
  public:
+#ifndef UMX_NOTIFY_INLINE_SLOTS
 #if UMX_SINGLE_CORE_MCU
-  static constexpr uint32_t kCtrlRingCap = 16u;
-  static constexpr uint32_t kChunkSlots = 16u;
+#define UMX_NOTIFY_INLINE_SLOTS 4u
+#else
+#define UMX_NOTIFY_INLINE_SLOTS 16u
+#endif
+#endif
+  static constexpr uint32_t kInlineSlots =
+      static_cast<uint32_t>(UMX_NOTIFY_INLINE_SLOTS);
+#if UMX_SINGLE_CORE_MCU
+  static constexpr uint32_t kDynamicChunkSlots = 8u;
   static constexpr uint32_t kMaxChunks = 16u;
 #else
-  static constexpr uint32_t kCtrlRingCap = 128u;
-  static constexpr uint32_t kChunkSlots = 64u;
+  static constexpr uint32_t kDynamicChunkSlots = 64u;
   static constexpr uint32_t kMaxChunks = 64u;
 #endif
 
@@ -89,6 +132,7 @@ class NotifyHub {
                           bool wait_if_starting) noexcept;
   void StopDispatcher() noexcept;
   void Shutdown() noexcept;
+  void ResetForReuse() noexcept;
   umx_err DrainExternal() noexcept;
 
   umx_err RegisterWatcher(ChannelHotHeader *hot, WatcherNode *node,
@@ -107,27 +151,32 @@ class NotifyHub {
 
   struct TopicNotifySlot {
     static constexpr uint32_t kDirectClosing = 0x80000000u;
+    static constexpr uint32_t kSlotInUse = 0x40000000u;
+    static constexpr uint32_t kDirectKindShift = 24u;
+    static constexpr uint32_t kDirectKindMask = 0x3F000000u;
+    static constexpr uint32_t kDirectRefMask = 0x00FFFFFFu;
 
     std::atomic<ChannelHotHeader *> hot{nullptr};
     WatcherNode *watchers_head{nullptr};
     std::atomic<uint32_t> ref_watchers{0u};
     std::atomic<uint32_t> dispatch_epoch{0u};
     std::atomic<uint32_t> direct_state{0u};
-    void *direct_target{nullptr};
     uint32_t direct_extra{0u};
-    uint8_t direct_kind{0u};
-    std::atomic<uint32_t> in_use{0u};
+    void *direct_target{nullptr};
+
+    bool IsInUse() const noexcept {
+      return (direct_state.load(std::memory_order_acquire) & kSlotInUse) != 0u;
+    }
   };
 
-  struct ControlCmd {
-    enum Kind : uint8_t {
-      kAdd = 1u,
-      kRemove = 2u,
-    };
-    Kind kind{kAdd};
+  static_assert(
+      sizeof(TopicNotifySlot) == (sizeof(void *) == 4u ? 28u : 40u),
+      "TopicNotifySlot must stay compact (28 B M3 / 40 B x64)");
+
+  struct RemoveCmd {
+    RemoveCmd *next{nullptr};
     uint32_t topic_id{0u};
     WatcherNode *node{nullptr};
-    uint32_t epoch_snap{0u};
     pal::WakeEvent *ack_ev{nullptr};
   };
 
@@ -142,9 +191,12 @@ class NotifyHub {
   void LinkWatcher(TopicNotifySlot *slot, WatcherNode *node) noexcept;
   void UnlinkWatcher(TopicNotifySlot *slot, WatcherNode *node) noexcept;
   void ReleaseWatcherRef(TopicNotifySlot *slot) noexcept;
-  bool PopControlCmdLocked(ControlCmd *out) noexcept;
-  bool PushControlCmdLocked(const ControlCmd &cmd) noexcept;
+
+  void PushPendingAddLocked(WatcherNode *node) noexcept;
+  WatcherNode *PopPendingAddLocked() noexcept;
   bool RemovePendingAddLocked(WatcherNode *target) noexcept;
+  void PushPendingRemoveLocked(RemoveCmd *cmd) noexcept;
+  RemoveCmd *PopPendingRemoveLocked() noexcept;
   void HandleStartFailureLocked() noexcept;
 
   void DrainControlQueue() noexcept;
@@ -155,17 +207,18 @@ class NotifyHub {
 
   MpscEventRing event_ring_{};
 
-  ControlCmd ctrl_ring_[kCtrlRingCap]{};
-  uint32_t ctrl_head_{0u};
-  uint32_t ctrl_tail_{0u};
-  uint32_t ctrl_count_{0u};
+  WatcherNode *pending_add_head_{nullptr};
+  WatcherNode *pending_add_tail_{nullptr};
+  RemoveCmd *pending_remove_head_{nullptr};
+  RemoveCmd *pending_remove_tail_{nullptr};
 
-  TopicNotifySlot inline_slots_[kChunkSlots]{};
+#if UMX_NOTIFY_INLINE_SLOTS > 0
+  TopicNotifySlot inline_slots_[kInlineSlots]{};
+#endif
   std::atomic<TopicNotifySlot *> chunks_[kMaxChunks]{};
-  std::atomic<uint32_t> allocated_slots_{kChunkSlots};
+  std::atomic<uint32_t> allocated_slots_{kInlineSlots};
 
   pal::Mutex ctrl_mu_{};
-  pal::CondVar ctrl_space_cv_{};
   pal::CondVar start_cv_{};
   pal::WakeEvent dispatcher_wake_{};
 
@@ -195,6 +248,8 @@ class NotifyHub {
 /// Global hub table helpers. Hub 0 is the process-wide DefaultNotifyHub().
 NotifyHub *DefaultNotifyHub() noexcept;
 NotifyHub *ResolveHubForHot(const ChannelHotHeader *hot) noexcept;
+NotifyHub *EnsureDomainNotifyHub(DomainContext *domain) noexcept;
+void ReleaseDomainNotifyHub(DomainContext *domain) noexcept;
 bool RegisterDynamicHub(NotifyHub *hub, uint32_t *out_hub_id) noexcept;
 void UnregisterDynamicHub(uint32_t hub_id) noexcept;
 

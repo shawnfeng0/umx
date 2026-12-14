@@ -37,6 +37,12 @@ set(UMX_SOURCES
     src/core/types.cc
     src/core/dispatcher.cc
     src/core/wake.cc
+    src/core/engine_snap_u32.cc
+    src/core/engine_snap_pod.cc
+    src/core/engine_snap_obj.cc
+    src/core/engine_slot_fixed.cc
+    src/core/engine_slot_bytes.cc
+    src/core/engine_mpmc_ring.cc
     src/core/node.cc
     src/core/event_loop.cc
     src/api/umx_c.cc

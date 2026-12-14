@@ -142,7 +142,11 @@ struct Topic {
 
   constexpr Topic(const char *p, TopicConfig cfg,
                   uint32_t hash = kDefaultTypeHash) noexcept
-      : static_meta_(nullptr), path_(p), config_(cfg), type_hash_(hash) {}
+      : static_meta_(nullptr),
+        engine_ops_(detail::SelectEngineOps<T>(cfg.depth, cfg.flags)),
+        path_(p),
+        config_(cfg),
+        type_hash_(hash) {}
 
   const char *name() const noexcept {
     return static_meta_ ? static_meta_->name : path_;
@@ -163,9 +167,8 @@ struct Topic {
   }
 
   constexpr Topic<T> WithTypeHash(uint32_t custom_hash) const noexcept {
-    return static_meta_
-               ? Topic<T>(static_meta_)
-               : Topic<T>(path_, config_, custom_hash);
+    return static_meta_ ? Topic<T>(static_meta_, engine_ops_)
+                        : Topic<T>(path_, config_, custom_hash);
   }
 
  private:
@@ -173,8 +176,10 @@ struct Topic {
   friend struct detail::TopicAccess;
   friend struct detail::StaticTopicSelector<T>;
 
-  constexpr explicit Topic(const umx_topic_meta_t *meta) noexcept
+  constexpr explicit Topic(const umx_topic_meta_t *meta,
+                           const struct umx_engine_ops_s *ops) noexcept
       : static_meta_(meta),
+        engine_ops_(ops),
         path_(nullptr),
         config_{},
         type_hash_(kDefaultTypeHash) {}
@@ -184,6 +189,7 @@ struct Topic {
   }
 
   const umx_topic_meta_t *static_meta_{nullptr};
+  const struct umx_engine_ops_s *engine_ops_{nullptr};
   const char *path_{nullptr};
   TopicConfig config_{};
   uint32_t type_hash_{kDefaultTypeHash};
@@ -260,7 +266,11 @@ struct BytesTopic {
  public:
   constexpr BytesTopic(const char *p, BytesTopicConfig cfg,
                        uint32_t hash = 0u) noexcept
-      : static_meta_(nullptr), path_(p), config_(cfg), type_hash_(hash) {}
+      : static_meta_(nullptr),
+        engine_ops_(detail::SelectBytesEngineOps(cfg.flags)),
+        path_(p),
+        config_(cfg),
+        type_hash_(hash) {}
 
   const char *name() const noexcept {
     return static_meta_ ? static_meta_->name : path_;
@@ -282,7 +292,7 @@ struct BytesTopic {
   }
 
   constexpr BytesTopic WithTypeHash(uint32_t custom_hash) const noexcept {
-    return static_meta_ ? BytesTopic(static_meta_)
+    return static_meta_ ? BytesTopic(static_meta_, engine_ops_)
                         : BytesTopic(path_, config_, custom_hash);
   }
 
@@ -291,10 +301,16 @@ struct BytesTopic {
   friend struct detail::TopicAccess;
   friend struct detail::StaticTopicSelector<detail::BytesTopicTag>;
 
-  constexpr explicit BytesTopic(const umx_topic_meta_t *meta) noexcept
-      : static_meta_(meta), path_(nullptr), config_{}, type_hash_(0u) {}
+  constexpr explicit BytesTopic(const umx_topic_meta_t *meta,
+                                const struct umx_engine_ops_s *ops) noexcept
+      : static_meta_(meta),
+        engine_ops_(ops),
+        path_(nullptr),
+        config_{},
+        type_hash_(0u) {}
 
   const umx_topic_meta_t *static_meta_{nullptr};
+  const struct umx_engine_ops_s *engine_ops_{nullptr};
   const char *path_{nullptr};
   BytesTopicConfig config_{};
   uint32_t type_hash_{0u};
@@ -357,25 +373,39 @@ struct TopicAccess {
   }
 
   template <typename T>
+  static constexpr const struct umx_engine_ops_s *EngineOps(
+      const Topic<T> &t) noexcept {
+    return t.engine_ops_;
+  }
+
+  static constexpr const struct umx_engine_ops_s *EngineOps(
+      const BytesTopic &t) noexcept {
+    return t.engine_ops_;
+  }
+
+  template <typename T>
   static umx_init_fn_t InitFn(const Topic<T> &t) noexcept {
     return t.init_fn();
   }
 
   static constexpr BytesTopic MakeBytesTopic(
       const umx_topic_meta_t *m) noexcept {
-    return BytesTopic(m);
+    return BytesTopic(
+        m, m ? SelectBytesEngineOps(static_cast<uint32_t>(m->flags) &
+                                    kPublicTopicFlagMask)
+             : nullptr);
   }
 };
 
 template <typename T>
 constexpr Topic<T> StaticTopicSelector<T>::Make(
-    const umx_topic_meta_t *m) noexcept {
-  return Topic<T>(m);
+    const umx_topic_meta_t *m, const struct umx_engine_ops_s *ops) noexcept {
+  return Topic<T>(m, ops);
 }
 
 inline constexpr BytesTopic StaticTopicSelector<BytesTopicTag>::Make(
-    const umx_topic_meta_t *m) noexcept {
-  return BytesTopic(m);
+    const umx_topic_meta_t *m, const struct umx_engine_ops_s *ops) noexcept {
+  return BytesTopic(m, ops);
 }
 
 }  // namespace detail

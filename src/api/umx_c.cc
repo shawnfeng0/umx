@@ -138,6 +138,18 @@ bool TopicListBridge(const umx::TopicInfo *info, void *raw) noexcept {
   return b->cb(&cinfo, b->ctx);
 }
 
+const struct umx_engine_ops_s *SelectCAbiFixedEngineOps(
+    uint32_t payload_size, uint32_t payload_align, uint32_t depth,
+    uint32_t flags) noexcept {
+  if (depth == 1u && flags == 0u) {
+    return (payload_size <= 4u && payload_align <= 4u)
+               ? &umx_engine_snap_u32_ops
+               : &umx_engine_snap_pod_ops;
+  }
+  return (flags == 0u) ? &umx_engine_slot_fixed_ops
+                       : &umx_engine_mpmc_ring_ops;
+}
+
 umx_err BuildRawCfgFromMeta(const umx_topic_meta_t *meta,
                             umx::detail::RawChannelConfig *out_cfg) noexcept {
   if (!meta || !meta->name || !out_cfg) return UMX_ERR_INVALID;
@@ -148,8 +160,7 @@ umx_err BuildRawCfgFromMeta(const umx_topic_meta_t *meta,
   cfg.payload_kind = umx::PayloadKind::kFixed;
   cfg.encoding = umx::Encoding::kRawPod;
   cfg.payload_size = meta->payload_size;
-  cfg.payload_align =
-      meta->payload_align != 0u ? meta->payload_align : 1u;
+  cfg.payload_align = meta->payload_align != 0u ? meta->payload_align : 1u;
   cfg.depth = meta->depth;
   cfg.type_hash = meta->type_hash;
   cfg.flags = static_cast<uint32_t>(meta->flags) &
@@ -159,6 +170,8 @@ umx_err BuildRawCfgFromMeta(const umx_topic_meta_t *meta,
                                                                 : nullptr;
   cfg.object_ops = nullptr;
   cfg.init_fn = meta->init_fn;
+  cfg.engine_ops = SelectCAbiFixedEngineOps(
+      cfg.payload_size, cfg.payload_align, cfg.depth, cfg.flags);
   *out_cfg = cfg;
   return UMX_OK;
 }
@@ -178,7 +191,104 @@ umx_err BuildRawCfgDynamic(uint32_t payload_size, uint32_t payload_align,
   cfg.static_meta = nullptr;
   cfg.object_ops = nullptr;
   cfg.init_fn = nullptr;
+  cfg.engine_ops = SelectCAbiFixedEngineOps(
+      cfg.payload_size, cfg.payload_align, cfg.depth, cfg.flags);
   *out_cfg = cfg;
+  return UMX_OK;
+}
+
+umx_err OpenTopicPubHelper(umx_node_t *node, const char *path,
+                           const umx::detail::RawChannelConfig &cfg,
+                           umx_topic_pub_t **out_pub) noexcept {
+  umx::Node *n = ResolveNode(node);
+  if (!n || !path || !out_pub) return UMX_ERR_INVALID;
+  *out_pub = nullptr;
+  auto *handle = umx::pal::New<umx_topic_pub_s>();
+  if (!handle) return UMX_ERR_NO_MEM;
+  const umx_err rc =
+      umx::detail::NodeAccess::OpenPublisher(*n, path, cfg, &handle->impl);
+  if (rc != UMX_OK) {
+    umx::pal::Delete(handle);
+    return rc;
+  }
+  *out_pub = handle;
+  return UMX_OK;
+}
+
+umx_err OpenTopicSubHelper(umx_node_t *node, const char *path,
+                           const umx::detail::RawChannelConfig &cfg,
+                           const umx_sub_options_t *opts,
+                           umx_topic_sub_t **out_sub) noexcept {
+  umx::Node *n = ResolveNode(node);
+  if (!n || !path || !out_sub) return UMX_ERR_INVALID;
+  *out_sub = nullptr;
+  auto *handle = umx::pal::New<umx_topic_sub_s>();
+  if (!handle) return UMX_ERR_NO_MEM;
+  const umx_err rc = umx::detail::NodeAccess::OpenSubscriber(
+      *n, path, cfg, MakeSubOptions(opts), &handle->impl);
+  if (rc != UMX_OK) {
+    umx::pal::Delete(handle);
+    return rc;
+  }
+  *out_sub = handle;
+  return UMX_OK;
+}
+
+umx_err FinishFixedRecv(umx_err rc, const umx::SampleMeta &m,
+                        umx_sample_meta_t *meta_out) noexcept {
+  if (meta_out && (rc == UMX_OK || rc == UMX_ERR_NO_MEM)) {
+    CopyMetaToC(m, meta_out);
+  }
+  return rc;
+}
+
+umx_err WrapBytesPub(umx::Node *n, const umx::BytesTopic &bt,
+                     umx_bytes_pub_t **out_pub) noexcept {
+  umx::BytesPublisher p = n->Advertise(bt);
+  if (!p) return p.error();
+  auto *handle =
+      umx::pal::New<umx_bytes_pub_s>(static_cast<umx::BytesPublisher &&>(p));
+  if (!handle) return UMX_ERR_NO_MEM;
+  *out_pub = handle;
+  return UMX_OK;
+}
+
+umx_err WrapBytesSub(umx::Node *n, const umx::BytesTopic &bt,
+                     const umx_sub_options_t *opts,
+                     umx_bytes_sub_t **out_sub) noexcept {
+  umx::BytesSubscriber s = n->Subscribe(bt, MakeSubOptions(opts));
+  if (!s) return s.error();
+  auto *handle =
+      umx::pal::New<umx_bytes_sub_s>(static_cast<umx::BytesSubscriber &&>(s));
+  if (!handle) return UMX_ERR_NO_MEM;
+  *out_sub = handle;
+  return UMX_OK;
+}
+
+umx_err WrapBytesView(umx_err rc, umx::BytesView &&view,
+                      umx_sample_view_t **out_view) noexcept {
+  if (rc != UMX_OK) return rc;
+  auto *handle =
+      umx::pal::New<umx_sample_view_s>(static_cast<umx::BytesView &&>(view));
+  if (!handle) return UMX_ERR_NO_MEM;
+  *out_view = handle;
+  return UMX_OK;
+}
+
+umx_err AttachSubBaseWaker(const umx::detail::SubscriberBase *sub,
+                           const umx_waker_t *waker,
+                           umx_waker_handle_t **out_handle) noexcept {
+  if (!sub || !waker || !out_handle) return UMX_ERR_INVALID;
+  *out_handle = nullptr;
+  auto *h = umx::pal::New<umx_waker_handle_s>();
+  if (!h) return UMX_ERR_NO_MEM;
+  const umx_err rc =
+      umx::detail::NodeAccess::RegisterWaker(h->reg, *sub, *waker);
+  if (rc != UMX_OK) {
+    umx::pal::Delete(h);
+    return rc;
+  }
+  *out_handle = h;
   return UMX_OK;
 }
 
@@ -354,22 +464,14 @@ umx_err umx_topic_get(umx_node_t *node, const umx_topic_meta_t *meta,
 
 umx_err umx_topic_pub_create(umx_node_t *node, const umx_topic_meta_t *meta,
                              umx_topic_pub_t **out_pub) {
-  umx::Node *n = ResolveNode(node);
-  if (!n || !meta || !out_pub) return UMX_ERR_INVALID;
-  *out_pub = nullptr;
+  if (!meta) return UMX_ERR_INVALID;
   umx::detail::RawChannelConfig cfg{};
   const umx_err mrc = BuildRawCfgFromMeta(meta, &cfg);
-  if (mrc != UMX_OK) return mrc;
-  auto *handle = umx::pal::New<umx_topic_pub_s>();
-  if (!handle) return UMX_ERR_NO_MEM;
-  const umx_err rc =
-      umx::detail::NodeAccess::OpenPublisher(*n, meta->name, cfg, &handle->impl);
-  if (rc != UMX_OK) {
-    umx::pal::Delete(handle);
-    return rc;
+  if (mrc != UMX_OK) {
+    if (out_pub) *out_pub = nullptr;
+    return mrc;
   }
-  *out_pub = handle;
-  return UMX_OK;
+  return OpenTopicPubHelper(node, meta->name, cfg, out_pub);
 }
 
 umx_err umx_topic_pub_create_dynamic(umx_node_t *node, const char *topic,
@@ -377,23 +479,14 @@ umx_err umx_topic_pub_create_dynamic(umx_node_t *node, const char *topic,
                                      uint32_t payload_align, uint32_t depth,
                                      uint32_t flags, uint32_t type_hash,
                                      umx_topic_pub_t **out_pub) {
-  umx::Node *n = ResolveNode(node);
-  if (!n || !topic || !out_pub) return UMX_ERR_INVALID;
-  *out_pub = nullptr;
   umx::detail::RawChannelConfig cfg{};
   const umx_err crc = BuildRawCfgDynamic(payload_size, payload_align, depth,
                                          flags, type_hash, &cfg);
-  if (crc != UMX_OK) return crc;
-  auto *handle = umx::pal::New<umx_topic_pub_s>();
-  if (!handle) return UMX_ERR_NO_MEM;
-  const umx_err rc =
-      umx::detail::NodeAccess::OpenPublisher(*n, topic, cfg, &handle->impl);
-  if (rc != UMX_OK) {
-    umx::pal::Delete(handle);
-    return rc;
+  if (crc != UMX_OK) {
+    if (out_pub) *out_pub = nullptr;
+    return crc;
   }
-  *out_pub = handle;
-  return UMX_OK;
+  return OpenTopicPubHelper(node, topic, cfg, out_pub);
 }
 
 umx_err umx_topic_pub_publish(umx_topic_pub_t *pub, const void *data,
@@ -409,22 +502,14 @@ void umx_topic_pub_destroy(umx_topic_pub_t *pub) {
 umx_err umx_topic_sub_create(umx_node_t *node, const umx_topic_meta_t *meta,
                              const umx_sub_options_t *opts,
                              umx_topic_sub_t **out_sub) {
-  umx::Node *n = ResolveNode(node);
-  if (!n || !meta || !out_sub) return UMX_ERR_INVALID;
-  *out_sub = nullptr;
+  if (!meta) return UMX_ERR_INVALID;
   umx::detail::RawChannelConfig cfg{};
   const umx_err mrc = BuildRawCfgFromMeta(meta, &cfg);
-  if (mrc != UMX_OK) return mrc;
-  auto *handle = umx::pal::New<umx_topic_sub_s>();
-  if (!handle) return UMX_ERR_NO_MEM;
-  const umx_err rc = umx::detail::NodeAccess::OpenSubscriber(
-      *n, meta->name, cfg, MakeSubOptions(opts), &handle->impl);
-  if (rc != UMX_OK) {
-    umx::pal::Delete(handle);
-    return rc;
+  if (mrc != UMX_OK) {
+    if (out_sub) *out_sub = nullptr;
+    return mrc;
   }
-  *out_sub = handle;
-  return UMX_OK;
+  return OpenTopicSubHelper(node, meta->name, cfg, opts, out_sub);
 }
 
 umx_err umx_topic_sub_create_dynamic(umx_node_t *node, const char *topic,
@@ -433,35 +518,23 @@ umx_err umx_topic_sub_create_dynamic(umx_node_t *node, const char *topic,
                                      uint32_t flags, uint32_t type_hash,
                                      const umx_sub_options_t *opts,
                                      umx_topic_sub_t **out_sub) {
-  umx::Node *n = ResolveNode(node);
-  if (!n || !topic || !out_sub) return UMX_ERR_INVALID;
-  *out_sub = nullptr;
   umx::detail::RawChannelConfig cfg{};
   const umx_err crc = BuildRawCfgDynamic(payload_size, payload_align, depth,
                                          flags, type_hash, &cfg);
-  if (crc != UMX_OK) return crc;
-  auto *handle = umx::pal::New<umx_topic_sub_s>();
-  if (!handle) return UMX_ERR_NO_MEM;
-  const umx_err rc = umx::detail::NodeAccess::OpenSubscriber(
-      *n, topic, cfg, MakeSubOptions(opts), &handle->impl);
-  if (rc != UMX_OK) {
-    umx::pal::Delete(handle);
-    return rc;
+  if (crc != UMX_OK) {
+    if (out_sub) *out_sub = nullptr;
+    return crc;
   }
-  *out_sub = handle;
-  return UMX_OK;
+  return OpenTopicSubHelper(node, topic, cfg, opts, out_sub);
 }
 
 umx_err umx_topic_sub_try_recv(umx_topic_sub_t *sub, void *dst, uint32_t dst_cap,
                                umx_sample_meta_t *meta_out) {
   if (!sub) return UMX_ERR_INVALID;
   umx::SampleMeta m{};
-  const umx_err rc =
-      sub->impl.TryRecvFixed(dst, dst_cap, meta_out ? &m : nullptr);
-  if (meta_out && (rc == UMX_OK || rc == UMX_ERR_NO_MEM)) {
-    CopyMetaToC(m, meta_out);
-  }
-  return rc;
+  return FinishFixedRecv(
+      sub->impl.TryRecvFixed(dst, dst_cap, meta_out ? &m : nullptr), m,
+      meta_out);
 }
 
 umx_err umx_topic_sub_try_recv_latest(umx_topic_sub_t *sub, void *dst,
@@ -469,24 +542,18 @@ umx_err umx_topic_sub_try_recv_latest(umx_topic_sub_t *sub, void *dst,
                                       umx_sample_meta_t *meta_out) {
   if (!sub) return UMX_ERR_INVALID;
   umx::SampleMeta m{};
-  const umx_err rc =
-      sub->impl.TryRecvLatestFixed(dst, dst_cap, meta_out ? &m : nullptr);
-  if (meta_out && (rc == UMX_OK || rc == UMX_ERR_NO_MEM)) {
-    CopyMetaToC(m, meta_out);
-  }
-  return rc;
+  return FinishFixedRecv(
+      sub->impl.TryRecvLatestFixed(dst, dst_cap, meta_out ? &m : nullptr), m,
+      meta_out);
 }
 
 umx_err umx_topic_sub_recv(umx_topic_sub_t *sub, void *dst, uint32_t dst_cap,
                            int64_t timeout_ns, umx_sample_meta_t *meta_out) {
   if (!sub) return UMX_ERR_INVALID;
   umx::SampleMeta m{};
-  const umx_err rc =
-      sub->impl.RecvFixed(dst, dst_cap, timeout_ns, meta_out ? &m : nullptr);
-  if (meta_out && (rc == UMX_OK || rc == UMX_ERR_NO_MEM)) {
-    CopyMetaToC(m, meta_out);
-  }
-  return rc;
+  return FinishFixedRecv(
+      sub->impl.RecvFixed(dst, dst_cap, timeout_ns, meta_out ? &m : nullptr),
+      m, meta_out);
 }
 
 umx_err umx_topic_sub_wait(const umx_topic_sub_t *sub, int64_t timeout_ns) {
@@ -505,18 +572,7 @@ uint32_t umx_topic_sub_dropped_count(const umx_topic_sub_t *sub) {
 umx_err umx_topic_sub_attach_waker(umx_topic_sub_t *sub,
                                    const umx_waker_t *waker,
                                    umx_waker_handle_t **out_handle) {
-  if (!sub || !waker || !out_handle) return UMX_ERR_INVALID;
-  *out_handle = nullptr;
-  auto *h = umx::pal::New<umx_waker_handle_s>();
-  if (!h) return UMX_ERR_NO_MEM;
-  const umx_err rc =
-      umx::detail::NodeAccess::RegisterWaker(h->reg, sub->impl, *waker);
-  if (rc != UMX_OK) {
-    umx::pal::Delete(h);
-    return rc;
-  }
-  *out_handle = h;
-  return UMX_OK;
+  return AttachSubBaseWaker(sub ? &sub->impl : nullptr, waker, out_handle);
 }
 
 void umx_topic_sub_destroy(umx_topic_sub_t *sub) {
@@ -533,14 +589,8 @@ umx_err umx_bytes_pub_create(umx_node_t *node, const umx_topic_meta_t *meta,
   if (!n || !meta || !meta->name || !out_pub) return UMX_ERR_INVALID;
   *out_pub = nullptr;
   if (meta->payload_kind != UMX_PAYLOAD_BYTES) return UMX_ERR_MODE_MISMATCH;
-  umx::BytesTopic bt = umx::detail::TopicAccess::MakeBytesTopic(meta);
-  umx::BytesPublisher p = n->Advertise(bt);
-  if (!p) return p.error();
-  auto *handle =
-      umx::pal::New<umx_bytes_pub_s>(static_cast<umx::BytesPublisher &&>(p));
-  if (!handle) return UMX_ERR_NO_MEM;
-  *out_pub = handle;
-  return UMX_OK;
+  return WrapBytesPub(n, umx::detail::TopicAccess::MakeBytesTopic(meta),
+                      out_pub);
 }
 
 umx_err umx_bytes_pub_create_dynamic(umx_node_t *node, const char *topic,
@@ -552,14 +602,7 @@ umx_err umx_bytes_pub_create_dynamic(umx_node_t *node, const char *topic,
   *out_pub = nullptr;
   const uint32_t eff_align = (align == 0u) ? 8u : align;
   umx::BytesTopicConfig cfg{arena_bytes, flags, eff_align};
-  umx::BytesTopic bt(topic, cfg, type_hash);
-  umx::BytesPublisher p = n->Advertise(bt);
-  if (!p) return p.error();
-  auto *handle =
-      umx::pal::New<umx_bytes_pub_s>(static_cast<umx::BytesPublisher &&>(p));
-  if (!handle) return UMX_ERR_NO_MEM;
-  *out_pub = handle;
-  return UMX_OK;
+  return WrapBytesPub(n, umx::BytesTopic(topic, cfg, type_hash), out_pub);
 }
 
 void umx_bytes_pub_destroy(umx_bytes_pub_t *pub) {
@@ -614,14 +657,8 @@ umx_err umx_bytes_sub_create(umx_node_t *node, const umx_topic_meta_t *meta,
   if (!n || !meta || !meta->name || !out_sub) return UMX_ERR_INVALID;
   *out_sub = nullptr;
   if (meta->payload_kind != UMX_PAYLOAD_BYTES) return UMX_ERR_MODE_MISMATCH;
-  umx::BytesTopic bt = umx::detail::TopicAccess::MakeBytesTopic(meta);
-  umx::BytesSubscriber s = n->Subscribe(bt, MakeSubOptions(opts));
-  if (!s) return s.error();
-  auto *handle =
-      umx::pal::New<umx_bytes_sub_s>(static_cast<umx::BytesSubscriber &&>(s));
-  if (!handle) return UMX_ERR_NO_MEM;
-  *out_sub = handle;
-  return UMX_OK;
+  return WrapBytesSub(n, umx::detail::TopicAccess::MakeBytesTopic(meta), opts,
+                      out_sub);
 }
 
 umx_err umx_bytes_sub_create_dynamic(umx_node_t *node, const char *topic,
@@ -634,14 +671,7 @@ umx_err umx_bytes_sub_create_dynamic(umx_node_t *node, const char *topic,
   *out_sub = nullptr;
   const uint32_t eff_align = (align == 0u) ? 8u : align;
   umx::BytesTopicConfig cfg{arena_bytes, flags, eff_align};
-  umx::BytesTopic bt(topic, cfg, type_hash);
-  umx::BytesSubscriber s = n->Subscribe(bt, MakeSubOptions(opts));
-  if (!s) return s.error();
-  auto *handle =
-      umx::pal::New<umx_bytes_sub_s>(static_cast<umx::BytesSubscriber &&>(s));
-  if (!handle) return UMX_ERR_NO_MEM;
-  *out_sub = handle;
-  return UMX_OK;
+  return WrapBytesSub(n, umx::BytesTopic(topic, cfg, type_hash), opts, out_sub);
 }
 
 void umx_bytes_sub_destroy(umx_bytes_sub_t *sub) {
@@ -663,12 +693,7 @@ umx_err umx_bytes_sub_try_recv(umx_bytes_sub_t *sub,
   *out_view = nullptr;
   umx::BytesView view;
   const umx_err rc = sub->impl.TryRecv(&view);
-  if (rc != UMX_OK) return rc;
-  auto *handle =
-      umx::pal::New<umx_sample_view_s>(static_cast<umx::BytesView &&>(view));
-  if (!handle) return UMX_ERR_NO_MEM;
-  *out_view = handle;
-  return UMX_OK;
+  return WrapBytesView(rc, static_cast<umx::BytesView &&>(view), out_view);
 }
 
 umx_err umx_bytes_sub_try_recv_latest(umx_bytes_sub_t *sub,
@@ -677,12 +702,7 @@ umx_err umx_bytes_sub_try_recv_latest(umx_bytes_sub_t *sub,
   *out_view = nullptr;
   umx::BytesView view;
   const umx_err rc = sub->impl.TryRecvLatest(&view);
-  if (rc != UMX_OK) return rc;
-  auto *handle =
-      umx::pal::New<umx_sample_view_s>(static_cast<umx::BytesView &&>(view));
-  if (!handle) return UMX_ERR_NO_MEM;
-  *out_view = handle;
-  return UMX_OK;
+  return WrapBytesView(rc, static_cast<umx::BytesView &&>(view), out_view);
 }
 
 umx_err umx_bytes_sub_recv(umx_bytes_sub_t *sub, int64_t timeout_ns,
@@ -691,12 +711,7 @@ umx_err umx_bytes_sub_recv(umx_bytes_sub_t *sub, int64_t timeout_ns,
   *out_view = nullptr;
   umx::BytesView view;
   const umx_err rc = sub->impl.Recv(&view, timeout_ns);
-  if (rc != UMX_OK) return rc;
-  auto *handle =
-      umx::pal::New<umx_sample_view_s>(static_cast<umx::BytesView &&>(view));
-  if (!handle) return UMX_ERR_NO_MEM;
-  *out_view = handle;
-  return UMX_OK;
+  return WrapBytesView(rc, static_cast<umx::BytesView &&>(view), out_view);
 }
 
 const void *umx_sample_view_data(const umx_sample_view_t *view) {
@@ -728,17 +743,10 @@ uint32_t umx_bytes_sub_dropped_count(const umx_bytes_sub_t *sub) {
 umx_err umx_bytes_sub_attach_waker(umx_bytes_sub_t *sub,
                                    const umx_waker_t *waker,
                                    umx_waker_handle_t **out_handle) {
-  if (!sub || !waker || !out_handle) return UMX_ERR_INVALID;
-  *out_handle = nullptr;
-  auto *h = umx::pal::New<umx_waker_handle_s>();
-  if (!h) return UMX_ERR_NO_MEM;
-  const umx_err rc = h->reg.Register(sub->impl, *waker);
-  if (rc != UMX_OK) {
-    umx::pal::Delete(h);
-    return rc;
-  }
-  *out_handle = h;
-  return UMX_OK;
+  const umx::detail::SubscriberBase *base =
+      sub ? umx::detail::NodeAccess::SubBase(umx::WaitItem(sub->impl))
+          : nullptr;
+  return AttachSubBaseWaker(base, waker, out_handle);
 }
 
 // ============================================================================
@@ -782,11 +790,8 @@ umx_err umx_raw_sub_try_recv(umx_raw_sub_t *sub, void *dst, uint32_t dst_cap,
                              umx_sample_meta_t *meta_out) {
   if (!sub) return UMX_ERR_INVALID;
   umx::SampleMeta m{};
-  const umx_err rc = sub->impl.TryRecv(dst, dst_cap, meta_out ? &m : nullptr);
-  if (meta_out && (rc == UMX_OK || rc == UMX_ERR_NO_MEM)) {
-    CopyMetaToC(m, meta_out);
-  }
-  return rc;
+  return FinishFixedRecv(
+      sub->impl.TryRecv(dst, dst_cap, meta_out ? &m : nullptr), m, meta_out);
 }
 
 umx_err umx_raw_sub_try_recv_latest(umx_raw_sub_t *sub, void *dst,
@@ -794,39 +799,26 @@ umx_err umx_raw_sub_try_recv_latest(umx_raw_sub_t *sub, void *dst,
                                     umx_sample_meta_t *meta_out) {
   if (!sub) return UMX_ERR_INVALID;
   umx::SampleMeta m{};
-  const umx_err rc =
-      sub->impl.TryRecvLatest(dst, dst_cap, meta_out ? &m : nullptr);
-  if (meta_out && (rc == UMX_OK || rc == UMX_ERR_NO_MEM)) {
-    CopyMetaToC(m, meta_out);
-  }
-  return rc;
+  return FinishFixedRecv(
+      sub->impl.TryRecvLatest(dst, dst_cap, meta_out ? &m : nullptr), m,
+      meta_out);
 }
 
 umx_err umx_raw_sub_recv(umx_raw_sub_t *sub, void *dst, uint32_t dst_cap,
                          int64_t timeout_ns, umx_sample_meta_t *meta_out) {
   if (!sub) return UMX_ERR_INVALID;
   umx::SampleMeta m{};
-  const umx_err rc =
-      sub->impl.Recv(dst, dst_cap, timeout_ns, meta_out ? &m : nullptr);
-  if (meta_out && (rc == UMX_OK || rc == UMX_ERR_NO_MEM)) {
-    CopyMetaToC(m, meta_out);
-  }
-  return rc;
+  return FinishFixedRecv(
+      sub->impl.Recv(dst, dst_cap, timeout_ns, meta_out ? &m : nullptr), m,
+      meta_out);
 }
 
 umx_err umx_raw_sub_attach_waker(umx_raw_sub_t *sub, const umx_waker_t *waker,
                                  umx_waker_handle_t **out_handle) {
-  if (!sub || !waker || !out_handle) return UMX_ERR_INVALID;
-  *out_handle = nullptr;
-  auto *h = umx::pal::New<umx_waker_handle_s>();
-  if (!h) return UMX_ERR_NO_MEM;
-  const umx_err rc = h->reg.Register(sub->impl, *waker);
-  if (rc != UMX_OK) {
-    umx::pal::Delete(h);
-    return rc;
-  }
-  *out_handle = h;
-  return UMX_OK;
+  const umx::detail::SubscriberBase *base =
+      sub ? umx::detail::NodeAccess::SubBase(umx::WaitItem(sub->impl))
+          : nullptr;
+  return AttachSubBaseWaker(base, waker, out_handle);
 }
 
 void umx_waker_detach(umx_waker_handle_t *handle) {

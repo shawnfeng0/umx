@@ -23,12 +23,20 @@ namespace detail {
 
 class MpscEventRing {
  public:
+#ifndef UMX_NOTIFY_EVENT_RING_CAP
 #if UMX_SINGLE_CORE_MCU
-  static constexpr uint32_t kDefaultCapacity = 32u;
+#define UMX_NOTIFY_EVENT_RING_CAP 16u
 #else
-  static constexpr uint32_t kDefaultCapacity = 256u;
+#define UMX_NOTIFY_EVENT_RING_CAP 256u
 #endif
+#endif
+  static constexpr uint32_t kDefaultCapacity =
+      static_cast<uint32_t>(UMX_NOTIFY_EVENT_RING_CAP);
   static constexpr uint32_t kMaxCapacity = 65536u;
+  static_assert(kDefaultCapacity >= 4u &&
+                    (kDefaultCapacity & (kDefaultCapacity - 1u)) == 0u &&
+                    kDefaultCapacity <= kMaxCapacity,
+                "UMX_NOTIFY_EVENT_RING_CAP must be a power of 2 in [4, 65536]");
   static constexpr uint32_t kMaxPushTries = 8u;
 
   MpscEventRing() noexcept { Init(kDefaultCapacity); }

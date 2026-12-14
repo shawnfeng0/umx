@@ -63,6 +63,12 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/types.cc" -o "${BDIR}/types.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/dispatcher.cc" -o "${BDIR}/dispatcher.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/wake.cc" -o "${BDIR}/wake.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/engine_snap_u32.cc" -o "${BDIR}/engine_snap_u32.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/engine_snap_pod.cc" -o "${BDIR}/engine_snap_pod.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/engine_snap_obj.cc" -o "${BDIR}/engine_snap_obj.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/engine_slot_fixed.cc" -o "${BDIR}/engine_slot_fixed.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/engine_slot_bytes.cc" -o "${BDIR}/engine_slot_bytes.o"
+  arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/engine_mpmc_ring.cc" -o "${BDIR}/engine_mpmc_ring.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/node.cc" -o "${BDIR}/node.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/core/event_loop.cc" -o "${BDIR}/event_loop.o"
   arm-none-eabi-g++ "${CXX_FLAGS[@]}" -c "${UMX_ROOT}/src/api/umx_c.cc" -o "${BDIR}/umx_c.o"
@@ -74,6 +80,8 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
     exit 1
   fi
   if arm-none-eabi-strings "${BDIR}/types.o" "${BDIR}/dispatcher.o" "${BDIR}/wake.o" \
+      "${BDIR}/engine_snap_u32.o" "${BDIR}/engine_snap_pod.o" "${BDIR}/engine_snap_obj.o" \
+      "${BDIR}/engine_slot_fixed.o" "${BDIR}/engine_slot_bytes.o" "${BDIR}/engine_mpmc_ring.o" \
       "${BDIR}/node.o" "${BDIR}/event_loop.o" "${BDIR}/umx_c.o" | \
       grep -E '(PRETTY_FUNCTION|TypeHash)'; then
     echo "[FAIL] Type-name .rodata leak detected in Cortex-M3 core objects!"
@@ -81,7 +89,10 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
   fi
   echo "[PASS] ARM Cortex-M3 0 __atomic_*_8, 0 __cxa_guard_*, 0 .rodata leak gate passed!"
   arm-none-eabi-size "${BDIR}/pal_posix.o" "${BDIR}/types.o" \
-    "${BDIR}/dispatcher.o" "${BDIR}/wake.o" "${BDIR}/node.o" "${BDIR}/event_loop.o"
+    "${BDIR}/dispatcher.o" "${BDIR}/wake.o" \
+    "${BDIR}/engine_snap_u32.o" "${BDIR}/engine_snap_pod.o" "${BDIR}/engine_snap_obj.o" \
+    "${BDIR}/engine_slot_fixed.o" "${BDIR}/engine_slot_bytes.o" "${BDIR}/engine_mpmc_ring.o" \
+    "${BDIR}/node.o" "${BDIR}/event_loop.o"
 
   BOARD_LIB="$(find "${NUTTX}" -name "libboard.a" | head -n 1)"
   HEAD_OBJ="$(find "${NUTTX}/arch/arm/src" -maxdepth 1 -name "*vector*.o" | head -n 1)"
@@ -96,6 +107,8 @@ echo ">>> [2/2] Apache NuttX (lm3s6965-ek Cortex-M3, zero-intrusion out-of-tree 
     "${BDIR}/pal_posix.o" \
     "${BDIR}/umx_wq.o" \
     "${BDIR}/types.o" "${BDIR}/dispatcher.o" "${BDIR}/wake.o" \
+    "${BDIR}/engine_snap_u32.o" "${BDIR}/engine_snap_pod.o" "${BDIR}/engine_snap_obj.o" \
+    "${BDIR}/engine_slot_fixed.o" "${BDIR}/engine_slot_bytes.o" "${BDIR}/engine_mpmc_ring.o" \
     "${BDIR}/node.o" "${BDIR}/event_loop.o" "${BDIR}/umx_c.o" \
     "${BDIR}/umx_rtos_smoke.o" \
     --start-group \

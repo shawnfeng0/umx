@@ -66,24 +66,55 @@ namespace detail {
 struct BytesTopicTag {};
 
 template <typename T>
+inline constexpr const struct umx_engine_ops_s *SelectEngineOps(
+    uint32_t depth, uint32_t flags) noexcept {
+  if constexpr (!IsWireSafePod<T>::value) {
+    return (depth == 1u && flags == 0u) ? &umx_engine_snap_obj_ops
+                                        : &umx_engine_mpmc_ring_ops;
+  } else {
+    if (depth == 1u && flags == 0u) {
+      if constexpr (sizeof(T) <= 4u && alignof(T) <= 4u) {
+        return &umx_engine_snap_u32_ops;
+      } else {
+        return &umx_engine_snap_pod_ops;
+      }
+    }
+    return (flags == 0u) ? &umx_engine_slot_fixed_ops
+                         : &umx_engine_mpmc_ring_ops;
+  }
+}
+
+inline constexpr const struct umx_engine_ops_s *SelectBytesEngineOps(
+    uint32_t flags) noexcept {
+  return (flags == 0u) ? &umx_engine_slot_bytes_ops
+                       : &umx_engine_mpmc_ring_ops;
+}
+
+template <typename T>
 struct StaticTopicSelector {
-  static constexpr ::umx::Topic<T> Make(const umx_topic_meta_t *m) noexcept;
+  static constexpr ::umx::Topic<T> Make(
+      const umx_topic_meta_t *m,
+      const struct umx_engine_ops_s *ops) noexcept;
 };
 
 template <>
 struct StaticTopicSelector<BytesTopicTag> {
-  static constexpr ::umx::BytesTopic Make(const umx_topic_meta_t *m) noexcept;
+  static constexpr ::umx::BytesTopic Make(
+      const umx_topic_meta_t *m,
+      const struct umx_engine_ops_s *ops) noexcept;
 };
 
 }  // namespace detail
 }  // namespace umx
 
-#define UMX_DECLARE_TOPIC(name, Type)                              \
-  extern const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name);      \
+#define UMX_DECLARE_TOPIC(name, Type)                                         \
+  extern const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name);                 \
+  extern const struct umx_engine_ops_s *const UMX_PP_CAT(umx_engine_, name); \
   using UMX_PP_CAT(umx_type_, name) = Type
 
-#define UMX_DECLARE_BYTES_TOPIC(name)                              \
-  extern const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name);      \
+#define UMX_DECLARE_BYTES_TOPIC(name)                                         \
+  extern const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name);                 \
+  extern const struct umx_engine_ops_s *const UMX_PP_CAT(umx_engine_, name); \
   using UMX_PP_CAT(umx_type_, name) = ::umx::detail::BytesTopicTag
 
 #define UMX_DETAIL_MAKE_THUNK(name, Type, ...)                     \
@@ -91,30 +122,34 @@ struct StaticTopicSelector<BytesTopicTag> {
     ::umx::detail::InitConstruct<Type>(dst, __VA_ARGS__);          \
   }
 
-#define UMX_DETAIL_DEFINE_TOPIC_RAW(name, Type, depth_, flags_, init_fn_) \
-  static_assert(::std::is_destructible<Type>::value,                      \
-                "UMX topic Type must be destructible");                   \
-  static_assert((depth_) >= 1u, "UMX topic depth must be >= 1");          \
-  static_assert((depth_) > 1u ||                                          \
-                    ((flags_) & (UMX_BACKPRESSURE | UMX_LOSSLESS)) != 0u || \
-                    ::std::is_copy_constructible<Type>::value,            \
-                "UMX depth==1 snapshot requires copy-constructible Type"); \
-  static_assert(((flags_) == 0u || (flags_) == UMX_BACKPRESSURE || (flags_) == UMX_LOSSLESS),    \
+#define UMX_DETAIL_DEFINE_TOPIC_RAW(name, Type, depth_, flags_, init_fn_)      \
+  static_assert(::std::is_destructible<Type>::value,                           \
+                "UMX topic Type must be destructible");                        \
+  static_assert((depth_) >= 1u, "UMX topic depth must be >= 1");               \
+  static_assert((depth_) > 1u ||                                               \
+                    ((flags_) & (UMX_BACKPRESSURE | UMX_LOSSLESS)) != 0u ||    \
+                    ::std::is_copy_constructible<Type>::value,                 \
+                "UMX depth==1 snapshot requires copy-constructible Type");     \
+  static_assert(((flags_) == 0u || (flags_) == UMX_BACKPRESSURE ||             \
+                 (flags_) == UMX_LOSSLESS),                                    \
                 "UMX topic flags must be 0, UMX_BACKPRESSURE, or UMX_LOSSLESS"); \
-  static_assert(alignof(Type) <= 4096u,                                   \
-                "UMX topic Type alignment must be <= 4096");              \
-  UMX_DECLARE_TOPIC(name, Type);                                          \
-  const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name) = {                 \
-      "/" #name,                                                          \
-      ::umx::TypeHash<Type>(),                                            \
-      static_cast<uint32_t>(sizeof(Type)),                                \
-      static_cast<uint32_t>(depth_),                                      \
-      static_cast<uint16_t>(alignof(Type)),                               \
-      static_cast<uint8_t>(::umx::IsWireSafePod<Type>::value              \
-                               ? UMX_PAYLOAD_FIXED                        \
-                               : UMX_PAYLOAD_OBJECT),                     \
-      static_cast<uint8_t>((flags_) | UMX_DETAIL_META_STATIC_FLAG),       \
-      (init_fn_)}
+  static_assert(alignof(Type) <= 4096u,                                        \
+                "UMX topic Type alignment must be <= 4096");                   \
+  UMX_DECLARE_TOPIC(name, Type);                                               \
+  const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name) = {                      \
+      "/" #name,                                                               \
+      ::umx::TypeHash<Type>(),                                                 \
+      static_cast<uint32_t>(sizeof(Type)),                                     \
+      static_cast<uint32_t>(depth_),                                           \
+      static_cast<uint16_t>(alignof(Type)),                                    \
+      static_cast<uint8_t>(::umx::IsWireSafePod<Type>::value                   \
+                               ? UMX_PAYLOAD_FIXED                             \
+                               : UMX_PAYLOAD_OBJECT),                          \
+      static_cast<uint8_t>((flags_) | UMX_DETAIL_META_STATIC_FLAG),            \
+      (init_fn_)};                                                             \
+  const struct umx_engine_ops_s *const UMX_PP_CAT(umx_engine_, name) =         \
+      ::umx::detail::SelectEngineOps<Type>(static_cast<uint32_t>(depth_),      \
+                                           static_cast<uint32_t>(flags_))
 
 #define UMX_DETAIL_DEFINE_BYTES_2(name, arena_) \
   UMX_DETAIL_DEFINE_BYTES_3(name, arena_, 0u)
@@ -122,7 +157,8 @@ struct StaticTopicSelector<BytesTopicTag> {
 #define UMX_DETAIL_DEFINE_BYTES_3(name, arena_, flags_)                       \
   static_assert((arena_) > 0u && (arena_) <= (1u << 29u),                     \
                 "UMX bytes arena_bytes must be in (0, 512 MiB]");              \
-  static_assert(((flags_) == 0u || (flags_) == UMX_BACKPRESSURE || (flags_) == UMX_LOSSLESS),        \
+  static_assert(((flags_) == 0u || (flags_) == UMX_BACKPRESSURE ||            \
+                 (flags_) == UMX_LOSSLESS),                                   \
                 "UMX bytes topic flags must be 0, UMX_BACKPRESSURE, or UMX_LOSSLESS"); \
   UMX_DECLARE_BYTES_TOPIC(name);                                              \
   const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name) = {                     \
@@ -133,18 +169,23 @@ struct StaticTopicSelector<BytesTopicTag> {
       8u,                                                                     \
       static_cast<uint8_t>(UMX_PAYLOAD_BYTES),                                \
       static_cast<uint8_t>((flags_) | UMX_DETAIL_META_STATIC_FLAG),           \
-      nullptr}
+      nullptr};                                                               \
+  const struct umx_engine_ops_s *const UMX_PP_CAT(umx_engine_, name) =        \
+      ::umx::detail::SelectBytesEngineOps(static_cast<uint32_t>(flags_))
 
-#define UMX_ID(name) \
-  (::umx::detail::StaticTopicSelector<UMX_PP_CAT(umx_type_, name)>::Make(&UMX_PP_CAT(umx_topic_, name)))
+#define UMX_ID(name)                                                       \
+  (::umx::detail::StaticTopicSelector<UMX_PP_CAT(umx_type_, name)>::Make(  \
+      &UMX_PP_CAT(umx_topic_, name), UMX_PP_CAT(umx_engine_, name)))
 
 #else /* Pure C11 */
 
-#define UMX_DECLARE_TOPIC(name, Type) \
-  extern const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name)
+#define UMX_DECLARE_TOPIC(name, Type)                                         \
+  extern const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name);                 \
+  extern const struct umx_engine_ops_s *const UMX_PP_CAT(umx_engine_, name)
 
-#define UMX_DECLARE_BYTES_TOPIC(name) \
-  extern const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name)
+#define UMX_DECLARE_BYTES_TOPIC(name)                                         \
+  extern const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name);                 \
+  extern const struct umx_engine_ops_s *const UMX_PP_CAT(umx_engine_, name)
 
 #define UMX_DETAIL_MAKE_THUNK(name, Type, ...) \
   static void UMX_PP_CAT(umx_init_thunk_, name)(void *dst) { \
@@ -152,22 +193,30 @@ struct StaticTopicSelector<BytesTopicTag> {
     memcpy(dst, &umx_init_val_, sizeof(umx_init_val_));      \
   }
 
-#define UMX_DETAIL_DEFINE_TOPIC_RAW(name, Type, depth_, flags_, init_fn_) \
-  _Static_assert((depth_) >= 1u, "UMX topic depth must be >= 1");         \
-  _Static_assert(((flags_) == 0u || (flags_) == UMX_BACKPRESSURE || (flags_) == UMX_LOSSLESS),   \
+#define UMX_DETAIL_DEFINE_TOPIC_RAW(name, Type, depth_, flags_, init_fn_)      \
+  _Static_assert((depth_) >= 1u, "UMX topic depth must be >= 1");              \
+  _Static_assert(((flags_) == 0u || (flags_) == UMX_BACKPRESSURE ||            \
+                  (flags_) == UMX_LOSSLESS),                                   \
                  "UMX topic flags must be 0, UMX_BACKPRESSURE, or UMX_LOSSLESS"); \
-  _Static_assert(_Alignof(Type) <= 4096u,                                 \
-                 "UMX topic Type alignment must be <= 4096");             \
-  extern const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name);             \
-  const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name) = {                 \
-      "/" #name,                                                          \
-      0u,                                                                 \
-      (uint32_t)sizeof(Type),                                             \
-      (uint32_t)(depth_),                                                 \
-      (uint16_t)_Alignof(Type),                                           \
-      (uint8_t)UMX_PAYLOAD_FIXED,                                         \
-      (uint8_t)((flags_) | UMX_DETAIL_META_STATIC_FLAG),                  \
-      (init_fn_)}
+  _Static_assert(_Alignof(Type) <= 4096u,                                      \
+                 "UMX topic Type alignment must be <= 4096");                  \
+  UMX_DECLARE_TOPIC(name, Type);                                               \
+  const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name) = {                      \
+      "/" #name,                                                               \
+      0u,                                                                      \
+      (uint32_t)sizeof(Type),                                                  \
+      (uint32_t)(depth_),                                                      \
+      (uint16_t)_Alignof(Type),                                                \
+      (uint8_t)UMX_PAYLOAD_FIXED,                                              \
+      (uint8_t)((flags_) | UMX_DETAIL_META_STATIC_FLAG),                       \
+      (init_fn_)};                                                             \
+  const struct umx_engine_ops_s *const UMX_PP_CAT(umx_engine_, name) =         \
+      ((uint32_t)(depth_) == 1u && (uint32_t)(flags_) == 0u)                   \
+          ? ((sizeof(Type) <= 4u && _Alignof(Type) <= 4u)                      \
+                 ? &umx_engine_snap_u32_ops                                    \
+                 : &umx_engine_snap_pod_ops)                                   \
+          : (((uint32_t)(flags_) == 0u) ? &umx_engine_slot_fixed_ops           \
+                                        : &umx_engine_mpmc_ring_ops)
 
 #define UMX_DETAIL_DEFINE_BYTES_2(name, arena_) \
   UMX_DETAIL_DEFINE_BYTES_3(name, arena_, 0u)
@@ -175,9 +224,10 @@ struct StaticTopicSelector<BytesTopicTag> {
 #define UMX_DETAIL_DEFINE_BYTES_3(name, arena_, flags_)                     \
   _Static_assert((arena_) > 0u && (arena_) <= (1u << 29u),                  \
                  "UMX bytes arena_bytes must be in (0, 512 MiB]");           \
-  _Static_assert(((flags_) == 0u || (flags_) == UMX_BACKPRESSURE || (flags_) == UMX_LOSSLESS),     \
+  _Static_assert(((flags_) == 0u || (flags_) == UMX_BACKPRESSURE ||         \
+                  (flags_) == UMX_LOSSLESS),                                \
                  "UMX bytes topic flags must be 0, UMX_BACKPRESSURE, or UMX_LOSSLESS"); \
-  extern const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name);               \
+  UMX_DECLARE_BYTES_TOPIC(name);                                            \
   const umx_topic_meta_t UMX_PP_CAT(umx_topic_, name) = {                   \
       "/" #name,                                                            \
       0u,                                                                   \
@@ -186,7 +236,10 @@ struct StaticTopicSelector<BytesTopicTag> {
       8u,                                                                   \
       (uint8_t)UMX_PAYLOAD_BYTES,                                           \
       (uint8_t)((flags_) | UMX_DETAIL_META_STATIC_FLAG),                    \
-      NULL}
+      NULL};                                                                \
+  const struct umx_engine_ops_s *const UMX_PP_CAT(umx_engine_, name) =      \
+      ((uint32_t)(flags_) == 0u) ? &umx_engine_slot_bytes_ops               \
+                                 : &umx_engine_mpmc_ring_ops
 
 #define UMX_ID(name) (&UMX_PP_CAT(umx_topic_, name))
 

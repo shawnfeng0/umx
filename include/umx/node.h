@@ -30,6 +30,7 @@ struct ChannelBacking;
 struct DomainContext;
 class NotifyHub;
 struct RawChannelConfig;
+struct EngineAccess;
 class LoanBase;
 class PublisherBase;
 class SubscriberBase;
@@ -109,6 +110,7 @@ class BytesView {
  private:
   friend class detail::SubscriberBase;
   friend struct detail::SubOps;
+  friend struct detail::EngineAccess;
   friend class RawSubscriber;
   friend class BytesSubscriber;
   void MoveFrom(BytesView &other) noexcept;
@@ -170,6 +172,7 @@ class WakerRegistration {
 
  private:
   friend struct detail::NodeAccess;
+  friend struct detail::EngineAccess;
   friend class detail::SubscriberBase;
   umx_err RegisterBase(const detail::SubscriberBase &sub,
                        const umx_waker_t &waker,
@@ -198,6 +201,7 @@ struct RawChannelConfig {
   const umx_topic_meta_t *static_meta{nullptr};
   const ObjectTypeOps *object_ops{nullptr};
   umx_init_fn_t init_fn{nullptr};
+  const struct umx_engine_ops_s *engine_ops{nullptr};
 };
 
 class LoanBase {
@@ -248,6 +252,7 @@ class LoanBase {
     kObjRing = 9u,
   };
 
+  friend struct EngineAccess;
   friend class PublisherBase;
   template <typename T>
   friend class umx::Loan;
@@ -257,6 +262,7 @@ class LoanBase {
   friend class umx::BytesPublisher;
 
   void MoveFrom(LoanBase &other) noexcept;
+  void FinishSend(umx_err rc) noexcept;
 
   ChannelBacking *backing_{nullptr};
   void *user_ptr_{nullptr};
@@ -311,11 +317,17 @@ class PublisherBase {
   umx_err LoanVar(uint32_t size, LoanBase *out) noexcept;
 
   umx_err PublishFixed(const void *data, size_t size) noexcept;
-  umx_err PublishObjectCopy(const void *src) noexcept;
-  umx_err PublishObjectMove(void *src) noexcept;
+  umx_err PublishObject(void *src, bool is_move) noexcept;
+  umx_err PublishObjectCopy(const void *src) noexcept {
+    return PublishObject(const_cast<void *>(src), false);
+  }
+  umx_err PublishObjectMove(void *src) noexcept {
+    return PublishObject(src, true);
+  }
   umx_err PublishVar(const void *data, size_t size) noexcept;
 
  private:
+  friend struct EngineAccess;
   friend class umx::Node;
   template <typename T>
   friend class umx::Publisher;
@@ -327,44 +339,27 @@ class PublisherBase {
 
 class SubscriberBase {
  public:
+  static constexpr size_t kMpmcGroupSlotBytes =
+      (sizeof(void *) == 4u) ? 28u : 40u;
+
   SubscriberBase() noexcept = default;
   ~SubscriberBase() noexcept { Close(); }
 
   SubscriberBase(const SubscriberBase &) = delete;
   SubscriberBase &operator=(const SubscriberBase &) = delete;
 
-  SubscriberBase(SubscriberBase &&other) noexcept
-      : backing_(other.backing_),
-        mpmc_reader_(other.mpmc_reader_),
-        slot_next_seq_(other.slot_next_seq_),
-        slot_dropped_(other.slot_dropped_),
-        err_(other.err_) {
-    other.backing_ = nullptr;
-    other.mpmc_reader_ = nullptr;
-    other.slot_next_seq_ = 0u;
-    other.slot_dropped_ = 0u;
-    other.err_ = UMX_ERR_INVALID;
-  }
+  SubscriberBase(SubscriberBase &&other) noexcept { MoveFrom(other); }
   SubscriberBase &operator=(SubscriberBase &&other) noexcept {
     if (this != &other) {
       Close();
-      backing_ = other.backing_;
-      mpmc_reader_ = other.mpmc_reader_;
-      slot_next_seq_ = other.slot_next_seq_;
-      slot_dropped_ = other.slot_dropped_;
-      err_ = other.err_;
-      other.backing_ = nullptr;
-      other.mpmc_reader_ = nullptr;
-      other.slot_next_seq_ = 0u;
-      other.slot_dropped_ = 0u;
-      other.err_ = UMX_ERR_INVALID;
+      MoveFrom(other);
     }
     return *this;
   }
 
-  bool valid() const noexcept { return backing_ != nullptr && err_ == UMX_OK; }
+  bool valid() const noexcept { return backing_ != nullptr && err_code_ == 0; }
   explicit operator bool() const noexcept { return valid(); }
-  umx_err error() const noexcept { return err_; }
+  umx_err error() const noexcept { return static_cast<umx_err>(err_code_); }
   void Close() noexcept;
 
   TopicInfo Info() const noexcept;
@@ -419,13 +414,25 @@ class SubscriberBase {
   friend class umx::RawSubscriber;
   friend class umx::WakerRegistration;
   friend struct NodeAccess;
+  friend struct EngineAccess;
   friend struct SubOps;
 
+  void MoveFrom(SubscriberBase &other) noexcept;
+  void SetError(umx_err err) noexcept { err_code_ = static_cast<int16_t>(err); }
+
   ChannelBacking *backing_{nullptr};
-  void *mpmc_reader_{nullptr};
-  uint32_t slot_next_seq_{0u};
-  uint32_t slot_dropped_{0u};
-  umx_err err_{UMX_ERR_INVALID};
+  union State {
+    struct {
+      uint32_t next_seq;
+      uint32_t dropped;
+    } slot;
+    struct {
+      void *primary_pin;
+      alignas(void *) uint8_t group_storage[kMpmcGroupSlotBytes];
+    } mpmc;
+  } state_{};
+  int16_t err_code_{static_cast<int16_t>(UMX_ERR_INVALID)};
+  uint8_t sub_flags_{0u};
 };
 
 }  // namespace detail
@@ -980,7 +987,7 @@ class Node {
     Subscriber<T> sub;
     const umx_err rc = OpenSubscriberRaw(topic.name(), MakeTopicRawConfig(topic),
                                          opts, &sub.base_);
-    if (rc != UMX_OK) sub.base_.err_ = rc;
+    if (rc != UMX_OK) sub.base_.SetError(rc);
     return sub;
   }
 
@@ -1041,7 +1048,7 @@ class Node {
     const umx_err rc = OpenSubscriberRaw(
         topic.name(), MakeBytesRawConfig(topic, Encoding::kRawBytes), opts,
         &sub.base_);
-    if (rc != UMX_OK) sub.base_.err_ = rc;
+    if (rc != UMX_OK) sub.base_.SetError(rc);
     return sub;
   }
 
@@ -1063,7 +1070,7 @@ class Node {
       const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
     RawSubscriber sub;
     const umx_err rc = OpenDynamicSubscriberRaw(path, opts, &sub.base_);
-    if (rc != UMX_OK) sub.base_.err_ = rc;
+    if (rc != UMX_OK) sub.base_.SetError(rc);
     return sub;
   }
 
@@ -1085,6 +1092,7 @@ class Node {
     raw.depth = cfg.depth;
     raw.flags = cfg.flags;
     raw.object_ops = detail::GetObjectTypeOps<T>();
+    raw.engine_ops = detail::SelectEngineOps<T>(cfg.depth, cfg.flags);
     return RequiredStaticBytesRaw(raw, nullptr);
   }
 
@@ -1106,6 +1114,7 @@ class Node {
     raw.payload_align = cfg.align;
     raw.depth = static_cast<uint32_t>(cfg.arena_bytes);
     raw.flags = cfg.flags;
+    raw.engine_ops = detail::SelectBytesEngineOps(cfg.flags);
     return RequiredStaticBytesRaw(raw, nullptr);
   }
 
@@ -1162,6 +1171,7 @@ class Node {
 
  private:
   friend struct detail::NodeAccess;
+  friend struct detail::EngineAccess;
 
   static size_t RequiredStaticBytesRaw(
       const detail::RawChannelConfig &cfg,
@@ -1197,6 +1207,7 @@ class Node {
     raw.static_meta = detail::TopicAccess::StaticMeta(topic);
     raw.object_ops = detail::GetObjectTypeOps<T>();
     raw.init_fn = detail::TopicAccess::InitFn(topic);
+    raw.engine_ops = detail::TopicAccess::EngineOps(topic);
     return raw;
   }
 
@@ -1214,6 +1225,7 @@ class Node {
     raw.static_meta = detail::TopicAccess::StaticMeta(topic);
     raw.object_ops = nullptr;
     raw.init_fn = nullptr;
+    raw.engine_ops = detail::TopicAccess::EngineOps(topic);
     return raw;
   }
 

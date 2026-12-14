@@ -96,6 +96,14 @@ typedef struct umx_topic_meta_s {
   umx_init_fn_t init_fn;  /**< Optional lazy initializer callback (NULL = no init value) */
 } umx_topic_meta_t;
 
+struct umx_engine_ops_s;
+extern const struct umx_engine_ops_s umx_engine_snap_u32_ops;
+extern const struct umx_engine_ops_s umx_engine_snap_pod_ops;
+extern const struct umx_engine_ops_s umx_engine_snap_obj_ops;
+extern const struct umx_engine_ops_s umx_engine_slot_fixed_ops;
+extern const struct umx_engine_ops_s umx_engine_slot_bytes_ops;
+extern const struct umx_engine_ops_s umx_engine_mpmc_ring_ops;
+
 // ============================================================================
 // Pluggable Silent-by-Default Diagnostic Log Hook (Zero printf in library)
 // ============================================================================

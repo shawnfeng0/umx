@@ -1,7 +1,7 @@
 /**
  * @file wake.h
  * Internal zero-RMW channel wakeup primitives built on
- * detail::ChannelHotHeader::{bell, waiters}.
+ * detail::ChannelHotHeader::{published_count, notify_flags}.
  */
 
 #pragma once
@@ -21,12 +21,14 @@ class WaitItem;
 namespace detail {
 
 struct ChannelBacking;
+struct DomainContext;
 class SubscriberBase;
 
 constexpr size_t kMaxWaitAnyChannels = 128u;
 
 struct WaitChannelItem {
   ChannelHotHeader *hot{nullptr};
+  DomainContext *domain{nullptr};
   bool (*pred)(void *ctx){nullptr};
   void *ctx{nullptr};
 };
@@ -40,6 +42,12 @@ void ReleaseChannelBacking(ChannelBacking *b) noexcept;
 
 /// Notification fast-path: zero atomic RMWs when no watchers or DirectSlot exist.
 void NotifyChannel(ChannelHotHeader *hot) noexcept;
+
+/// Domain-aware wait bell (resolves or lazily initializes domain's NotifyHub).
+umx_err WaitChannelBellForDomain(DomainContext *domain, ChannelHotHeader *hot,
+                                 bool (*pred)(void *ctx), void *ctx,
+                                 int64_t timeout_ns,
+                                 const std::atomic<bool> *cancel = nullptr) noexcept;
 
 /// Wait until `pred(ctx)` returns true, `timeout_ns` expires, or interrupted by
 /// signal (`EINTR`) / `*cancel == true`.

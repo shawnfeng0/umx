@@ -104,7 +104,9 @@ EventHandle EventLoop::AddWatcher(
   if (!backing) {
     return EventHandle{};
   }
-  detail::NotifyHub *hub = detail::ResolveHubForHot(item.hot);
+  detail::NotifyHub *hub = item.domain
+                               ? detail::EnsureDomainNotifyHub(item.domain)
+                               : detail::ResolveHubForHot(item.hot);
   if (!hub) {
     detail::ReleaseChannelBacking(backing);
     return EventHandle{};
@@ -537,7 +539,7 @@ umx_err EventLoop::RunOnce(int64_t timeout_ns,
       for (WatcherEntry *w = watchers_head_; w != nullptr; w = w->next) {
         if (!w->active || w->pending_delete) continue;
         if (!retry_hub) {
-          detail::NotifyHub *hub = detail::ResolveHubForHot(w->wait_item.hot);
+          detail::NotifyHub *hub = w->notify_hub;
           if (hub && hub->NeedLazyRetry()) {
             retry_hub = hub;
             retry_backing = w->backing;
