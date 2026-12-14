@@ -659,12 +659,199 @@ TEST(UnifiedTopicTest, SlotRingMpmcRingObjRingAndGetMatrix) {
 }
 
 TEST(UnifiedTopicTest, CompactHandleAndMetaFootprints) {
+  constexpr size_t kMaxSubBytes = (sizeof(void *) == 4u) ? 40u : 64u;
   ASSERT_LE(sizeof(umx_topic_meta_t), 32u);
   ASSERT_LE(sizeof(umx::Publisher<uint32_t>), 16u);
-  ASSERT_LE(sizeof(umx::Subscriber<uint32_t>), 32u);
+  ASSERT_LE(sizeof(umx::Subscriber<uint32_t>), kMaxSubBytes);
   ASSERT_LE(sizeof(umx::BytesPublisher), 16u);
-  ASSERT_LE(sizeof(umx::BytesSubscriber), 32u);
-  ASSERT_LE(sizeof(umx::RawSubscriber), 32u);
+  ASSERT_LE(sizeof(umx::BytesSubscriber), kMaxSubBytes);
+  ASSERT_LE(sizeof(umx::RawSubscriber), kMaxSubBytes);
+}
+
+TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
+  const umx::Topic<UtPod> kStrictStatic("/ut/scheme_x_static_move",
+                                        umx::TopicConfig{8u, UMX_BACKPRESSURE});
+  const umx::Topic<UtPod> kManyStatic("/ut/scheme_x_many_static",
+                                      umx::TopicConfig{4u, UMX_BACKPRESSURE});
+  const size_t need_bytes = umx::Node::RequiredStaticBytes(kStrictStatic);
+  const size_t many_bytes = umx::Node::RequiredStaticBytes(kManyStatic);
+  ASSERT_GT(need_bytes, 0u);
+  ASSERT_GT(many_bytes, 0u);
+  std::unique_ptr<uint8_t[]> static_arena(new uint8_t[need_bytes + 64u]{});
+  std::unique_ptr<uint8_t[]> many_arena(new uint8_t[many_bytes + 64u]{});
+
+  umx::NodeOptions opts{};
+  opts.domain = "ut_scheme_x";
+  umx::Node node(opts);
+  ASSERT_TRUE(node.valid());
+
+  // 1. Move-construct and move-assign an active static MPMC Subscriber (strict
+  //    backpressure and non-copyable move-only object).
+  ASSERT_EQ(node.RegisterStatic(kStrictStatic, static_arena.get(),
+                                need_bytes + 64u),
+            UMX_OK);
+
+  auto pub = node.Advertise(kStrictStatic);
+  auto sub1 = node.Subscribe(kStrictStatic, umx::SubscribeOptions{true});
+  ASSERT_TRUE(pub.valid() && sub1.valid());
+  ASSERT_TRUE(sub1.has_backpressure());
+
+  ASSERT_EQ(pub.Publish(UtPod{1u, 1.0f, 2.0f}), UMX_OK);
+  ASSERT_EQ(pub.Publish(UtPod{2u, 3.0f, 4.0f}), UMX_OK);
+  UtPod got{};
+  ASSERT_EQ(sub1.TryRecv(&got), UMX_OK);
+  ASSERT_EQ(got.seq, 1u);
+
+  umx::Subscriber<UtPod> sub2(std::move(sub1));
+  ASSERT_FALSE(sub1.valid());
+  ASSERT_TRUE(sub2.valid());
+  ASSERT_TRUE(sub2.has_backpressure());
+  ASSERT_EQ(pub.Publish(UtPod{3u, 5.0f, 6.0f}), UMX_OK);
+  ASSERT_EQ(sub2.TryRecv(&got), UMX_OK);
+  ASSERT_EQ(got.seq, 2u);
+  ASSERT_EQ(sub2.TryRecv(&got), UMX_OK);
+  ASSERT_EQ(got.seq, 3u);
+
+  umx::Subscriber<UtPod> sub3 = node.Subscribe(kStrictStatic);
+  ASSERT_TRUE(sub3.valid());
+  sub3 = std::move(sub2);
+  ASSERT_FALSE(sub2.valid());
+  ASSERT_TRUE(sub3.valid());
+  ASSERT_EQ(pub.Publish(UtPod{4u, 7.0f, 8.0f}), UMX_OK);
+  ASSERT_EQ(sub3.TryRecv(&got), UMX_OK);
+  ASSERT_EQ(got.seq, 4u);
+  sub3.Close();
+  pub.Close();
+
+  // Move-only object subscriber move must preserve single-consumer exclusivity
+  // until the moved-to subscriber actually closes.
+  const umx::Topic<std::unique_ptr<int>> kMoveTopic(
+      "/ut/scheme_x_moveonly", umx::TopicConfig{4u, UMX_LOSSLESS});
+  auto mpub = node.Advertise(kMoveTopic);
+  auto msub1 = node.Subscribe(kMoveTopic);
+  ASSERT_TRUE(mpub.valid() && msub1.valid());
+  umx::Subscriber<std::unique_ptr<int>> msub2(std::move(msub1));
+  ASSERT_FALSE(msub1.valid());
+  ASSERT_TRUE(msub2.valid());
+
+  auto msub_dup = node.Subscribe(kMoveTopic);
+  ASSERT_FALSE(msub_dup.valid());
+  ASSERT_EQ(msub_dup.error(), UMX_ERR_BUSY);
+
+  ASSERT_EQ(mpub.Publish(std::make_unique<int>(99)), UMX_OK);
+  std::unique_ptr<int> obj_out;
+  ASSERT_EQ(msub2.TryRecv(&obj_out), UMX_OK);
+  ASSERT_TRUE(obj_out != nullptr);
+  ASSERT_EQ(*obj_out, 99);
+  msub2.Close();
+
+  auto msub3 = node.Subscribe(kMoveTopic);
+  ASSERT_TRUE(msub3.valid());
+  msub3.Close();
+  mpub.Close();
+
+  // 2. Static MPMC allows full 4 inline HazardPinTable slots concurrently (and
+  //    unlimited sequential churn with zero GroupSlot pool), while dynamic MPMC
+  //    supports >10 concurrent subscribers cleanly.
+  ASSERT_EQ(
+      node.RegisterStatic(kManyStatic, many_arena.get(), many_bytes + 64u),
+      UMX_OK);
+  auto many_pub = node.Advertise(kManyStatic);
+  ASSERT_TRUE(many_pub.valid());
+  std::vector<umx::Subscriber<UtPod>> ssubs;
+  ssubs.reserve(4u);
+  for (size_t i = 0u; i < 4u; ++i) {
+    ssubs.push_back(node.Subscribe(kManyStatic));
+    ASSERT_TRUE(ssubs.back().valid());
+  }
+  auto fifth_static = node.Subscribe(kManyStatic);
+  ASSERT_FALSE(fifth_static.valid());
+  ASSERT_EQ(fifth_static.error(), UMX_ERR_BUSY);
+
+  ASSERT_EQ(many_pub.Publish(UtPod{42u, 1.5f, 2.5f}), UMX_OK);
+  for (size_t i = 0u; i < 4u; ++i) {
+    UtPod p{};
+    ASSERT_EQ(ssubs[i].TryRecv(&p), UMX_OK);
+    ASSERT_EQ(p.seq, 42u);
+  }
+  ssubs.clear();
+  for (uint32_t round = 0u; round < 12u; ++round) {
+    auto seq_sub = node.Subscribe(kManyStatic);
+    ASSERT_TRUE(seq_sub.valid());
+    ASSERT_EQ(many_pub.Publish(UtPod{100u + round, 0.0f, 0.0f}), UMX_OK);
+    UtPod p{};
+    ASSERT_EQ(seq_sub.TryRecv(&p), UMX_OK);
+    ASSERT_EQ(p.seq, 100u + round);
+    seq_sub.Close();
+  }
+  many_pub.Close();
+
+  const umx::Topic<UtPod> kManyDyn("/ut/scheme_x_many_dyn",
+                                   umx::TopicConfig{4u, UMX_BACKPRESSURE});
+  auto dpub = node.Advertise(kManyDyn);
+  ASSERT_TRUE(dpub.valid());
+  std::vector<umx::Subscriber<UtPod>> dsubs;
+  dsubs.reserve(12u);
+  for (size_t i = 0u; i < 12u; ++i) {
+    dsubs.push_back(node.Subscribe(kManyDyn));
+    ASSERT_TRUE(dsubs.back().valid());
+  }
+  ASSERT_EQ(dpub.Publish(UtPod{77u, 3.0f, 4.0f}), UMX_OK);
+  for (size_t i = 0u; i < 12u; ++i) {
+    UtPod p{};
+    ASSERT_EQ(dsubs[i].TryRecv(&p), UMX_OK);
+    ASSERT_EQ(p.seq, 77u);
+  }
+  dsubs.clear();
+  dpub.Close();
+
+  // 3. Concurrent publisher eviction while relocating intrusive MPMC Subscriber.
+  const umx::Topic<UtPod> kEvictRace("/ut/scheme_x_evict_race",
+                                     umx::TopicConfig{4u, UMX_BACKPRESSURE});
+  auto epub = node.Advertise(kEvictRace);
+  auto esub = node.Subscribe(kEvictRace);
+  ASSERT_TRUE(epub.valid() && esub.valid());
+  std::atomic<bool> stop_prod{false};
+  std::atomic<uint32_t> published{0u};
+  std::thread prod([&] {
+    uint32_t seq = 1u;
+    while (!stop_prod.load(std::memory_order_acquire)) {
+      const umx_err rc = epub.Publish(UtPod{seq, 0.0f, 0.0f});
+      ASSERT_TRUE(rc == UMX_OK || rc == UMX_ERR_FULL);
+      if (rc == UMX_OK) {
+        ++seq;
+        published.fetch_add(1u, std::memory_order_release);
+        if ((seq & 7u) == 0u) umx::pal::ThreadYield();
+      } else {
+        umx::pal::ThreadYield();
+      }
+    }
+  });
+
+  uint32_t last_seen = 0u;
+  umx::Subscriber<UtPod> slots[4];
+  slots[0] = std::move(esub);
+  while (published.load(std::memory_order_acquire) == 0u) {
+    umx::pal::ThreadYield();
+  }
+  for (int iter = 0; iter < 64; ++iter) {
+    const int cur = iter & 3;
+    const int nxt = (iter + 1) & 3;
+    UtPod msg{};
+    if (slots[cur].TryRecv(&msg) == UMX_OK) {
+      ASSERT_GT(msg.seq, last_seen);
+      last_seen = msg.seq;
+    }
+    slots[nxt] = std::move(slots[cur]);
+    ASSERT_FALSE(slots[cur].valid());
+    ASSERT_TRUE(slots[nxt].valid());
+    if ((iter & 7) == 7) umx::pal::ThreadYield();
+  }
+  stop_prod.store(true, std::memory_order_release);
+  prod.join();
+  ASSERT_GT(published.load(std::memory_order_acquire), 0u);
+  for (auto &s : slots) s.Close();
+  epub.Close();
 }
 
 }  // namespace

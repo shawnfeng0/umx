@@ -1138,5 +1138,148 @@ TEST(UmxNotifyDispatcherTest, ConcurrentPublishWhileClosingCustomDomainNode) {
   }
 }
 
+TEST(UmxNotifyDispatcherTest, ResetForReuseClearsModeStatsAndState) {
+  umx::detail::NotifyHub hub(0u);
+  uint32_t dyn_id = 0u;
+  ASSERT_TRUE(umx::detail::RegisterDynamicHub(&hub, &dyn_id));
+  umx::DispatcherOptions opts{};
+  ASSERT_EQ(hub.Configure(opts, umx::DispatcherMode::kLazy, 0u), UMX_OK);
+
+  umx::detail::ChannelHotHeader hot{};
+  umx::detail::WatcherNode node{};
+  std::atomic<uint32_t> hits{0u};
+  const umx_waker_t waker = umx::MakeCallbackWaker(
+      [](void *ctx, void *) {
+        static_cast<std::atomic<uint32_t> *>(ctx)->fetch_add(
+            1u, std::memory_order_relaxed);
+      },
+      &hits);
+  ASSERT_EQ(hub.RegisterWatcher(&hot, &node, waker, /*wake_on_add=*/false),
+            UMX_OK);
+  ASSERT_TRUE(hub.running() ||
+              hub.StartDispatcher(nullptr, true) == UMX_OK);
+  hot.published_count.store(1u, std::memory_order_release);
+  umx::detail::NotifyHotHeader(&hot);
+
+  const auto dl1 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (hits.load(std::memory_order_acquire) == 0u &&
+         std::chrono::steady_clock::now() < dl1) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_GE(hits.load(std::memory_order_acquire), 1u);
+  ASSERT_GE(hub.stats().dispatched_events, 1u);
+
+  hub.UnregisterWatcher(&node);
+  hub.UnbindTopicSlot(&hot);
+
+  hub.ResetForReuse();
+  ASSERT_FALSE(hub.running());
+  ASSERT_EQ(hub.stats().dispatched_events, 0u);
+  ASSERT_EQ(hub.stats().rescan_all_count, 0u);
+  ASSERT_EQ(hub.stats().event_overflow_count, 0u);
+
+  // Reuse in kExplicitOnly mode: RegisterWatcher before StartDispatcher must
+  // fail with UMX_ERR_STATE, then succeed after StartDispatcher().
+  ASSERT_EQ(
+      hub.Configure(opts, umx::DispatcherMode::kExplicitOnly, 0u), UMX_OK);
+  ASSERT_EQ(hub.RegisterWatcher(&hot, &node, waker, false), UMX_ERR_STATE);
+  ASSERT_EQ(hub.StartDispatcher(&opts, true), UMX_OK);
+  ASSERT_TRUE(hub.running());
+  ASSERT_EQ(hub.RegisterWatcher(&hot, &node, waker, false), UMX_OK);
+  hits.store(0u, std::memory_order_release);
+  hot.published_count.store(2u, std::memory_order_release);
+  umx::detail::NotifyHotHeader(&hot);
+
+  const auto dl2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (hits.load(std::memory_order_acquire) == 0u &&
+         std::chrono::steady_clock::now() < dl2) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_GE(hits.load(std::memory_order_acquire), 1u);
+  hub.UnregisterWatcher(&node);
+  hub.UnbindTopicSlot(&hot);
+
+  // Reuse in kExternal mode.
+  hub.ResetForReuse();
+  ASSERT_EQ(hub.Configure(opts, umx::DispatcherMode::kExternal, 0u), UMX_OK);
+  ASSERT_EQ(hub.RegisterWatcher(&hot, &node, waker, false), UMX_OK);
+  hits.store(0u, std::memory_order_release);
+  hot.published_count.store(3u, std::memory_order_release);
+  umx::detail::NotifyHotHeader(&hot);
+  ASSERT_EQ(hub.DrainExternal(), UMX_OK);
+  ASSERT_GE(hits.load(std::memory_order_acquire), 1u);
+  hub.UnregisterWatcher(&node);
+  hub.UnbindTopicSlot(&hot);
+  hub.Shutdown();
+}
+
+TEST(UmxNotifyDispatcherTest, IntrusiveControlQueueUnlimitedStorm) {
+  umx::NodeOptions nopts{};
+  nopts.domain = "ctrl_storm_dom";
+  nopts.dispatcher_mode = umx::DispatcherMode::kExplicitOnly;
+  umx::Node node(nopts);
+  ASSERT_TRUE(node.valid());
+
+  ASSERT_EQ(node.StartDispatcher(), UMX_OK);
+
+  constexpr size_t kCount = 48u;
+  std::vector<umx::Publisher<TestPod>> pubs;
+  std::vector<umx::Subscriber<TestPod>> subs;
+  umx::WakerRegistration regs[kCount];
+  std::atomic<uint32_t> hits[kCount]{};
+  pubs.reserve(kCount);
+  subs.reserve(kCount);
+
+  for (size_t i = 0u; i < kCount; ++i) {
+    char name[48];
+    std::snprintf(name, sizeof(name), "/storm/t_%zu", i);
+    pubs.push_back(node.Advertise<TestPod>(name, umx::TopicConfig{2u}));
+    subs.push_back(node.Subscribe<TestPod>(name, umx::TopicConfig{2u}));
+    ASSERT_TRUE(pubs.back().valid() && subs.back().valid());
+    ASSERT_EQ(regs[i].Register(
+                  subs.back(),
+                  umx::MakeCallbackWaker(
+                      [](void *ctx, void *) {
+                        static_cast<std::atomic<uint32_t> *>(ctx)->fetch_add(
+                            1u, std::memory_order_relaxed);
+                      },
+                      &hits[i])),
+              UMX_OK);
+  }
+
+  // Cancel half while concurrent registrations/publications storm the hub.
+  for (size_t i = 0u; i < kCount; i += 2u) {
+    regs[i].Unregister();
+    ASSERT_FALSE(regs[i].active());
+  }
+
+  for (size_t i = 1u; i < kCount; i += 2u) {
+    ASSERT_EQ(pubs[i].Publish(TestPod{static_cast<uint32_t>(i + 1u), 0u}),
+              UMX_OK);
+  }
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  for (;;) {
+    size_t done = 0u;
+    for (size_t i = 1u; i < kCount; i += 2u) {
+      if (hits[i].load(std::memory_order_acquire) >= 1u) {
+        ++done;
+      }
+    }
+    if (done == kCount / 2u || std::chrono::steady_clock::now() >= deadline) {
+      ASSERT_EQ(done, kCount / 2u);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  for (size_t i = 1u; i < kCount; i += 2u) {
+    regs[i].Unregister();
+  }
+  subs.clear();
+  pubs.clear();
+}
+
 }  // namespace
 
