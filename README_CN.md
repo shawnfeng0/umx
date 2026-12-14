@@ -13,12 +13,13 @@
 - **零代码生成与跨语言契约宏**：
   - 支持直接发布 Wire-Safe POD 结构体（编译期 GCC/Clang 归一化 `TypeHash<T>()` + `UMX_ASSERT_WIRE_POD` 防空洞），并通过**完全一致的无锁 `Topic<T>` 接口**承载 `std::shared_ptr`、`std::string` 与仅移动 `std::unique_ptr` 等非平凡 C++ 对象。
   - 提供 C11/C++17 通用声明定义宏 `UMX_DECLARE_TOPIC` / `UMX_DEFINE_TOPIC(name, T, depth [, UMX_BACKPRESSURE|UMX_LOSSLESS] [, UMX_INIT(...)])` 与 `UMX_DEFINE_BYTES_TOPIC(name, bytes [, flags])`，支持按 `Node` 懒初始化 `UMX_INIT(...)` 与 `umx::Get()` / `umx_topic_get()` 读取。
-- **五引擎自动分体存储（极小 RAM/Flash 占用）**：
+- **六大独立分体存储引擎（按需链接 + `--gc-sections` 极致裁切）**：
+  - `node.cc` 与公共宏仅依赖精简 `const umx_engine_ops_s*` 函数表（`umx_engine_{snap_u32,snap_pod,snap_obj,slot_fixed,slot_bytes,mpmc_ring}_ops`）及惰性 `g_notify_ops` 钩子；纯轮询工程自动剥离未用引擎、`NotifyHub` / `Wake` / `EventLoop` 与 C ABI：
   - `SnapU32`（`depth=1`，`<= 4 B` POD 单指令无等待读，Cortex-M3 整通道仅 **40 B**）；
   - `SnapPod`（`depth=1`，多字 POD 无等待槽置换）；
   - `SnapObj`（`depth=1`，可拷贝非平凡对象原子引用计数槽置换）；
-  - `SlotRing`（默认覆盖广播，`zeroring::detail::SlotPubSubRingCore`）；
-  - `MpmcRing`（`UMX_BACKPRESSURE` / `UMX_LOSSLESS` 策略以及排队/仅移动非平凡对象通道，统一基于 `zeroring::detail::MpmcRingCore` + `ObjectTypeOps`）。
+  - `SlotFixed` & `SlotBytes`（默认覆盖广播定长 POD 与多槽零拷贝变长 `zeroring::detail::SlotPubSubRingCore`）；
+  - `MpmcRing`（`UMX_BACKPRESSURE` / `UMX_LOSSLESS` 及排队/仅移动非平凡对象，基于 `zeroring::detail::MpmcRingCore` + `ObjectTypeOps`，Scheme X 侵入式 `GroupSlot` 彻底消除通道级读者池）。
 - **ISR 安全唤醒、`Waker`、`WaitAny` 与零线程 `EventLoop`**：
   - 无监听者时发布侧走零 RMW 快路径（`notify_flags == 0`）。
   - `umx::pal::WakeEvent::Signal()` 可在普通线程、POSIX 信号处理函数及 ARM Cortex-M NVIC 中断服务例程中无锁、不自旋调用。
@@ -117,12 +118,13 @@ timeout 120 bash tests/rtos/run_rtx5_qemu.sh   # 原生 Keil RTX5 PAL + NVIC 中
 
 | 指标 | 实测结果 | 测试环境 |
 |---|---:|---|
-| `SlotRing`（`depth=16`，32B `Publish + TryRecv`，P50 / P99） | **0.106 µs / 0.135 µs** | Linux x86_64, Release |
-| `MpmcRing`（`UMX_BACKPRESSURE`，32B `Publish + TryRecv`，P50 / P99） | **0.252 µs / 0.317 µs** | Linux x86_64, Release |
-| Cortex-M3 句柄与通道结构体占用 | `meta=24B pub=8B sub=20B snap_u32=40B snap_pod=116B slot4=285B` | `arm-none-eabi-g++` |
-| Zephyr v3.7.0 Cortex-M3 完整 14/14 冒烟固件 | **80,408 B (78.5 KiB) Flash / 39,816 B RAM** | QEMU `qemu_cortex_m3` |
-| Apache NuttX Cortex-M3 完整 14/14 冒烟固件 | **138,709 B text / 28,632 B RAM**（`0 __atomic_*_8`、`0 __cxa_guard_*`） | QEMU `lm3s6965evb` |
-| Keil RTX5 Cortex-M3 PAL (6/6 含真实 NVIC 中断) + UMX (14/14) | **98,868 B text / 105,280 B RAM**（`0 __atomic_*_8`、`0 __cxa_guard_*`） | QEMU `mps2-an385` |
+| `SlotRing`（`depth=16`，32B `Publish + TryRecv`，P50 / P99） | **0.106 µs / 0.111 µs** | Linux x86_64, Release |
+| `MpmcRing`（`UMX_BACKPRESSURE`，32B `Publish + TryRecv`，P50 / P99） | **0.250 µs / 0.353 µs** | Linux x86_64, Release |
+| Cortex-M3 句柄与通道结构体占用 | `meta=24B pub=8B sub=40B snap_u32=40B snap_pod=116B slot4=285B` | `arm-none-eabi-g++` |
+| Zephyr v3.7.0 Cortex-M3 完整 14/14 冒烟固件 | **79,820 B (78.0 KiB) Flash / 38,936 B RAM** | QEMU `qemu_cortex_m3` |
+| Apache NuttX Cortex-M3 完整 14/14 冒烟固件 | **137,953 B text / 27,736 B RAM**（`0 __atomic_*_8`、`0 __cxa_guard_*`） | QEMU `lm3s6965evb` |
+| Apache NuttX Cortex-M3 极简纯轮询固件（`SnapU32` + `SlotFixed`，`--gc-sections`） | **81,173 B text / 16,260 B RAM**（零 `NotifyHub` / `Mpmc` / `EventLoop`） | `arm-none-eabi-ld` |
+| Keil RTX5 Cortex-M3 PAL (6/6 含真实 NVIC 中断) + UMX (14/14, `-Os`) | **82,920 B text / 104,384 B RAM**（`0 __atomic_*_8`、`0 __cxa_guard_*`） | QEMU `mps2-an385` |
 
 ## 相关文档
 

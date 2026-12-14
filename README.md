@@ -13,12 +13,13 @@ English | [中文](README_CN.md)
 - **Zero code generation & cross-language macro contracts**:
   - Publish wire-safe C/C++ `struct`s directly (with compile-time GCC/Clang-normalized `TypeHash<T>()` and `UMX_ASSERT_WIRE_POD`) or non-trivial C++ objects (`std::shared_ptr`, `std::string`, move-only `std::unique_ptr`) through the **same** lock-free `Topic<T>` API.
   - Shared C11/C++17 contracts via `UMX_DECLARE_TOPIC` / `UMX_DEFINE_TOPIC(name, T, depth [, UMX_BACKPRESSURE|UMX_LOSSLESS] [, UMX_INIT(...)])` and `UMX_DEFINE_BYTES_TOPIC(name, bytes [, flags])`, with lazy per-`Node` `UMX_INIT(...)` and `umx::Get()` / `umx_topic_get()`.
-- **Five specialized zero-boilerplate internal engines**:
+- **Six split zero-boilerplate internal engines (dead-code stripped via `--gc-sections`)**:
+  - `node.cc` dispatches strictly through compact `const umx_engine_ops_s*` vtables (`umx_engine_{snap_u32,snap_pod,snap_obj,slot_fixed,slot_bytes,mpmc_ring}_ops`) + lazy `g_notify_ops`: polling-only binaries omit unused engines, `NotifyHub`, `Wake`, `EventLoop`, and C ABI entirely.
   - `SnapU32` (`depth=1`, POD `<= 4 B`, single-instruction wait-free 32-bit atomic; **40 B** on Cortex-M3),
   - `SnapPod` (`depth=1`, multi-word POD, lock-free slot swapping),
   - `SnapObj` (`depth=1`, copyable non-trivial C++ objects with atomic refcounts),
-  - `SlotRing` (default `UMX_BACKPRESSURE == 0`, multi-slot broadcast ring via `zeroring::detail::SlotPubSubRingCore`),
-  - `MpmcRing` (`UMX_BACKPRESSURE` / `UMX_LOSSLESS` POD & Bytes rings and queued/move-only C++ objects via `zeroring::detail::MpmcRingCore` + `ObjectTypeOps`).
+  - `SlotFixed` & `SlotBytes` (`flags == 0`, fixed POD and zero-copy multi-slot variable-length broadcast rings via `zeroring::detail::SlotPubSubRingCore`),
+  - `MpmcRing` (`UMX_BACKPRESSURE` / `UMX_LOSSLESS` POD & Bytes rings and queued/move-only C++ objects via `zeroring::detail::MpmcRingCore` + `ObjectTypeOps` with Scheme X embedded intrusive `GroupSlot` — zero per-channel reader pool).
 - **ISR-safe notification, `Waker`, `WaitAny`, and zero-thread `EventLoop`**:
   - Zero-RMW publish fast path when no watchers are registered (`notify_flags == 0`).
   - `umx::pal::WakeEvent::Signal()` is lock-free and safe from threads, POSIX signals, and ARM Cortex-M NVIC ISRs.
@@ -117,12 +118,13 @@ timeout 120 bash tests/rtos/run_rtx5_qemu.sh   # Native Keil RTX5 PAL + NVIC ISR
 
 | Metric | Measured Result | Environment |
 |---|---:|---|
-| `SlotRing` (`depth=16`, 32B `Publish + TryRecv`, P50 / P99) | **0.106 µs / 0.135 µs** | Linux x86_64, Release |
-| `MpmcRing` (`UMX_BACKPRESSURE`, 32B `Publish + TryRecv`, P50 / P99) | **0.252 µs / 0.317 µs** | Linux x86_64, Release |
-| Cortex-M3 handle & channel footprints | `meta=24B pub=8B sub=20B snap_u32=40B snap_pod=116B slot4=285B` | `arm-none-eabi-g++` |
-| Zephyr v3.7.0 Cortex-M3 full 14/14 smoke ELF | **80,408 B (78.5 KiB) Flash / 39,816 B RAM** | QEMU `qemu_cortex_m3` |
-| Apache NuttX Cortex-M3 full 14/14 smoke ELF | **138,709 B text / 28,632 B RAM** (`0 __atomic_*_8`, `0 __cxa_guard_*`) | QEMU `lm3s6965evb` |
-| Keil RTX5 Cortex-M3 PAL (6/6 incl. NVIC ISR) + UMX (14/14) | **98,868 B text / 105,280 B RAM** (`0 __atomic_*_8`, `0 __cxa_guard_*`) | QEMU `mps2-an385` |
+| `SlotRing` (`depth=16`, 32B `Publish + TryRecv`, P50 / P99) | **0.106 µs / 0.111 µs** | Linux x86_64, Release |
+| `MpmcRing` (`UMX_BACKPRESSURE`, 32B `Publish + TryRecv`, P50 / P99) | **0.250 µs / 0.353 µs** | Linux x86_64, Release |
+| Cortex-M3 handle & channel footprints | `meta=24B pub=8B sub=40B snap_u32=40B snap_pod=116B slot4=285B` | `arm-none-eabi-g++` |
+| Zephyr v3.7.0 Cortex-M3 full 14/14 smoke ELF | **79,820 B (78.0 KiB) Flash / 38,936 B RAM** | QEMU `qemu_cortex_m3` |
+| Apache NuttX Cortex-M3 full 14/14 smoke ELF | **137,953 B text / 27,736 B RAM** (`0 __atomic_*_8`, `0 __cxa_guard_*`) | QEMU `lm3s6965evb` |
+| Apache NuttX Cortex-M3 minimal polling-only (`SnapU32` + `SlotFixed`, `--gc-sections`) | **81,173 B text / 16,260 B RAM** (`0 NotifyHub / Mpmc / EventLoop`) | `arm-none-eabi-ld` |
+| Keil RTX5 Cortex-M3 PAL (6/6 incl. NVIC ISR) + UMX (14/14, `-Os`) | **82,920 B text / 104,384 B RAM** (`0 __atomic_*_8`, `0 __cxa_guard_*`) | QEMU `mps2-an385` |
 
 ## Documentation
 

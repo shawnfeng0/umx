@@ -300,15 +300,15 @@
   - `depth`（或 `arena_bytes`）位置必填且与是否配置初值完全正交；无行为开关时可直接省略开关参数，直接写 `UMX_DEFINE_TOPIC(pid_param, PidParam, 1, UMX_INIT({1.0f, 0.1f, 0.0f}))`。
   - 所有初值统一由宏展开为 `static void umx_init_thunk_<name>(void *dst)` 回调指针存入只读 ROM 元数据 `umx_topic_meta_t`（`NULL` = 无初值），首次在 `Node` 建通道时才就地构造首条样本：零静态初始化顺序问题（SIOF）、零 `__cxa_atexit`、多 `Node` 隔离独立。C++17 原生支持字面量、聚合初始化、`nullptr`、函数指针/调用、无参数或 `T*` 就地 lambda。
 
-#### 8.4.3 五引擎分体存储与极致 RAM/Flash 瘦身（无全局共享 Spare 池）
+#### 8.4.3 六引擎分体链接与极致 RAM/Flash 瘦身（EngineOps 剥离 + Scheme X + Lazy NotifyHub）
 
-废除旧版 `568 B`（Cortex-M3）/ `1088 B`（x86-64）全员共担 `union` 的胖控制块与每通道 `NotifyHooks` / `pal::Mutex` / `char[170]` 冗余，所有通道仅继承 **36 B（M3）/ 48 B（x86-64）无虚表 `ChannelBacking` 基类**（含 `refcount`、ROM `meta*`、`DomainContext*`、`next*`、16 B `ChannelHotHeader`），控制块与数据区单次连续分配（静态路径直接 `placement-new` 入调用方缓冲，MCU 按实际 `payload_align` 对齐）：
+废除旧版 `568 B`（Cortex-M3）/ `1088 B`（x86-64）全员共担 `union` 的胖控制块与每通道 `NotifyHooks` / `pal::Mutex` / `char[170]` 冗余，所有通道仅继承 **36 B（M3）/ 48 B（x86-64）无虚表 `ChannelBacking` 基类**（含 `refcount`、ROM `meta*`、`DomainContext*`、`const umx_engine_ops_s*`、`next*`、16 B `ChannelHotHeader`），控制块与数据区单次连续分配（静态路径直接 `placement-new` 入调用方缓冲，MCU 按实际 `payload_align` 对齐）。六个存储引擎彻底拆分为六个独立 `.cc` 编译单元（[src/core/engine_{snap_u32,snap_pod,snap_obj,slot_fixed,slot_bytes,mpmc_ring}.cc](file:///home/antigravity/shawnfeng0/umx/src/core/channel_backing.h)），对外仅导出 `umx_engine_*_ops` 静态结构并在 `node.cc` 以 `g_engines[6]` 按需注册；配合 `UMX_DEFINE_TOPIC` / 模板直连指针与 `--gc-sections`，纯轮询窄固件可 100% 剔除未用引擎、`NotifyHub` / `g_default_hub` / `WaitChannelBell` / `EventLoop` 与 C ABI：
 
-1. **`SnapU32Channel`（`depth == 1`、`!bp && !lossless`、POD `size <= 4 && align <= 4`）**：基类 + 1 个 `std::atomic<uint32_t>`（M3 总计仅 **40 B**），读写均单指令完成、零拷贝区、零重试、ISR 安全；
-2. **`SnapPodChannel`（`depth == 1`、`!bp && !lossless`、POD `size > 4 || align > 4`）**：每话题独立 `K` 槽（`UMX_SINGLE_CORE_MCU ? 3 : 4`），每槽 32-bit `ver`（`kVerWriting | kVerActive | seq`）+ 原子 `active_idx`，写者写闲置备用槽（支持 0-copy `Loan`）再原子切索引，`active` 槽永不被覆写、读者仅凭 32-bit relaxed 原子字拷贝 + acquire fence 乐观校验无等待读取（仅当所有 `K-1` 备用槽同时被并发写者 `Loan` 占用时返回 `UMX_ERR_BUSY`）；
-3. **`SnapObjChannel`（`depth == 1`、`!bp && !lossless`、非平凡可拷贝 `T`）**：每话题独立 `K` 个内联槽 + 桌面端固定溢出槽指针表（`UMX_SINGLE_CORE_MCU` 零堆满返回 `UMX_ERR_BUSY`，桌面端防慢读者 `UMX_ERR_BUSY` 且析构统一清理），每槽 32-bit `kObjRetired | kObjWriting | refcount` 原子引用计数管理精确 `~T()`；
-4. **`SlotRingChannel`（`depth > 1` 或 `Bytes`、`!bp && !lossless`、POD）**：内嵌 `SlotPubSubRingCore`（M3 仅 20 B）+ 尾置环存储；`umx::Get` 借助栈上无注册 `SlotPubSubSubscriberCore` 零修改读取最新样本；
-5. **`MpmcRingChannel`（`UMX_BACKPRESSURE` / `UMX_LOSSLESS` 的 POD / `Bytes`，以及 `depth > 1` 或 `UMX_BACKPRESSURE` / `UMX_LOSSLESS` 非平凡 `T`）**：内嵌 `MpmcRingCore` + `inline_groups[2]`（序列化 `g0` 地板复用全局注册锁，省去每话题 40 B `pal::Mutex`），可选挂载 `ObjectTypeOps` 实现类型擦除 `placement-new`/析构，仅可移动对象限定单一活跃订阅者（第 2 个返回 `UMX_ERR_BUSY`）；`!UMX_LOSSLESS` 下 `umx::Get` 走 `MpmcRingCore::try_peek_latest_frame_raw` 临时 hazard-pin 只读不消；`UMX_LOSSLESS` 下 `umx::Get` 返回 `UMX_ERR_UNSUPPORTED`。
+1. **`SnapU32Channel`（`depth == 1`、`!bp && !lossless`、POD `size <= 4 && align <= 4`，`engine_snap_u32.cc`）**：基类 + 1 个 `std::atomic<uint32_t>`（M3 总计仅 **40 B**），读写均单指令完成、零拷贝区、零重试、ISR 安全；
+2. **`SnapPodChannel`（`depth == 1`、`!bp && !lossless`、POD `size > 4 || align > 4`，`engine_snap_pod.cc`）**：每话题独立 `K` 槽（`UMX_SINGLE_CORE_MCU ? 3 : 4`），每槽 32-bit `ver`（`kVerWriting | kVerActive | seq`）+ 原子 `active_idx`，写者写闲置备用槽（支持 0-copy `Loan`）再原子切索引，`active` 槽永不被覆写、读者仅凭 32-bit relaxed 原子字拷贝 + acquire fence 乐观校验无等待读取（仅当所有 `K-1` 备用槽同时被并发写者 `Loan` 占用时返回 `UMX_ERR_BUSY`）；
+3. **`SnapObjChannel`（`depth == 1`、`!bp && !lossless`、非平凡可拷贝 `T`，`engine_snap_obj.cc`）**：每话题独立 `K` 个内联槽 + 桌面端固定溢出槽指针表（`UMX_SINGLE_CORE_MCU` 零堆满返回 `UMX_ERR_BUSY`，桌面端防慢读者 `UMX_ERR_BUSY` 且析构统一清理），每槽 32-bit `kObjRetired | kObjWriting | refcount` 原子引用计数管理精确 `~T()`；
+4. **`SlotFixedChannel` & `SlotBytesChannel`（`!bp && !lossless`，`engine_slot_fixed.cc` / `engine_slot_bytes.cc`）**：各自独立包装 `SlotPubSubRingCore`（M3 仅 20 B）+ 尾置环存储，`SlotFixed` 与 `SlotBytes` 分离链接，互不拖累二进制体积；`umx::Get` 借助栈上无注册 `SlotPubSubSubscriberCore` 零修改读取最新样本；
+5. **`MpmcRingChannel`（`UMX_BACKPRESSURE` / `UMX_LOSSLESS` POD/Bytes 及 `depth > 1` / 可靠非平凡 `T`，`engine_mpmc_ring.cc`）**：采用 **Scheme X 侵入式零读者池设计**——订阅侧 `SubscriberBase` 内的 `union` 直接按尺寸内联容纳 `GroupSlot`（`28 B` M3 / `40 B` x64，使 `sizeof(Subscriber)` 为 `40 B` M3 / `64 B` x64），通过 `zeroring::detail::MpmcRingCore::relocate_subscriber` 支撑安全 `std::move`，通道内固定读者阵列缩减为仅存 `g0` 地板的 `inline_groups[1]` 并彻底废除每通道 `static_reader_pool`；动态 MPMC 取消 `GroupSlot` 池上限，静态 `RegisterStatic` MPMC 仅受 `HazardPinTable::kInlinePinSlots`（4 路并发钉住上限，顺序开关无限轮转）约束；`g0` 地板互斥序列化借用全局注册锁，`!UMX_LOSSLESS` 下 `umx::Get` 走 `try_peek_latest_frame_raw` 临时 hazard-pin 只读，`UMX_LOSSLESS` 返回 `UMX_ERR_UNSUPPORTED`。
 
 #### 8.4.4 运行时 API 与统一 C11 ABI
 
@@ -318,12 +318,12 @@
 
 ### 8.5 【已实现 · v1】订阅通知 / 唤醒机制（Waker + NotifyHub / Dispatcher + DirectSlot）
 
-> 状态：**v1 已完整实现并经全平台验证**（彻底替换原有「全局 `AnyWakeRegistry` mutex + 每话题 `bell/waiters`」实现；`src/core/wake.cc` 已实现 0 锁/0 `CondVar`/0 自旋）。
+> 状态：**v1 已完整实现并经全平台验证**（彻底替换原有「全局 `AnyWakeRegistry` mutex + 每话题 `bell/waiters`」实现；`src/core/wake.cc` 已实现 0 锁/0 `CondVar`/0 自旋；Scheme 1 惰性接线支持零通知固件零体积剥离）。
 
 #### 8.5.1 核心约束与实现架构
-1. **零 UAF 与安全退订**：控制环（`ADD`/`REMOVE`）与阻塞式 `ack`（`UnregisterWatcher` 等待派发者摘链且通过 `cur_iter_next_` 确认当前遍历不在回调中）；回调内支持自我取消及同作用域兄弟节点取消（即刻标记并安全推进 `cur_iter_next_`，不死锁）；`DirectSlot` 使用 `kDirectClosing | refcount` 无自旋原子排空（`direct_drain_ev_.Wait()`）。
+1. **零 UAF 与安全退订（无控制环版本）**：废除定长 `CtrlRing` 与 `ControlCmd` 缓冲，改由 `NotifyHub` 维护侵入式链表 `pending_add_` 加上退订者栈上按需构建的 `RemoveCmd + pal::WakeEvent` 同步队列（无容量上限、消除积压自旋），派发者通过 `cur_iter_next_` 与所有权分离的三字节 `WatcherNode` 状态位（`owner_flags` / `ctrl_flags` / `disp_flags`，零数据竞争）安全摘链与 `ack`；回调内支持自我取消及同作用域兄弟节点取消；`DirectSlot` 使用 `kDirectClosing | refcount` 无自旋原子排空（`direct_drain_ev_.Wait()`）。
 2. **不丢唤醒 + 边沿重触发**：先登记（`wake_on_add = true`）再检查谓词才进入等待；派发者在遍历回调链表**之前**先原子清除 `kFlagDirty`，回调期间若有新写入到达会重新置位并入队，从而保证下轮重新触发。
-3. **无数量硬上限 + 每话题 8 B 控制头**：`ChannelHotHeader`（16 B，全 32-bit 原子字段）复用两个 4 B 通知字段：`notify_flags`（`kFlagHasWatchers` / `kFlagDirty` / `kFlagHasDirect`）与 `notify_topic_id`（高 12-bit `hub_id` + 低 20-bit 1-based `topic_id`）。无监听者时发布者仅执行一次 `seq_cst` 读取（zero-RMW fast path）。订阅链表采用侵入式 `WatcherNode`，归 `NotifyHub` 独占且无数量上限。
+3. **B1 紧凑槽位 + 零硬上限**：`ChannelHotHeader`（16 B，全 32-bit 原子字段）复用两个 4 B 通知字段：`notify_flags`（`kFlagHasWatchers` / `kFlagDirty` / `kFlagHasDirect`）与 `notify_topic_id`（高 12-bit `hub_id` + 低 20-bit 1-based `topic_id`）。无监听者时发布者通过惰性 `g_notify_ops` 快路径检查仅执行一次 `seq_cst` 读取（zero-RMW）。`TopicNotifySlot` 打包压缩为 `28 B`（M3）/ `40 B`（x64），并开放编译期宏调节：`UMX_NOTIFY_INLINE_SLOTS`（默认 `4` MCU / `16` 桌面，允许显式设 `0` 全动态）与 `UMX_NOTIFY_EVENT_RING_CAP`（默认 `16` MCU / `256` 桌面，2 的幂）。
 4. **发布 / ISR 绝不阻塞**：发布侧 `NotifyHotHeader()` 仅执行 32-bit 原子操作 + 无锁有界 `MpscEventRing::TryPush()` + `WakeEvent::Signal()`（满环或 CAS 重试耗尽自动置 `rescan_all_` 并递增 `event_overflow_count`，绝不自旋）；`EventLoop` 移除原有 `16` 路等待上限，内嵌 `WatcherNode` 直连 `pal::WakeEvent`。
 
 #### 8.5.2 总体结构与双路径分发
@@ -332,21 +332,21 @@ Publisher / ISR ──(DirectSlot? 原子 refcount 直呼 vetted adapter)──�
         │
         └──(kFlagHasWatchers: 先清 kFlagDirty 检查 ──▶ MpscEventRing::TryPush ──▶ WakeEvent::Signal)
                                                                                        │
-Subscriber ──(ADD/REMOVE CtrlRing + ack)────────────────────────────────────────▶ NotifyHub / Dispatcher
+Subscriber ──(侵入式 pending_add_ / 栈 RemoveCmd + ack)────────────────────────▶ NotifyHub / Dispatcher
                                                                                        │ 仅在派发上下文执行
                                                                                        ▼
                                                               用户回调 MakeCallbackWaker / EventLoop / 溢出直连 waker
 ```
 - **受审直连适配器与 `DirectSlot`**：`<umx/waker_posix.h>`（`umx_waker_eventfd`、`umx_waker_posix_sem`）与 `<umx/waker_rtos.h>`（`umx_waker_rtx5_sem`、`umx_waker_rtx5_evflags`、`umx_waker_zephyr_sem`、`umx_waker_zephyr_poll_signal`）以及内部 `pal::WakeEvent` 允许抢占话题单槽 `DirectSlot` 在发布者/ISR 上下文直接发送信号（单一 Linux `eventfd` 或 POSIX `sem_t` 监听时可全程 **0 后台线程**）。同话题挂接第 2 个及以上直连适配器时自动溢出至 Dispatcher 路径。
 - **用户通用回调（`MakeCallbackWaker` / `umx_waker_callback`）**：一律只在派发上下文（后台 Dispatcher 线程或 `kExternal` 模式下的 `DrainDispatcher()` 调用线程）中执行，必须非阻塞并尽量读空队列。
-- **`Node` 与全局 `DefaultNode()`**：每个域（domain）对应独立的 `DomainContext` 与 `NotifyHub`（`ChannelHotHeader::notify_topic_id` 高 12 位编码 `hub_id`）；全局默认实例可通过 `umx::DefaultNode()` / `umx_node_default()` 直接获取（绑定 `"default"` 域，MCU 零 `__cxa_atexit`）。
+- **`Node` 与 A2 单例 `"default"` Hub 复用**：每个自定义域对应独立的 `DomainContext` 与 `NotifyHub`（`ChannelHotHeader::notify_topic_id` 高 12 位编码 `hub_id`）；全局默认节点或显式 `"default"` 域统一复用单例 `g_default_hub`（MCU 上 `520 B`~`792 B`；当上一代 `"default"` 节点完全归零重入时调用 `ResetForReuse()` 清理状态、`mode_` 与统计并在桌面端严格校验 `init_state == 2` 防 `atexit` LIFO 重入）。
 
 #### 8.5.3 `DispatcherMode`、Plan A 容错与显式优先级表
 - **三种调度模式**（`DispatcherMode`）：
-  - `kLazy`（默认）：仅创建域内预分配资源（`MpscEventRing`、`WakeEvent`、`CtrlRing`、状态字 `kNone/kStarting/kRunning/kStopped`），推迟 OS 线程+栈创建至首次阻塞等待、注册回调 waker 或第 2 个直接适配器溢出时由 CAS `kNone -> kStarting` 胜者创建。
+  - `kLazy`（默认）：由惰性接线机制按需初始化 `NotifyHub` 资源（`MpscEventRing`、`WakeEvent`、状态字 `kNone/kStarting/kRunning/kStopped`），并将 OS 线程+栈创建推迟至首次阻塞等待、注册回调 waker 或第 2 个直接适配器溢出时由 CAS `kNone -> kStarting` 胜者创建。
   - `kExplicitOnly`：未显式调用 `Node::StartDispatcher(opts)` 前，需要走派发者的等待/回调注册统一返回 `UMX_ERR_STATE`；支持传入静态栈 `DispatcherOptions::stack_buf` 实现零堆运行。
   - `kExternal`：不创建后台线程（`StartDispatcher()` 返回 `UMX_ERR_UNSUPPORTED`），由外部循环调用 `Node::DrainDispatcher()` / `umx_node_drain_dispatcher()` 在当前线程排空。
-- **Plan A 启动失败恢复**：若派发线程创建失败，胜者将状态 reset 回 `kNone`、优先结算积压 `kRemove` 的 ack，并通过 `wake_on_add` 唤醒并发等待线程；等待者在 `WaitChannelBell` / `WaitAnyChannel` / `EventLoop::RunOnce` 中检测到 `NeedLazyRetry()` 后自动重试 `StartDispatcher`，若持久失败则返回 `UMX_ERR_NO_MEM`。
+- **Plan A 启动失败恢复**：若派发线程创建失败，胜者将状态 reset 回 `kNone`、通过 `DrainControlQueue()` 排空积压节点与 `RemoveCmd` 的 ack，并通过 `wake_on_add` 唤醒并发等待线程；等待者在 `WaitChannelBell` / `WaitAnyChannel` / `EventLoop::RunOnce` 中检测到 `NeedLazyRetry()` 后自动重试 `StartDispatcher`，若持久失败则返回 `UMX_ERR_NO_MEM`。
 - **确定性默认优先级与栈大小（`explicit_sched = true`，绝不继承创建者策略/优先级）**：
 
 | PAL 平台 | `UMX_DISPATCHER_PRIORITY_DEFAULT` | `UMX_DISPATCHER_STACK_BYTES_DEFAULT` | 调度说明 |
