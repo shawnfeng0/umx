@@ -70,51 +70,97 @@ bool ComputeWaitSliceNs(int64_t timeout_ns, uint64_t deadline_ns,
   return true;
 }
 
-void WaitOneSlice(pal::WakeEvent &ev, bool infinite, uint64_t slice_ns) noexcept {
-  if (infinite) {
-    ev.Wait();
-  } else {
-    (void)ev.WaitForNs(slice_ns);
-  }
-}
-
-void DrainWakeEvent(pal::WakeEvent &ev) noexcept { (void)ev.TryWait(); }
-
-struct SingleWatcherGuard {
-  NotifyHub *hub{nullptr};
-  WatcherNode *node{nullptr};
-  bool registered{false};
-
-  ~SingleWatcherGuard() noexcept {
-    if (registered && hub && node) {
-      hub->UnregisterWatcher(node);
-    }
-  }
-};
-
-struct MultiWatcherGuard {
+struct WatcherGroupGuard {
   WatcherNode *nodes{nullptr};
   size_t registered_count{0u};
   bool heap_allocated{false};
 
-  ~MultiWatcherGuard() noexcept {
-    if (nodes) {
-      for (size_t i = registered_count; i > 0u; --i) {
-        const size_t idx = i - 1u;
-        NotifyHub *hub = nodes[idx].hub;
-        if (hub) {
-          hub->UnregisterWatcher(&nodes[idx]);
-        }
-        if (heap_allocated) {
-          nodes[idx].~WatcherNode();
-        }
+  ~WatcherGroupGuard() noexcept {
+    if (!nodes) return;
+    for (size_t i = registered_count; i > 0u; --i) {
+      WatcherNode *n = &nodes[i - 1u];
+      if (n->hub) {
+        n->hub->UnregisterWatcher(n);
       }
       if (heap_allocated) {
-        pal::FreeAligned(nodes);
+        n->~WatcherNode();
       }
+    }
+    if (heap_allocated) {
+      pal::FreeAligned(nodes);
     }
   }
 };
+
+umx_err WaitItemsImpl(const WaitChannelItem *items, size_t count,
+                      WatcherNode *nodes, bool heap_allocated,
+                      int64_t timeout_ns, size_t *out_ready_idx,
+                      const std::atomic<bool> *cancel) noexcept {
+  NotifyHub *hub = EnsureDefaultNotifyHub();
+  if (!hub) return UMX_ERR_INVALID;
+
+  const uint64_t deadline_ns = ComputeDeadlineNs(timeout_ns);
+
+  // Declare WakeEvent BEFORE WatcherGroupGuard so all watchers unregister
+  // before WakeEvent destructs.
+  pal::WakeEvent ev;
+  WatcherGroupGuard guard{nodes, 0u, heap_allocated};
+  const umx_waker_t waker = MakeDirectWakeEventWaker(&ev);
+
+  for (size_t i = 0u; i < count; ++i) {
+    const umx_err rc =
+        hub->RegisterWatcher(items[i].hot, &nodes[i], waker, /*wake_on_add=*/true);
+    if (rc != UMX_OK) {
+      if (heap_allocated) {
+        for (size_t j = i; j < count; ++j) nodes[j].~WatcherNode();
+      }
+      return rc;
+    }
+    guard.registered_count = i + 1u;
+  }
+
+  for (;;) {
+    (void)ev.TryWait();
+    if (cancel && cancel->load(std::memory_order_acquire)) {
+      return UMX_ERR_CANCELED;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+      if (items[i].pred(items[i].ctx)) {
+        if (out_ready_idx) *out_ready_idx = i;
+        return UMX_OK;
+      }
+    }
+    if (hub->NeedLazyRetry()) {
+      const umx_err retry_rc =
+          hub->StartDispatcher(nullptr, /*wait_if_starting=*/false);
+      if (retry_rc != UMX_OK) return retry_rc;
+      continue;
+    }
+
+    uint64_t slice_ns = 0u;
+    bool infinite = false;
+    if (!ComputeWaitSliceNs(timeout_ns, deadline_ns, &slice_ns, &infinite)) {
+      return UMX_ERR_TIMEOUT;
+    }
+    if (infinite) {
+      ev.Wait();
+    } else {
+      (void)ev.WaitForNs(slice_ns);
+    }
+  }
+}
+
+template <typename TryFn>
+umx_err RecvBlockingLoop(SubscriberBase *self, int64_t timeout_ns,
+                         const std::atomic<bool> *cancel,
+                         TryFn &&try_fn) noexcept {
+  for (;;) {
+    const umx_err rc = try_fn();
+    if (rc != UMX_ERR_EMPTY) return rc;
+    const umx_err wrc = self->WaitForData(timeout_ns, cancel);
+    if (wrc != UMX_OK) return wrc;
+  }
+}
 
 }  // namespace
 
@@ -130,8 +176,7 @@ WaitChannelItem MakeWaitChannelItem(const SubscriberBase &sub) noexcept {
 
 WaitChannelItem MakeWaitChannelItem(const WaitItem &item) noexcept {
   const SubscriberBase *sub = NodeAccess::SubBase(item);
-  if (!sub) return WaitChannelItem{};
-  return MakeWaitChannelItem(*sub);
+  return sub ? MakeWaitChannelItem(*sub) : WaitChannelItem{};
 }
 
 ChannelHotHeader *GetHotHeader(const WaitItem &item) noexcept {
@@ -156,64 +201,14 @@ void NotifyChannel(ChannelHotHeader *hot) noexcept { NotifyChannelHot(hot); }
 umx_err WaitChannelBell(ChannelHotHeader *hot, bool (*pred)(void *ctx),
                         void *ctx, int64_t timeout_ns,
                         const std::atomic<bool> *cancel) noexcept {
-  if (!hot || !pred) {
-    return UMX_ERR_INVALID;
-  }
-  if (cancel && cancel->load(std::memory_order_acquire)) {
-    return UMX_ERR_CANCELED;
-  }
-  if (pred(ctx)) {
-    return UMX_OK;
-  }
-  if (timeout_ns == 0) {
-    return UMX_ERR_TIMEOUT;
-  }
+  if (!hot || !pred) return UMX_ERR_INVALID;
+  if (cancel && cancel->load(std::memory_order_acquire)) return UMX_ERR_CANCELED;
+  if (pred(ctx)) return UMX_OK;
+  if (timeout_ns == 0) return UMX_ERR_TIMEOUT;
 
-  NotifyHub *hub = EnsureDefaultNotifyHub();
-  if (!hub) {
-    return UMX_ERR_INVALID;
-  }
-
-  const uint64_t deadline_ns = ComputeDeadlineNs(timeout_ns);
-
-  // Declare WakeEvent BEFORE SingleWatcherGuard so the watcher is always
-  // unregistered before WakeEvent destructs.
-  pal::WakeEvent ev;
+  const WaitChannelItem item{hot, pred, ctx};
   WatcherNode node{};
-  SingleWatcherGuard guard{hub, &node, false};
-
-  const umx_waker_t waker = MakeDirectWakeEventWaker(&ev);
-  const umx_err reg_rc =
-      hub->RegisterWatcher(hot, &node, waker, /*wake_on_add=*/true);
-  if (reg_rc != UMX_OK) {
-    return reg_rc;
-  }
-  guard.registered = true;
-
-  for (;;) {
-    DrainWakeEvent(ev);
-    if (cancel && cancel->load(std::memory_order_acquire)) {
-      return UMX_ERR_CANCELED;
-    }
-    if (pred(ctx)) {
-      return UMX_OK;
-    }
-    if (hub->NeedLazyRetry()) {
-      const umx_err retry_rc =
-          hub->StartDispatcher(nullptr, /*wait_if_starting=*/false);
-      if (retry_rc != UMX_OK) {
-        return retry_rc;
-      }
-      continue;
-    }
-
-    uint64_t slice_ns = 0u;
-    bool infinite = false;
-    if (!ComputeWaitSliceNs(timeout_ns, deadline_ns, &slice_ns, &infinite)) {
-      return UMX_ERR_TIMEOUT;
-    }
-    WaitOneSlice(ev, infinite, slice_ns);
-  }
+  return WaitItemsImpl(&item, 1u, &node, false, timeout_ns, nullptr, cancel);
 }
 
 umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
@@ -223,100 +218,31 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
     return UMX_ERR_INVALID;
   }
   for (size_t i = 0u; i < count; ++i) {
-    if (!items[i].hot || !items[i].pred) {
-      return UMX_ERR_INVALID;
-    }
+    if (!items[i].hot || !items[i].pred) return UMX_ERR_INVALID;
   }
-  if (cancel && cancel->load(std::memory_order_acquire)) {
-    return UMX_ERR_CANCELED;
-  }
+  if (cancel && cancel->load(std::memory_order_acquire)) return UMX_ERR_CANCELED;
   for (size_t i = 0u; i < count; ++i) {
     if (items[i].pred(items[i].ctx)) {
-      if (out_ready_idx) {
-        *out_ready_idx = i;
-      }
+      if (out_ready_idx) *out_ready_idx = i;
       return UMX_OK;
     }
   }
-  if (timeout_ns == 0) {
-    return UMX_ERR_TIMEOUT;
-  }
+  if (timeout_ns == 0) return UMX_ERR_TIMEOUT;
 
-  NotifyHub *hub = EnsureDefaultNotifyHub();
-  if (!hub) {
-    return UMX_ERR_INVALID;
-  }
-
-  const uint64_t deadline_ns = ComputeDeadlineNs(timeout_ns);
-
-  // Declare WakeEvent BEFORE MultiWatcherGuard so all watchers unregister before
-  // WakeEvent destructs.
-  pal::WakeEvent ev;
   WatcherNode inline_nodes[kInlineWaitNodes]{};
   WatcherNode *nodes = inline_nodes;
   bool heap_allocated = false;
   if (count > kInlineWaitNodes) {
     void *raw =
         pal::AllocAligned(count * sizeof(WatcherNode), alignof(WatcherNode));
-    if (!raw) {
-      return UMX_ERR_NO_MEM;
-    }
+    if (!raw) return UMX_ERR_NO_MEM;
     nodes = static_cast<WatcherNode *>(raw);
-    for (size_t i = 0u; i < count; ++i) {
-      ::new (&nodes[i]) WatcherNode{};
-    }
+    for (size_t i = 0u; i < count; ++i) ::new (&nodes[i]) WatcherNode{};
     heap_allocated = true;
   }
-
-  MultiWatcherGuard guard{nodes, 0u, heap_allocated};
-  const umx_waker_t waker = MakeDirectWakeEventWaker(&ev);
-
-  for (size_t i = 0u; i < count; ++i) {
-    const umx_err rc =
-        hub->RegisterWatcher(items[i].hot, &nodes[i], waker, /*wake_on_add=*/true);
-    if (rc != UMX_OK) {
-      if (heap_allocated) {
-        for (size_t j = i; j < count; ++j) {
-          nodes[j].~WatcherNode();
-        }
-      }
-      return rc;
-    }
-    guard.registered_count = i + 1u;
-  }
-
-  for (;;) {
-    DrainWakeEvent(ev);
-    if (cancel && cancel->load(std::memory_order_acquire)) {
-      return UMX_ERR_CANCELED;
-    }
-    for (size_t i = 0u; i < count; ++i) {
-      if (items[i].pred(items[i].ctx)) {
-        if (out_ready_idx) {
-          *out_ready_idx = i;
-        }
-        return UMX_OK;
-      }
-    }
-    if (hub->NeedLazyRetry()) {
-      const umx_err retry_rc =
-          hub->StartDispatcher(nullptr, /*wait_if_starting=*/false);
-      if (retry_rc != UMX_OK) {
-        return retry_rc;
-      }
-      continue;
-    }
-
-    uint64_t slice_ns = 0u;
-    bool infinite = false;
-    if (!ComputeWaitSliceNs(timeout_ns, deadline_ns, &slice_ns, &infinite)) {
-      return UMX_ERR_TIMEOUT;
-    }
-    WaitOneSlice(ev, infinite, slice_ns);
-  }
+  return WaitItemsImpl(items, count, nodes, heap_allocated, timeout_ns,
+                       out_ready_idx, cancel);
 }
-
-bool WakeSupportsNativeWaitv() noexcept { return false; }
 
 umx_err SubscriberBase::WaitForData(int64_t timeout_ns,
                                     const std::atomic<bool> *cancel) const
@@ -330,33 +256,22 @@ umx_err SubscriberBase::WaitForData(int64_t timeout_ns,
 umx_err SubscriberBase::RecvFixed(void *out, size_t size, int64_t timeout_ns,
                                   SampleMeta *meta_out,
                                   const std::atomic<bool> *cancel) noexcept {
-  for (;;) {
-    const umx_err rc = TryRecvFixed(out, size, meta_out);
-    if (rc != UMX_ERR_EMPTY) return rc;
-    const umx_err wrc = WaitForData(timeout_ns, cancel);
-    if (wrc != UMX_OK) return wrc;
-  }
+  return RecvBlockingLoop(this, timeout_ns, cancel, [&]() {
+    return TryRecvFixed(out, size, meta_out);
+  });
 }
 
 umx_err SubscriberBase::RecvObject(void *out, int64_t timeout_ns,
                                    SampleMeta *meta_out,
                                    const std::atomic<bool> *cancel) noexcept {
-  for (;;) {
-    const umx_err rc = TryRecvObject(out, meta_out);
-    if (rc != UMX_ERR_EMPTY) return rc;
-    const umx_err wrc = WaitForData(timeout_ns, cancel);
-    if (wrc != UMX_OK) return wrc;
-  }
+  return RecvBlockingLoop(this, timeout_ns, cancel,
+                          [&]() { return TryRecvObject(out, meta_out); });
 }
 
 umx_err SubscriberBase::RecvVarView(BytesView *out, int64_t timeout_ns,
                                     const std::atomic<bool> *cancel) noexcept {
-  for (;;) {
-    const umx_err rc = TryRecvVarView(out);
-    if (rc != UMX_ERR_EMPTY) return rc;
-    const umx_err wrc = WaitForData(timeout_ns, cancel);
-    if (wrc != UMX_OK) return wrc;
-  }
+  return RecvBlockingLoop(this, timeout_ns, cancel,
+                          [&]() { return TryRecvVarView(out); });
 }
 
 }  // namespace detail

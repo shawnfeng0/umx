@@ -8,14 +8,6 @@
 
 namespace umx {
 
-namespace {
-
-uint64_t AddSatU64(uint64_t a, uint64_t b) noexcept {
-  return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
-}
-
-}  // namespace
-
 struct EventLoop::WatcherEntry {
   uint32_t id{0u};
   detail::WaitChannelItem wait_item{};
@@ -48,6 +40,98 @@ struct EventLoop::TimerEntry {
   TimerEntry *next{nullptr};
 };
 
+namespace {
+
+uint64_t AddSatU64(uint64_t a, uint64_t b) noexcept {
+  return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+}
+
+uint32_t AllocHandleIdLocked(uint32_t &next_id) noexcept {
+  const uint32_t id = next_id++;
+  if (next_id == 0u) next_id = 1u;
+  return id;
+}
+
+template <typename T>
+void AppendTailLocked(T *&head, T *entry) noexcept {
+  T **tail = &head;
+  while (*tail != nullptr) tail = &((*tail)->next);
+  *tail = entry;
+}
+
+template <typename T>
+void UnlinkEntryLocked(T *&head, T *target) noexcept {
+  T **pp = &head;
+  while (*pp != nullptr) {
+    if (*pp == target) {
+      *pp = target->next;
+      target->next = nullptr;
+      return;
+    }
+    pp = &((*pp)->next);
+  }
+}
+
+template <typename Entry>
+void UnregisterWatcherEntry(Entry *w) noexcept {
+  if (w->registered) {
+    if (w->notify_hub) w->notify_hub->UnregisterWatcher(&w->notify_node);
+    w->registered = false;
+  }
+}
+
+template <typename Entry>
+void DestroyWatcherEntry(Entry *w) noexcept {
+  UnregisterWatcherEntry(w);
+  detail::ReleaseChannelBacking(w->backing);
+  w->backing = nullptr;
+  pal::Delete(w);
+}
+
+template <typename T>
+T *FinishDispatchLocked(T *&head, T *target, pal::CondVar &cv) noexcept {
+  target->in_dispatch = false;
+  if (!target->pending_delete) return nullptr;
+  if (target->external_removing) {
+    cv.NotifyAll();
+    return nullptr;
+  }
+  UnlinkEntryLocked(head, target);
+  return target;
+}
+
+template <typename T>
+bool RemoveEntryLocked(T *&head, uint32_t id, bool on_loop_thread,
+                       pal::Mutex &mu, pal::CondVar &cv, pal::WakeEvent &wake_ev,
+                       T **out_to_delete) noexcept {
+  for (T *e = head; e != nullptr; e = e->next) {
+    if (e->id == id && !e->pending_delete) {
+      e->active = false;
+      e->pending_delete = true;
+      if (on_loop_thread) {
+        if (!e->in_dispatch) {
+          UnlinkEntryLocked(head, e);
+          *out_to_delete = e;
+        }
+        // If in_dispatch on loop thread, Dispatch* deletes on return.
+      } else {
+        e->external_removing = true;
+        wake_ev.Signal();
+        while (e->in_dispatch) {
+          wake_ev.Signal();
+          cv.Wait(mu);
+        }
+        UnlinkEntryLocked(head, e);
+        *out_to_delete = e;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 EventLoop::EventLoop() noexcept = default;
 
 EventLoop::~EventLoop() noexcept {
@@ -57,29 +141,19 @@ EventLoop::~EventLoop() noexcept {
   // First unregister all watchers while hot headers kept alive by retained
   // ChannelBackings are still valid (prevents UAF on DirectSlot/Shutdown).
   for (WatcherEntry *w = watchers_head_; w != nullptr; w = w->next) {
-    if (w->registered) {
-      if (w->notify_hub) {
-        w->notify_hub->UnregisterWatcher(&w->notify_node);
-      }
-      w->registered = false;
-    }
+    UnregisterWatcherEntry(w);
   }
-
-  WatcherEntry *w = watchers_head_;
-  watchers_head_ = nullptr;
-  while (w) {
-    WatcherEntry *nxt = w->next;
+  while (watchers_head_) {
+    WatcherEntry *w = watchers_head_;
+    watchers_head_ = w->next;
     detail::ReleaseChannelBacking(w->backing);
     w->backing = nullptr;
     pal::Delete(w);
-    w = nxt;
   }
-  TimerEntry *t = timers_head_;
-  timers_head_ = nullptr;
-  while (t) {
-    TimerEntry *nxt = t->next;
+  while (timers_head_) {
+    TimerEntry *t = timers_head_;
+    timers_head_ = t->next;
     pal::Delete(t);
-    t = nxt;
   }
 }
 
@@ -88,22 +162,16 @@ void EventLoop::SetMaxDrainPerTick(uint32_t max_drain) noexcept {
   max_drain_per_tick_ = (max_drain == 0u) ? 1u : max_drain;
 }
 
-void EventLoop::SignalWakeup() noexcept {
-  wake_ev_.Signal();
-}
+void EventLoop::SignalWakeup() noexcept { wake_ev_.Signal(); }
 
 EventHandle EventLoop::AddWatcher(
     const WaitItem &wait_item, detail::Callback<int()> &&dispatch,
     uint64_t deadline_ns, detail::Callback<void()> &&on_timeout) noexcept {
   const detail::WaitChannelItem item = detail::MakeWaitChannelItem(wait_item);
-  if (!item.hot || !item.pred || !dispatch.valid()) {
-    return EventHandle{};
-  }
+  if (!item.hot || !item.pred || !dispatch.valid()) return EventHandle{};
   detail::ChannelBacking *backing =
       detail::RetainChannelBackingForWaitItem(wait_item);
-  if (!backing) {
-    return EventHandle{};
-  }
+  if (!backing) return EventHandle{};
   detail::NotifyHub *hub = detail::EnsureDefaultNotifyHub();
   if (!hub) {
     detail::ReleaseChannelBacking(backing);
@@ -127,8 +195,7 @@ EventHandle EventLoop::AddWatcher(
 
   const umx_err reg_rc = hub->RegisterWatcher(
       item.hot, &entry->notify_node,
-      detail::MakeDirectWakeEventWaker(&wake_ev_),
-      /*wake_on_add=*/true);
+      detail::MakeDirectWakeEventWaker(&wake_ev_), /*wake_on_add=*/true);
   if (reg_rc != UMX_OK) {
     detail::ReleaseChannelBacking(entry->backing);
     entry->backing = nullptr;
@@ -140,17 +207,9 @@ EventHandle EventLoop::AddWatcher(
   uint32_t assigned_id = 0u;
   {
     pal::LockGuard<pal::Mutex> lk(mu_);
-    assigned_id = next_handle_id_++;
-    if (next_handle_id_ == 0u) next_handle_id_ = 1u;
+    assigned_id = AllocHandleIdLocked(next_handle_id_);
     entry->id = assigned_id;
-
-    // Append to tail to preserve deterministic registration order.
-    WatcherEntry **tail = &watchers_head_;
-    while (*tail != nullptr) {
-      tail = &((*tail)->next);
-    }
-    *tail = entry;
-    ++watcher_count_;
+    AppendTailLocked(watchers_head_, entry);
     SignalWakeup();
   }
   return EventHandle{assigned_id};
@@ -158,14 +217,9 @@ EventHandle EventLoop::AddWatcher(
 
 EventHandle EventLoop::AddTimer(uint64_t period_ns,
                                 detail::Callback<void()> &&on_tick) noexcept {
-  if (period_ns == 0u || !on_tick.valid()) {
-    return EventHandle{};
-  }
-
+  if (period_ns == 0u || !on_tick.valid()) return EventHandle{};
   auto *entry = pal::New<TimerEntry>();
-  if (!entry) {
-    return EventHandle{};
-  }
+  if (!entry) return EventHandle{};
   entry->period_ns = period_ns;
   entry->next_fire_ns = AddSatU64(pal::MonotonicTimeNs(), period_ns);
   entry->on_tick = static_cast<detail::Callback<void()> &&>(on_tick);
@@ -173,144 +227,35 @@ EventHandle EventLoop::AddTimer(uint64_t period_ns,
   uint32_t assigned_id = 0u;
   {
     pal::LockGuard<pal::Mutex> lk(mu_);
-    assigned_id = next_handle_id_++;
-    if (next_handle_id_ == 0u) next_handle_id_ = 1u;
+    assigned_id = AllocHandleIdLocked(next_handle_id_);
     entry->id = assigned_id;
-
-    TimerEntry **tail = &timers_head_;
-    while (*tail != nullptr) {
-      tail = &((*tail)->next);
-    }
-    *tail = entry;
+    AppendTailLocked(timers_head_, entry);
     SignalWakeup();
   }
   return EventHandle{assigned_id};
 }
 
-void EventLoop::UnlinkWatcherLocked(WatcherEntry *target) noexcept {
-  WatcherEntry **pp = &watchers_head_;
-  while (*pp != nullptr) {
-    if (*pp == target) {
-      *pp = target->next;
-      target->next = nullptr;
-      if (watcher_count_ > 0u) {
-        --watcher_count_;
-      }
-      return;
-    }
-    pp = &((*pp)->next);
-  }
-}
-
-void EventLoop::UnlinkTimerLocked(TimerEntry *target) noexcept {
-  TimerEntry **pp = &timers_head_;
-  while (*pp != nullptr) {
-    if (*pp == target) {
-      *pp = target->next;
-      target->next = nullptr;
-      return;
-    }
-    pp = &((*pp)->next);
-  }
-}
-
 bool EventLoop::Remove(EventHandle handle) noexcept {
-  if (!handle.valid()) {
-    return false;
-  }
+  if (!handle.valid()) return false;
 
   WatcherEntry *w_to_delete = nullptr;
   TimerEntry *t_to_delete = nullptr;
-
+  bool found = false;
   {
     pal::UniqueLock<pal::Mutex> lk(mu_);
-    const uint64_t self_tid = pal::CurrentThreadId();
-    const bool on_loop_thread =
-        (loop_thread_id_ != 0u && loop_thread_id_ == self_tid);
-
-    // Search watchers first.
-    for (WatcherEntry *w = watchers_head_; w != nullptr; w = w->next) {
-      if (w->id == handle.id && !w->pending_delete) {
-        w->active = false;
-        w->pending_delete = true;
-        if (on_loop_thread) {
-          if (!w->in_dispatch) {
-            UnlinkWatcherLocked(w);
-            w_to_delete = w;
-          }
-          // If in_dispatch on loop thread, DispatchWatchers deletes on return.
-        } else {
-          w->external_removing = true;
-          SignalWakeup();
-          while (w->in_dispatch) {
-            SignalWakeup();
-            cv_.Wait(mu_);
-          }
-          UnlinkWatcherLocked(w);
-          w_to_delete = w;
-        }
-        break;
-      }
-    }
-
-    if (!w_to_delete) {
-      // Search timers.
-      for (TimerEntry *t = timers_head_; t != nullptr; t = t->next) {
-        if (t->id == handle.id && !t->pending_delete) {
-          t->active = false;
-          t->pending_delete = true;
-          if (on_loop_thread) {
-            if (!t->in_dispatch) {
-              UnlinkTimerLocked(t);
-              t_to_delete = t;
-            }
-          } else {
-            t->external_removing = true;
-            SignalWakeup();
-            while (t->in_dispatch) {
-              cv_.Wait(mu_);
-            }
-            UnlinkTimerLocked(t);
-            t_to_delete = t;
-          }
-          break;
-        }
-      }
+    const bool on_loop =
+        (loop_thread_id_ != 0u && loop_thread_id_ == pal::CurrentThreadId());
+    found = RemoveEntryLocked(watchers_head_, handle.id, on_loop, mu_, cv_,
+                              wake_ev_, &w_to_delete);
+    if (!found) {
+      found = RemoveEntryLocked(timers_head_, handle.id, on_loop, mu_, cv_,
+                                wake_ev_, &t_to_delete);
     }
   }
 
-  if (w_to_delete) {
-    if (w_to_delete->registered) {
-      if (w_to_delete->notify_hub) {
-        w_to_delete->notify_hub->UnregisterWatcher(&w_to_delete->notify_node);
-      }
-      w_to_delete->registered = false;
-    }
-    detail::ReleaseChannelBacking(w_to_delete->backing);
-    w_to_delete->backing = nullptr;
-    pal::Delete(w_to_delete);
-    return true;
-  }
-  if (t_to_delete) {
-    pal::Delete(t_to_delete);
-    return true;
-  }
-
-  // Check if we marked a currently-dispatching entry on the loop thread.
-  {
-    pal::LockGuard<pal::Mutex> lk(mu_);
-    for (WatcherEntry *w = watchers_head_; w != nullptr; w = w->next) {
-      if (w->id == handle.id && w->pending_delete && !w->external_removing) {
-        return true;
-      }
-    }
-    for (TimerEntry *t = timers_head_; t != nullptr; t = t->next) {
-      if (t->id == handle.id && t->pending_delete && !t->external_removing) {
-        return true;
-      }
-    }
-  }
-  return false;
+  if (w_to_delete) DestroyWatcherEntry(w_to_delete);
+  if (t_to_delete) pal::Delete(t_to_delete);
+  return found;
 }
 
 size_t EventLoop::DispatchWatchers(uint32_t round_epoch) noexcept {
@@ -332,30 +277,19 @@ size_t EventLoop::DispatchWatchers(uint32_t round_epoch) noexcept {
         }
       }
     }
-    if (!target) {
-      break;
-    }
+    if (!target) break;
 
     size_t local_drained = 0u;
     for (uint32_t i = 0u; i < max_drain; ++i) {
-      if (stop_requested_.load(std::memory_order_acquire)) {
-        break;
-      }
-      // Re-check active before draining another burst sample if removed in cb.
+      if (stop_requested_.load(std::memory_order_acquire)) break;
       {
         pal::LockGuard<pal::Mutex> lk(mu_);
-        if (!target->active || target->pending_delete) {
-          break;
-        }
+        if (!target->active || target->pending_delete) break;
       }
       const int rc = target->dispatch();
-      if (rc == 0) {
-        break;
-      }
+      if (rc == 0) break;
       ++local_drained;
-      if (rc == 2) {
-        break;
-      }
+      if (rc == 2) break;
     }
 
     if (local_drained > 0u) {
@@ -376,28 +310,9 @@ size_t EventLoop::DispatchWatchers(uint32_t round_epoch) noexcept {
     WatcherEntry *deferred_delete = nullptr;
     {
       pal::LockGuard<pal::Mutex> lk(mu_);
-      target->in_dispatch = false;
-      if (target->pending_delete) {
-        if (target->external_removing) {
-          cv_.NotifyAll();
-        } else {
-          UnlinkWatcherLocked(target);
-          deferred_delete = target;
-        }
-      }
+      deferred_delete = FinishDispatchLocked(watchers_head_, target, cv_);
     }
-    if (deferred_delete) {
-      if (deferred_delete->registered) {
-        if (deferred_delete->notify_hub) {
-          deferred_delete->notify_hub->UnregisterWatcher(
-              &deferred_delete->notify_node);
-        }
-        deferred_delete->registered = false;
-      }
-      detail::ReleaseChannelBacking(deferred_delete->backing);
-      deferred_delete->backing = nullptr;
-      pal::Delete(deferred_delete);
-    }
+    if (deferred_delete) DestroyWatcherEntry(deferred_delete);
   }
 
   return dispatched;
@@ -423,9 +338,7 @@ size_t EventLoop::DispatchTimers(uint32_t round_epoch) noexcept {
         }
       }
     }
-    if (!target) {
-      break;
-    }
+    if (!target) break;
 
     // Phase-aligned next fire timestamp (O(1) skip if overloaded, zero drift).
     const uint64_t overdue = now - target->next_fire_ns;
@@ -441,19 +354,9 @@ size_t EventLoop::DispatchTimers(uint32_t round_epoch) noexcept {
     TimerEntry *deferred_delete = nullptr;
     {
       pal::LockGuard<pal::Mutex> lk(mu_);
-      target->in_dispatch = false;
-      if (target->pending_delete) {
-        if (target->external_removing) {
-          cv_.NotifyAll();
-        } else {
-          UnlinkTimerLocked(target);
-          deferred_delete = target;
-        }
-      }
+      deferred_delete = FinishDispatchLocked(timers_head_, target, cv_);
     }
-    if (deferred_delete) {
-      pal::Delete(deferred_delete);
-    }
+    if (deferred_delete) pal::Delete(deferred_delete);
   }
 
   return dispatched;

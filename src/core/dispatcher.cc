@@ -71,6 +71,30 @@ inline const WatcherNode *WakerNodePtr(const uint8_t *storage) noexcept {
   return std::launder(reinterpret_cast<const WatcherNode *>(storage));
 }
 
+inline void InitWatcherNode(WatcherNode *node, NotifyHub *hub,
+                            ChannelHotHeader *hot, uint32_t tid,
+                            uint32_t epoch_snap, const umx_waker_t &waker,
+                            uint8_t owner_flags, uint8_t ctrl_flags,
+                            uint8_t disp_flags) noexcept {
+  node->prev = nullptr;
+  node->next = nullptr;
+  node->hub = hub;
+  node->hot = hot;
+  node->topic_id = tid;
+  node->add_epoch_snap = epoch_snap;
+  node->waker = waker;
+  node->owner_flags = owner_flags;
+  node->ctrl_flags = ctrl_flags;
+  node->disp_flags = disp_flags;
+}
+
+inline void ResetWatcherNode(WatcherNode *node) noexcept {
+  node->ResetFlags();
+  node->hub = nullptr;
+  node->hot = nullptr;
+  node->topic_id = 0u;
+}
+
 }  // namespace
 
 void SetDispatcherStartFailCountForTest(uint32_t fail_count) noexcept {
@@ -158,10 +182,6 @@ NotifyHub::NotifyHub() noexcept {
   for (uint32_t i = 0u; i < kMaxChunks; ++i) {
     chunks_[i].store(nullptr, std::memory_order_relaxed);
   }
-  default_opts_.stack_bytes = 0u;
-  default_opts_.stack_buf = nullptr;
-  default_opts_.priority = UMX_DISPATCHER_PRIORITY_DEFAULT;
-  default_opts_.name = nullptr;
 }
 
 NotifyHub::~NotifyHub() noexcept { Shutdown(); }
@@ -207,6 +227,17 @@ NotifyHub::TopicNotifySlot *NotifyHub::GetSlot(
   return &chunk[offset];
 }
 
+void NotifyHub::InitTopicSlotLocked(TopicNotifySlot *s, ChannelHotHeader *hot,
+                                    uint32_t tid) noexcept {
+  s->watchers_head = nullptr;
+  s->dispatch_epoch.store(0u, std::memory_order_relaxed);
+  s->direct_target = nullptr;
+  s->direct_extra = 0u;
+  s->hot.store(hot, std::memory_order_release);
+  s->direct_state.store(TopicNotifySlot::kSlotInUse, std::memory_order_release);
+  hot->notify_topic_id.store(tid, std::memory_order_release);
+}
+
 uint32_t NotifyHub::BindTopicSlotLocked(ChannelHotHeader *hot) noexcept {
   const uint32_t existing_tid =
       hot->notify_topic_id.load(std::memory_order_acquire);
@@ -222,15 +253,8 @@ uint32_t NotifyHub::BindTopicSlotLocked(ChannelHotHeader *hot) noexcept {
     TopicNotifySlot *s = GetSlot(idx + 1u);
     if (s && s->direct_state.load(std::memory_order_acquire) == 0u &&
         s->ref_watchers.load(std::memory_order_acquire) == 0u) {
-      s->watchers_head = nullptr;
-      s->dispatch_epoch.store(0u, std::memory_order_relaxed);
-      s->direct_target = nullptr;
-      s->direct_extra = 0u;
-      s->hot.store(hot, std::memory_order_release);
-      s->direct_state.store(TopicNotifySlot::kSlotInUse,
-                            std::memory_order_release);
       const uint32_t tid = idx + 1u;
-      hot->notify_topic_id.store(tid, std::memory_order_release);
+      InitTopicSlotLocked(s, hot, tid);
       return tid;
     }
   }
@@ -250,18 +274,10 @@ uint32_t NotifyHub::BindTopicSlotLocked(ChannelHotHeader *hot) noexcept {
     ::new (&chunk[i]) TopicNotifySlot{};
   }
   chunks_[next_chunk].store(chunk, std::memory_order_release);
-  const uint32_t tid = cur_alloc + 1u;
-
-  chunk[0].watchers_head = nullptr;
-  chunk[0].dispatch_epoch.store(0u, std::memory_order_relaxed);
-  chunk[0].direct_target = nullptr;
-  chunk[0].direct_extra = 0u;
-  chunk[0].hot.store(hot, std::memory_order_release);
-  chunk[0].direct_state.store(TopicNotifySlot::kSlotInUse,
-                              std::memory_order_release);
   allocated_slots_.store(cur_alloc + kDynamicChunkSlots,
                          std::memory_order_release);
-  hot->notify_topic_id.store(tid, std::memory_order_release);
+  const uint32_t tid = cur_alloc + 1u;
+  InitTopicSlotLocked(&chunk[0], hot, tid);
   return tid;
 }
 
@@ -281,24 +297,7 @@ void NotifyHub::UnbindTopicSlot(ChannelHotHeader *hot) noexcept {
   TopicNotifySlot *s = GetSlot(tid);
   if (s && s->hot.load(std::memory_order_acquire) == hot) {
     pal::LockGuard<pal::Mutex> dlk(direct_mu_);
-    uint32_t st = s->direct_state.load(std::memory_order_acquire);
-    if ((st & TopicNotifySlot::kDirectRefMask) != 0u) {
-      (void)direct_drain_ev_.TryWait();
-      while ((st & TopicNotifySlot::kDirectRefMask) != 0u) {
-        const uint32_t refs = st & TopicNotifySlot::kDirectRefMask;
-        const uint32_t next = (st & ~TopicNotifySlot::kDirectRefMask) |
-                              (refs - 1u) | TopicNotifySlot::kDirectClosing;
-        if (s->direct_state.compare_exchange_weak(
-                st, next, std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-          break;
-        }
-      }
-      while ((s->direct_state.load(std::memory_order_acquire) &
-              TopicNotifySlot::kDirectRefMask) != 0u) {
-        direct_drain_ev_.Wait();
-      }
-    }
+    DrainDirectSlotLocked(s);
     s->direct_state.store(0u, std::memory_order_seq_cst);
     s->hot.store(nullptr, std::memory_order_release);
     if (s->ref_watchers.load(std::memory_order_acquire) == 0u) {
@@ -307,6 +306,34 @@ void NotifyHub::UnbindTopicSlot(ChannelHotHeader *hot) noexcept {
     s->direct_target = nullptr;
     s->direct_extra = 0u;
   }
+}
+
+void NotifyHub::DrainDirectSlotLocked(TopicNotifySlot *s) noexcept {
+  uint32_t st = s->direct_state.load(std::memory_order_acquire);
+  if ((st & TopicNotifySlot::kDirectRefMask) == 0u) {
+    return;
+  }
+  (void)direct_drain_ev_.TryWait();
+  while ((st & TopicNotifySlot::kDirectRefMask) != 0u) {
+    const uint32_t refs = st & TopicNotifySlot::kDirectRefMask;
+    const uint32_t next = (st & ~TopicNotifySlot::kDirectRefMask) |
+                          (refs - 1u) | TopicNotifySlot::kDirectClosing;
+    if (s->direct_state.compare_exchange_weak(
+            st, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      break;
+    }
+  }
+  while ((s->direct_state.load(std::memory_order_acquire) &
+          TopicNotifySlot::kDirectRefMask) != 0u) {
+    direct_drain_ev_.Wait();
+  }
+}
+
+void NotifyHub::StoreDispTid(uint64_t tid) noexcept {
+  disp_tid_lo_.store(static_cast<uint32_t>(tid & 0xFFFFFFFFu),
+                     std::memory_order_release);
+  disp_tid_hi_.store(static_cast<uint32_t>(tid >> 32u),
+                     std::memory_order_release);
 }
 
 bool NotifyHub::IsOnDispatcherThread() const noexcept {
@@ -377,6 +404,16 @@ void NotifyHub::InvokeDirectAdapter(uint8_t kind, void *target,
   }
 }
 
+void NotifyHub::InvokeWaker(const umx_waker_t &w) noexcept {
+  if (w.priv_kind_ == kWakerCallback) {
+    if (w.priv_on_ready_) {
+      w.priv_on_ready_(w.priv_ctx_, w.priv_sub_token_);
+    }
+  } else {
+    InvokeDirectAdapter(w.priv_kind_, w.priv_ctx_, w.priv_extra_);
+  }
+}
+
 void NotifyHub::LinkWatcher(TopicNotifySlot *slot, WatcherNode *node) noexcept {
   if (!slot || !node || node->is_linked()) {
     return;
@@ -429,6 +466,20 @@ void NotifyHub::ReleaseWatcherRef(TopicNotifySlot *slot) noexcept {
           slot->dispatch_epoch.load(std::memory_order_relaxed) + 1u;
       slot->dispatch_epoch.store(next_ep, std::memory_order_release);
     }
+  }
+}
+
+void NotifyHub::UnlinkAndReleaseRef(TopicNotifySlot *slot,
+                                    WatcherNode *n) noexcept {
+  if (!n) {
+    return;
+  }
+  if (slot && n->is_linked()) {
+    UnlinkWatcher(slot, n);
+  }
+  if (n->is_ref_held()) {
+    n->clear_ref_held();
+    ReleaseWatcherRef(slot);
   }
 }
 
@@ -512,12 +563,8 @@ void NotifyHub::HandleStartFailureLocked() noexcept {
       if (n->is_pending_add()) {
         RemovePendingAddLocked(n);
       }
-      if (n->is_linked() && slot) {
-        UnlinkWatcher(slot, n);
-      }
-      if (n->is_ref_held() && slot) {
-        n->clear_ref_held();
-        ReleaseWatcherRef(slot);
+      if (slot) {
+        UnlinkAndReleaseRef(slot, n);
       }
     }
     if (ack) {
@@ -527,15 +574,7 @@ void NotifyHub::HandleStartFailureLocked() noexcept {
 
   for (WatcherNode *n = pending_add_head_; n != nullptr; n = n->next) {
     if (n->wake_on_add()) {
-      if (n->waker.priv_kind_ == kWakerCallback) {
-        if (n->waker.priv_on_ready_) {
-          n->waker.priv_on_ready_(n->waker.priv_ctx_,
-                                  n->waker.priv_sub_token_);
-        }
-      } else {
-        InvokeDirectAdapter(n->waker.priv_kind_, n->waker.priv_ctx_,
-                            n->waker.priv_extra_);
-      }
+      InvokeWaker(n->waker);
     }
   }
 }
@@ -663,13 +702,7 @@ void NotifyHub::StopDispatcher() noexcept {
   DrainControlQueue();
 }
 
-void NotifyHub::Shutdown() noexcept {
-  if (shutdown_done_) {
-    return;
-  }
-  shutdown_done_ = true;
-  StopDispatcher();
-
+void NotifyHub::FreeDynamicChunks() noexcept {
   for (uint32_t c = 0u; c < kMaxChunks; ++c) {
     TopicNotifySlot *chunk =
         chunks_[c].exchange(nullptr, std::memory_order_acq_rel);
@@ -683,19 +716,18 @@ void NotifyHub::Shutdown() noexcept {
   allocated_slots_.store(kInlineSlots, std::memory_order_release);
 }
 
+void NotifyHub::Shutdown() noexcept {
+  if (shutdown_done_) {
+    return;
+  }
+  shutdown_done_ = true;
+  StopDispatcher();
+  FreeDynamicChunks();
+}
+
 void NotifyHub::ResetForReuse() noexcept {
   StopDispatcher();
-  for (uint32_t c = 0u; c < kMaxChunks; ++c) {
-    TopicNotifySlot *chunk =
-        chunks_[c].exchange(nullptr, std::memory_order_acq_rel);
-    if (chunk) {
-      for (uint32_t i = 0u; i < kDynamicChunkSlots; ++i) {
-        chunk[i].~TopicNotifySlot();
-      }
-      pal::FreeAligned(chunk);
-    }
-  }
-  allocated_slots_.store(kInlineSlots, std::memory_order_release);
+  FreeDynamicChunks();
 #if UMX_NOTIFY_INLINE_SLOTS > 0
   for (uint32_t i = 0u; i < kInlineSlots; ++i) {
     inline_slots_[i].hot.store(nullptr, std::memory_order_relaxed);
@@ -715,8 +747,7 @@ void NotifyHub::ResetForReuse() noexcept {
   cur_iter_next_ = nullptr;
   state_.store(kNone, std::memory_order_release);
   stop_requested_.store(0u, std::memory_order_release);
-  disp_tid_lo_.store(0u, std::memory_order_release);
-  disp_tid_hi_.store(0u, std::memory_order_release);
+  StoreDispTid(0u);
   external_draining_.store(0u, std::memory_order_release);
   rescan_all_count_.store(0u, std::memory_order_release);
   dispatched_events_.store(0u, std::memory_order_release);
@@ -724,10 +755,7 @@ void NotifyHub::ResetForReuse() noexcept {
   disp_entered_ = false;
   shutdown_done_ = false;
   mode_ = DispatcherMode::kLazy;
-  default_opts_.stack_bytes = 0u;
-  default_opts_.stack_buf = nullptr;
-  default_opts_.priority = UMX_DISPATCHER_PRIORITY_DEFAULT;
-  default_opts_.name = nullptr;
+  default_opts_ = DispatcherOptions{};
 }
 
 umx_err NotifyHub::DrainExternal() noexcept {
@@ -740,16 +768,11 @@ umx_err NotifyHub::DrainExternal() noexcept {
                                                   std::memory_order_acquire)) {
     return UMX_ERR_BUSY;
   }
-  const uint64_t self = pal::CurrentThreadId();
-  disp_tid_lo_.store(static_cast<uint32_t>(self & 0xFFFFFFFFu),
-                     std::memory_order_release);
-  disp_tid_hi_.store(static_cast<uint32_t>(self >> 32u),
-                     std::memory_order_release);
+  StoreDispTid(pal::CurrentThreadId());
 
   DrainOnce();
 
-  disp_tid_lo_.store(0u, std::memory_order_release);
-  disp_tid_hi_.store(0u, std::memory_order_release);
+  StoreDispTid(0u);
   external_draining_.store(0u, std::memory_order_release);
   return UMX_OK;
 }
@@ -807,18 +830,11 @@ umx_err NotifyHub::RegisterWatcher(ChannelHotHeader *hot, WatcherNode *node,
       slot->direct_state.store(packed_direct, std::memory_order_release);
       hot->notify_flags.fetch_or(ChannelHotHeader::kFlagHasDirect,
                                  std::memory_order_seq_cst);
-      node->prev = nullptr;
-      node->next = nullptr;
-      node->hub = this;
-      node->hot = hot;
-      node->topic_id = tid;
-      node->add_epoch_snap = 0u;
-      node->waker = waker;
-      node->owner_flags = WatcherNode::kFlagDirectSlot |
+      InitWatcherNode(node, this, hot, tid, 0u, waker,
+                      WatcherNode::kFlagDirectSlot |
                           WatcherNode::kFlagRegistered |
-                          (wake_on_add ? WatcherNode::kFlagWakeOnAdd : 0u);
-      node->ctrl_flags = 0u;
-      node->disp_flags = 0u;
+                          (wake_on_add ? WatcherNode::kFlagWakeOnAdd : 0u),
+                      0u, 0u);
       return UMX_OK;
     }
     // 2+ direct adapters on the same topic overflow cleanly to dispatcher.
@@ -840,17 +856,11 @@ umx_err NotifyHub::RegisterWatcher(ChannelHotHeader *hot, WatcherNode *node,
     const uint32_t epoch_snap =
         slot->dispatch_epoch.load(std::memory_order_seq_cst);
 
-    node->prev = nullptr;
-    node->next = nullptr;
-    node->hub = this;
-    node->hot = hot;
-    node->topic_id = tid;
-    node->add_epoch_snap = epoch_snap;
-    node->waker = waker;
-    node->owner_flags = WatcherNode::kFlagRegistered |
-                        (wake_on_add ? WatcherNode::kFlagWakeOnAdd : 0u);
-    node->ctrl_flags = WatcherNode::kFlagPendingAdd;
-    node->disp_flags = WatcherNode::kFlagRefHeld;
+    InitWatcherNode(
+        node, this, hot, tid, epoch_snap, waker,
+        WatcherNode::kFlagRegistered |
+            (wake_on_add ? WatcherNode::kFlagWakeOnAdd : 0u),
+        WatcherNode::kFlagPendingAdd, WatcherNode::kFlagRefHeld);
 
     PushPendingAddLocked(node);
   }
@@ -879,22 +889,7 @@ void NotifyHub::UnregisterWatcher(WatcherNode *node) noexcept {
         hot->notify_flags.fetch_and(~ChannelHotHeader::kFlagHasDirect,
                                     std::memory_order_seq_cst);
       }
-      (void)direct_drain_ev_.TryWait();
-      uint32_t st = slot->direct_state.load(std::memory_order_acquire);
-      while ((st & TopicNotifySlot::kDirectRefMask) != 0u) {
-        const uint32_t refs = st & TopicNotifySlot::kDirectRefMask;
-        const uint32_t next = (st & ~TopicNotifySlot::kDirectRefMask) |
-                              (refs - 1u) | TopicNotifySlot::kDirectClosing;
-        if (slot->direct_state.compare_exchange_weak(
-                st, next, std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-          break;
-        }
-      }
-      while ((slot->direct_state.load(std::memory_order_acquire) &
-              TopicNotifySlot::kDirectRefMask) != 0u) {
-        direct_drain_ev_.Wait();
-      }
+      DrainDirectSlotLocked(slot);
       slot->direct_target = nullptr;
       slot->direct_extra = 0u;
       const uint32_t cur_st =
@@ -902,10 +897,7 @@ void NotifyHub::UnregisterWatcher(WatcherNode *node) noexcept {
       slot->direct_state.store(cur_st & TopicNotifySlot::kSlotInUse,
                                std::memory_order_release);
     }
-    node->ResetFlags();
-    node->hub = nullptr;
-    node->hot = nullptr;
-    node->topic_id = 0u;
+    ResetWatcherNode(node);
     return;
   }
 
@@ -921,20 +913,11 @@ void NotifyHub::UnregisterWatcher(WatcherNode *node) noexcept {
         }
       }
     }
-    if (node->is_linked()) {
-      UnlinkWatcher(slot, node);
-      if (node->is_ref_held()) {
-        node->clear_ref_held();
-        need_rel_ref = true;
-      }
-    }
+    UnlinkAndReleaseRef(slot, node);
     if (need_rel_ref) {
       ReleaseWatcherRef(slot);
     }
-    node->ResetFlags();
-    node->hub = nullptr;
-    node->hot = nullptr;
-    node->topic_id = 0u;
+    ResetWatcherNode(node);
     return;
   }
 
@@ -945,20 +928,11 @@ void NotifyHub::UnregisterWatcher(WatcherNode *node) noexcept {
     pal::LockGuard<pal::Mutex> lk(ctrl_mu_);
     if (node->is_pending_add()) {
       RemovePendingAddLocked(node);
-      if (node->is_ref_held()) {
-        node->clear_ref_held();
-        ReleaseWatcherRef(slot);
-      }
+      UnlinkAndReleaseRef(slot, node);
     } else {
       const uint32_t st = state_.load(std::memory_order_acquire);
       if (st == kNone || st == kStopped || mode_ == DispatcherMode::kExternal) {
-        if (node->is_linked()) {
-          UnlinkWatcher(slot, node);
-        }
-        if (node->is_ref_held()) {
-          node->clear_ref_held();
-          ReleaseWatcherRef(slot);
-        }
+        UnlinkAndReleaseRef(slot, node);
       } else {
         rem.next = nullptr;
         rem.topic_id = node->topic_id;
@@ -975,10 +949,7 @@ void NotifyHub::UnregisterWatcher(WatcherNode *node) noexcept {
     ack_ev.Wait();
   }
 
-  node->ResetFlags();
-  node->hub = nullptr;
-  node->hot = nullptr;
-  node->topic_id = 0u;
+  ResetWatcherNode(node);
 }
 
 void NotifyHub::DrainControlQueue() noexcept {
@@ -1001,13 +972,7 @@ void NotifyHub::DrainControlQueue() noexcept {
       WatcherNode *n = rem->node;
       pal::WakeEvent *ack = rem->ack_ev;
       if (n && slot) {
-        if (n->is_linked()) {
-          UnlinkWatcher(slot, n);
-        }
-        if (n->is_ref_held()) {
-          n->clear_ref_held();
-          ReleaseWatcherRef(slot);
-        }
+        UnlinkAndReleaseRef(slot, n);
       }
       if (ack) {
         ack->Signal();
@@ -1019,10 +984,7 @@ void NotifyHub::DrainControlQueue() noexcept {
     ChannelHotHeader *h =
         slot ? slot->hot.load(std::memory_order_acquire) : nullptr;
     if (!slot || !slot->IsInUse() || h == nullptr) {
-      if (add_node->is_ref_held()) {
-        add_node->clear_ref_held();
-        ReleaseWatcherRef(slot);
-      }
+      UnlinkAndReleaseRef(slot, add_node);
       continue;
     }
     LinkWatcher(slot, add_node);
@@ -1031,16 +993,7 @@ void NotifyHub::DrainControlQueue() noexcept {
     const uint32_t cur_ep =
         slot->dispatch_epoch.load(std::memory_order_acquire);
     if (add_node->wake_on_add() || cur_ep != add_node->add_epoch_snap) {
-      if (add_node->waker.priv_kind_ == kWakerCallback) {
-        if (add_node->waker.priv_on_ready_) {
-          add_node->waker.priv_on_ready_(add_node->waker.priv_ctx_,
-                                         add_node->waker.priv_sub_token_);
-        }
-      } else {
-        InvokeDirectAdapter(add_node->waker.priv_kind_,
-                            add_node->waker.priv_ctx_,
-                            add_node->waker.priv_extra_);
-      }
+      InvokeWaker(add_node->waker);
     }
   }
 }
@@ -1065,14 +1018,7 @@ void NotifyHub::DispatchTopic(uint32_t topic_id) noexcept {
   while (w != nullptr) {
     cur_iter_next_ = w->next;
     const umx_waker_t waker = w->waker;
-    if (waker.priv_kind_ == kWakerCallback) {
-      if (waker.priv_on_ready_) {
-        waker.priv_on_ready_(waker.priv_ctx_, waker.priv_sub_token_);
-      }
-    } else {
-      InvokeDirectAdapter(waker.priv_kind_, waker.priv_ctx_,
-                          waker.priv_extra_);
-    }
+    InvokeWaker(waker);
     w = cur_iter_next_;
     cur_iter_next_ = nullptr;
   }
@@ -1115,11 +1061,7 @@ void NotifyHub::DispatcherThreadEntry(void *raw) noexcept {
 }
 
 void NotifyHub::DispatcherMain() noexcept {
-  const uint64_t tid = pal::CurrentThreadId();
-  disp_tid_lo_.store(static_cast<uint32_t>(tid & 0xFFFFFFFFu),
-                     std::memory_order_release);
-  disp_tid_hi_.store(static_cast<uint32_t>(tid >> 32u),
-                     std::memory_order_release);
+  StoreDispTid(pal::CurrentThreadId());
   {
     pal::LockGuard<pal::Mutex> lk(ctrl_mu_);
     disp_entered_ = true;
@@ -1143,8 +1085,7 @@ void NotifyHub::DispatcherMain() noexcept {
   }
 
   DrainControlQueue();
-  disp_tid_lo_.store(0u, std::memory_order_release);
-  disp_tid_hi_.store(0u, std::memory_order_release);
+  StoreDispTid(0u);
 }
 
 NotifyStats NotifyHub::stats() const noexcept {

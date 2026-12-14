@@ -123,30 +123,29 @@ struct SnapObjChannel {
     return false;
   }
 
-  void RetireSlot(uint32_t idx) noexcept {
+  void ReleaseSlotState(uint32_t idx, bool clear_active) noexcept {
     ObjSlotCtrl *ctrl = CtrlAt(idx);
     if (!ctrl) return;
     uint32_t cur = ctrl->state.load(std::memory_order_acquire);
     for (;;) {
-      const uint32_t cleared = cur & ~kActive;
-      if ((cleared & (kWriting | kRefMask)) == 0u &&
-          (cleared & kHasObj) != 0u) {
-        const uint32_t claim = cleared | kWriting;
-        if (ctrl->state.compare_exchange_weak(cur, claim,
+      uint32_t next = clear_active ? (cur & ~kActive) : cur;
+      if (!clear_active) {
+        const uint32_t refs = next & kRefMask;
+        next = (next & ~kRefMask) | (refs > 0u ? (refs - 1u) : 0u);
+      }
+      if ((next & (kActive | kWriting | kRefMask)) == 0u &&
+          (next & kHasObj) != 0u) {
+        if (ctrl->state.compare_exchange_weak(cur, next | kWriting,
                                               std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
-          if (ops && ops->destroy) {
-            ops->destroy(PayloadAt(idx));
-          }
+          if (ops && ops->destroy) ops->destroy(PayloadAt(idx));
           ctrl->state.store(0u, std::memory_order_release);
           return;
         }
-      } else {
-        if (ctrl->state.compare_exchange_weak(cur, cleared,
-                                              std::memory_order_acq_rel,
-                                              std::memory_order_acquire)) {
-          return;
-        }
+      } else if (ctrl->state.compare_exchange_weak(cur, next,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+        return;
       }
     }
   }
@@ -156,7 +155,7 @@ struct SnapObjChannel {
     ctrl->state.store(kActive | kHasObj, std::memory_order_release);
     const uint32_t prev = active_idx.exchange(idx, std::memory_order_acq_rel);
     if (prev != kSnapNoActive && prev != idx) {
-      RetireSlot(prev);
+      ReleaseSlotState(prev, /*clear_active=*/true);
     }
     (void)BumpSnapSeq(&base.hot);
     if (notify) {
@@ -187,32 +186,7 @@ struct SnapObjChannel {
   }
 
   void UnpinSlot(uint32_t idx) noexcept {
-    ObjSlotCtrl *ctrl = CtrlAt(idx);
-    if (!ctrl) return;
-    uint32_t cur = ctrl->state.load(std::memory_order_acquire);
-    for (;;) {
-      const uint32_t refs = cur & kRefMask;
-      const uint32_t dec = (cur & ~kRefMask) | (refs > 0u ? (refs - 1u) : 0u);
-      if ((dec & (kActive | kWriting | kRefMask)) == 0u &&
-          (dec & kHasObj) != 0u) {
-        const uint32_t claim = dec | kWriting;
-        if (ctrl->state.compare_exchange_weak(cur, claim,
-                                              std::memory_order_acq_rel,
-                                              std::memory_order_acquire)) {
-          if (ops && ops->destroy) {
-            ops->destroy(PayloadAt(idx));
-          }
-          ctrl->state.store(0u, std::memory_order_release);
-          return;
-        }
-      } else {
-        if (ctrl->state.compare_exchange_weak(cur, dec,
-                                              std::memory_order_acq_rel,
-                                              std::memory_order_acquire)) {
-          return;
-        }
-      }
-    }
+    ReleaseSlotState(idx, /*clear_active=*/false);
   }
 
   void DiscardSlot(uint32_t idx, bool constructed) noexcept {

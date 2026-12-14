@@ -52,7 +52,5 @@ umx_err WaitAnyChannel(const WaitChannelItem *items, size_t count,
                        int64_t timeout_ns, size_t *out_ready_idx = nullptr,
                        const std::atomic<bool> *cancel = nullptr) noexcept;
 
-bool WakeSupportsNativeWaitv() noexcept;
-
 }  // namespace detail
 }  // namespace umx

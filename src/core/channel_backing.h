@@ -1,6 +1,6 @@
 /**
  * @file channel_backing.h
- * Internal channel backing, domain context, EngineOps vtable contract, and
+ * Internal channel backing, EngineOps vtable contract, and
  * lazy NotifyRuntimeOps hook shared across node, engines, wake, and dispatcher.
  */
 
@@ -134,8 +134,6 @@ struct EngineAccess {
     out->meta_.payload_len = size;
   }
 
-  static void *MpmcPin(const BytesView &v) noexcept { return v.mpmc_pin_; }
-
   // WakerRegistration helpers
   static uint8_t *WakerStorage(WakerRegistration &reg) noexcept {
     return reg.storage_;
@@ -165,9 +163,6 @@ struct EngineAccess {
   static constexpr uint8_t kLoanMpmcVar = LoanBase::kMpmcVar;
   static constexpr uint8_t kLoanObjRing = LoanBase::kObjRing;
 
-  static void FinishLoanSend(LoanBase &l, umx_err rc) noexcept {
-    l.FinishSend(rc);
-  }
   static ChannelBacking *&LoanBacking(LoanBase &l) noexcept {
     return l.backing_;
   }
@@ -188,9 +183,6 @@ struct EngineAccess {
 
   // SubscriberBase helpers
   static ChannelBacking *SubBacking(const SubscriberBase &s) noexcept {
-    return s.backing_;
-  }
-  static ChannelBacking *&SubBackingRef(SubscriberBase &s) noexcept {
     return s.backing_;
   }
   static uint32_t &SubNextSeq(SubscriberBase &s) noexcept {
@@ -221,16 +213,6 @@ struct EngineAccess {
   static uint8_t SubFlags(const SubscriberBase &s) noexcept {
     return s.sub_flags_;
   }
-  static void SetSubError(SubscriberBase &s, umx_err rc) noexcept {
-    s.SetError(rc);
-  }
-  static umx_err SubError(const SubscriberBase &s) noexcept {
-    return s.error();
-  }
-
-  // Node helpers (used by dispatcher.cc)
-  static bool NodeValid(const Node &n) noexcept { return n.valid(); }
-  static umx_err NodeError(const Node &n) noexcept { return n.error(); }
 };
 
 inline constexpr size_t AlignUpSize(size_t v, size_t a) noexcept {

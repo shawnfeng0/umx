@@ -251,8 +251,10 @@ class LoanBase {
   friend class umx::BytesLoan;
   friend class umx::BytesPublisher;
 
+  void ResetFields() noexcept;
   void MoveFrom(LoanBase &other) noexcept;
   void FinishSend(umx_err rc) noexcept;
+  umx_err CommitSend(uint32_t var_len) noexcept;
 
   ChannelBacking *backing_{nullptr};
   void *user_ptr_{nullptr};
@@ -317,6 +319,7 @@ class PublisherBase {
 
  private:
   friend struct EngineAccess;
+  friend struct PubOps;
   friend class umx::Node;
   template <typename T>
   friend class umx::Publisher;
@@ -500,15 +503,13 @@ class Publisher {
   template <typename... Args>
   umx_err Emplace(Args &&...args) noexcept {
     detail::LoanBase lb;
+    const umx_err rc = IsWireSafePod<T>::value ? base_.LoanFixed(&lb)
+                                               : base_.LoanObject(&lb);
+    if (rc != UMX_OK) return rc;
+    ::new (lb.data()) T(std::forward<Args>(args)...);
     if constexpr (IsWireSafePod<T>::value) {
-      const umx_err rc = base_.LoanFixed(&lb);
-      if (rc != UMX_OK) return rc;
-      ::new (lb.data()) T(std::forward<Args>(args)...);
       return lb.SendFixed();
     } else {
-      const umx_err rc = base_.LoanObject(&lb);
-      if (rc != UMX_OK) return rc;
-      ::new (lb.data()) T(std::forward<Args>(args)...);
       lb.MarkConstructed(true);
       return lb.SendObject();
     }
@@ -735,28 +736,24 @@ class BytesSubscriber {
 
   template <typename T>
   umx_err TryRecvDecoded(T *out_msg, SampleMeta *meta_out = nullptr) noexcept {
-    static_assert(detail::HasCodec<T>::value,
-                  "TryRecvDecoded<T> requires umx::Codec<T> specialization");
-    if (!out_msg) return UMX_ERR_INVALID;
-    BytesView view;
-    const umx_err rc = TryRecv(&view);
-    if (rc != UMX_OK) return rc;
-    if (!Codec<T>::Decode(view.data(), view.size(), out_msg)) {
-      return UMX_ERR_CORRUPTED;
-    }
-    if (meta_out) *meta_out = view.meta();
-    return UMX_OK;
+    return TryRecvDecodedImpl(out_msg, meta_out, false);
   }
 
   template <typename T>
   umx_err TryRecvLatestDecoded(T *out_msg,
                                SampleMeta *meta_out = nullptr) noexcept {
-    static_assert(
-        detail::HasCodec<T>::value,
-        "TryRecvLatestDecoded<T> requires umx::Codec<T> specialization");
+    return TryRecvDecodedImpl(out_msg, meta_out, true);
+  }
+
+ private:
+  template <typename T>
+  umx_err TryRecvDecodedImpl(T *out_msg, SampleMeta *meta_out,
+                             bool latest_only) noexcept {
+    static_assert(detail::HasCodec<T>::value,
+                  "Decoded recv requires umx::Codec<T> specialization");
     if (!out_msg) return UMX_ERR_INVALID;
     BytesView view;
-    const umx_err rc = TryRecvLatest(&view);
+    const umx_err rc = latest_only ? TryRecvLatest(&view) : TryRecv(&view);
     if (rc != UMX_OK) return rc;
     if (!Codec<T>::Decode(view.data(), view.size(), out_msg)) {
       return UMX_ERR_CORRUPTED;
@@ -765,7 +762,6 @@ class BytesSubscriber {
     return UMX_OK;
   }
 
- private:
   friend class Node;
   friend class WaitItem;
   friend class WakerRegistration;
@@ -1089,10 +1085,6 @@ struct NodeAccess {
   static const SubscriberBase *SubBase(const WaitItem &w) noexcept {
     return w.sub_;
   }
-  static detail::ChannelBacking *SubBacking(const SubscriberBase &s) noexcept {
-    return s.backing_;
-  }
-  static bool SubValid(const SubscriberBase &s) noexcept { return s.valid(); }
 
   template <typename T>
   static umx_err TryRecvConstruct(Subscriber<T> &sub, void *uninit_dst,
@@ -1108,15 +1100,6 @@ struct NodeAccess {
     return reg.RegisterBase(sub, waker, wake_on_add);
   }
 
-  static size_t RequiredStaticBytes(const RawChannelConfig &cfg,
-                                    const char *exact_path = nullptr) noexcept {
-    return Node::RequiredStaticBytesRaw(cfg, exact_path);
-  }
-  static umx_err RegisterStatic(Node &node, const char *path,
-                                const RawChannelConfig &cfg, void *static_buf,
-                                size_t static_bytes) noexcept {
-    return node.RegisterStaticRaw(path, cfg, static_buf, static_bytes);
-  }
   static umx_err OpenPublisher(Node &node, const char *path,
                                const RawChannelConfig &cfg,
                                PublisherBase *out) noexcept {

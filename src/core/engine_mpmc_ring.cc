@@ -533,58 +533,47 @@ umx_err GetMpmcTopic(ChannelBacking *b, void *out_buf) noexcept {
              : UMX_ERR_EMPTY;
 }
 
-umx_err LoanMpmcFixed(ChannelBacking *b, LoanBase *out) noexcept {
+void CommitMpmcFrame(zeroring::detail::MpmcRingCore &c, uint32_t frame_off,
+                     uint32_t count) noexcept {
+  c.store_header(frame_off, zeroring::detail::kFrameKindData | count,
+                 std::memory_order_release);
+  c.on_frame_committed(count);
+}
+
+umx_err ReserveMpmcLoan(ChannelBacking *b, uint32_t count, uint32_t capacity,
+                        uint8_t loan_kind, LoanBase *out) noexcept {
   auto &c = reinterpret_cast<MpmcRingChannel *>(b)->mpmc_core;
   uint32_t pos = 0u;
   uint32_t fb = 0u;
-  if (!c.try_reserve_raw(1u, pos, fb)) return UMX_ERR_FULL;
+  if (!c.try_reserve_raw(count, pos, fb)) return UMX_ERR_FULL;
   RetainBacking(b);
   EngineAccess::LoanBacking(*out) = b;
   EngineAccess::LoanUserPtr(*out) = c.payload_ptr(pos & c.mask());
-  EngineAccess::LoanCapacity(*out) = b->meta->payload_size;
+  EngineAccess::LoanCapacity(*out) = capacity;
   EngineAccess::LoanFramePos(*out) = pos;
   EngineAccess::LoanReservedFb(*out) = fb;
-  EngineAccess::LoanKind(*out) = EngineAccess::kLoanMpmcFixed;
+  EngineAccess::LoanKind(*out) = loan_kind;
   EngineAccess::LoanUsesSbo(*out) = false;
-  EngineAccess::LoanErr(*out) = UMX_OK;
-  return UMX_OK;
-}
-
-umx_err LoanMpmcObject(ChannelBacking *b, LoanBase *out) noexcept {
-  auto *m = reinterpret_cast<MpmcRingChannel *>(b);
-  uint32_t pos = 0u;
-  uint32_t fb = 0u;
-  if (!m->mpmc_core.try_reserve_raw(1u, pos, fb)) return UMX_ERR_FULL;
-  RetainBacking(b);
-  EngineAccess::LoanBacking(*out) = b;
-  EngineAccess::LoanUserPtr(*out) =
-      m->mpmc_core.payload_ptr(pos & m->mpmc_core.mask());
-  EngineAccess::LoanCapacity(*out) = m->max_user_bytes;
-  EngineAccess::LoanFramePos(*out) = pos;
-  EngineAccess::LoanReservedFb(*out) = fb;
-  EngineAccess::LoanKind(*out) = EngineAccess::kLoanObjRing;
   EngineAccess::LoanConstructed(*out) = false;
   EngineAccess::LoanErr(*out) = UMX_OK;
   return UMX_OK;
 }
 
+umx_err LoanMpmcFixed(ChannelBacking *b, LoanBase *out) noexcept {
+  return ReserveMpmcLoan(b, 1u, b->meta->payload_size,
+                         EngineAccess::kLoanMpmcFixed, out);
+}
+
+umx_err LoanMpmcObject(ChannelBacking *b, LoanBase *out) noexcept {
+  auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+  return ReserveMpmcLoan(b, 1u, m->max_user_bytes,
+                         EngineAccess::kLoanObjRing, out);
+}
+
 umx_err LoanMpmcVar(ChannelBacking *b, uint32_t size, LoanBase *out) noexcept {
   auto *m = reinterpret_cast<MpmcRingChannel *>(b);
   if (size == 0u || size > m->max_user_bytes) return UMX_ERR_INVALID;
-  uint32_t pos = 0u;
-  uint32_t fb = 0u;
-  if (!m->mpmc_core.try_reserve_raw(size, pos, fb)) return UMX_ERR_FULL;
-  RetainBacking(b);
-  EngineAccess::LoanBacking(*out) = b;
-  EngineAccess::LoanUserPtr(*out) =
-      m->mpmc_core.payload_ptr(pos & m->mpmc_core.mask());
-  EngineAccess::LoanCapacity(*out) = size;
-  EngineAccess::LoanFramePos(*out) = pos;
-  EngineAccess::LoanReservedFb(*out) = fb;
-  EngineAccess::LoanKind(*out) = EngineAccess::kLoanMpmcVar;
-  EngineAccess::LoanUsesSbo(*out) = false;
-  EngineAccess::LoanErr(*out) = UMX_OK;
-  return UMX_OK;
+  return ReserveMpmcLoan(b, size, size, EngineAccess::kLoanMpmcVar, out);
 }
 
 umx_err SendMpmcLoan(ChannelBacking *b, LoanBase *loan,
@@ -594,12 +583,7 @@ umx_err SendMpmcLoan(ChannelBacking *b, LoanBase *loan,
   const uint32_t frame_off = pos & c.mask();
   const uint8_t kind = EngineAccess::LoanKind(*loan);
 
-  if (kind == EngineAccess::kLoanObjRing) {
-    EngineAccess::LoanConstructed(*loan) = false;
-    c.store_header(frame_off, zeroring::detail::kFrameKindData | 1u,
-                   std::memory_order_release);
-    c.on_frame_committed(1u);
-  } else if (kind == EngineAccess::kLoanMpmcVar) {
+  if (kind == EngineAccess::kLoanMpmcVar) {
     const uint32_t used_count = var_len;
     const uint32_t used_fb = c.frame_bytes(used_count);
     const uint32_t reserved_fb = EngineAccess::LoanReservedFb(*loan);
@@ -611,13 +595,12 @@ umx_err SendMpmcLoan(ChannelBacking *b, LoanBase *loan,
             std::memory_order_release);
       }
     }
-    c.store_header(frame_off, zeroring::detail::kFrameKindData | used_count,
-                   std::memory_order_release);
-    c.on_frame_committed(used_count);
+    CommitMpmcFrame(c, frame_off, used_count);
   } else {
-    c.store_header(frame_off, zeroring::detail::kFrameKindData | 1u,
-                   std::memory_order_release);
-    c.on_frame_committed(1u);
+    if (kind == EngineAccess::kLoanObjRing) {
+      EngineAccess::LoanConstructed(*loan) = false;
+    }
+    CommitMpmcFrame(c, frame_off, 1u);
   }
   NotifyChannelHot(&b->hot);
   return UMX_OK;
@@ -650,9 +633,7 @@ umx_err PublishMpmcFixed(ChannelBacking *b, const void *data,
   if (!c.try_reserve_raw(1u, pos, fb)) return UMX_ERR_FULL;
   const uint32_t frame_off = pos & c.mask();
   ::memcpy(c.payload_ptr(frame_off), data, size);
-  c.store_header(frame_off, zeroring::detail::kFrameKindData | 1u,
-                 std::memory_order_release);
-  c.on_frame_committed(1u);
+  CommitMpmcFrame(c, frame_off, 1u);
   NotifyChannelHot(&b->hot);
   return UMX_OK;
 }
@@ -672,9 +653,7 @@ umx_err PublishMpmcObject(ChannelBacking *b, void *src, bool is_move) noexcept {
   } else {
     m->ops->copy_construct(m->mpmc_core.payload_ptr(frame_off), src);
   }
-  m->mpmc_core.store_header(frame_off, zeroring::detail::kFrameKindData | 1u,
-                            std::memory_order_release);
-  m->mpmc_core.on_frame_committed(1u);
+  CommitMpmcFrame(m->mpmc_core, frame_off, 1u);
   NotifyChannelHot(&b->hot);
   return UMX_OK;
 }
@@ -688,22 +667,35 @@ umx_err PublishMpmcVar(ChannelBacking *b, const void *data,
   return UMX_OK;
 }
 
-umx_err TryRecvMpmcFixed(SubscriberBase *sub, void *out, size_t /*size*/,
-                         SampleMeta *meta_out, bool latest_only) noexcept {
+umx_err ClaimMpmcSubFrame(SubscriberBase *sub, bool latest_only,
+                          bool require_ops, MpmcRingChannel *&out_m,
+                          PinSlot *&out_pin, uint32_t &out_off,
+                          uint32_t &out_cnt) noexcept {
   if ((EngineAccess::SubFlags(*sub) & kSubFlagMpmcAttached) == 0u) {
     return UMX_ERR_INVALID;
   }
-  ChannelBacking *b = EngineAccess::SubBacking(*sub);
-  auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+  out_m = reinterpret_cast<MpmcRingChannel *>(EngineAccess::SubBacking(*sub));
+  if (require_ops && !out_m->ops) return UMX_ERR_INVALID;
+  out_pin = nullptr;
+  out_off = 0u;
+  out_cnt = 0u;
+  auto *primary_pin = static_cast<PinSlot *>(EngineAccess::SubPrimaryPin(*sub));
+  return MpmcScanAndClaim(&out_m->mpmc_core, GroupSlotPtr(sub), primary_pin,
+                          latest_only, out_pin, out_off, out_cnt)
+             ? UMX_OK
+             : UMX_ERR_EMPTY;
+}
+
+umx_err TryRecvMpmcFixed(SubscriberBase *sub, void *out, size_t /*size*/,
+                         SampleMeta *meta_out, bool latest_only) noexcept {
+  MpmcRingChannel *m = nullptr;
   PinSlot *pin = nullptr;
   uint32_t off = 0u;
   uint32_t cnt = 0u;
-  auto *primary_pin = static_cast<PinSlot *>(EngineAccess::SubPrimaryPin(*sub));
-  if (!MpmcScanAndClaim(&m->mpmc_core, GroupSlotPtr(sub), primary_pin,
-                        latest_only, pin, off, cnt)) {
-    return UMX_ERR_EMPTY;
-  }
-  const uint32_t pay_sz = b->meta->payload_size;
+  const umx_err rc =
+      ClaimMpmcSubFrame(sub, latest_only, false, m, pin, off, cnt);
+  if (rc != UMX_OK) return rc;
+  const uint32_t pay_sz = EngineAccess::SubBacking(*sub)->meta->payload_size;
   ::memcpy(out, m->mpmc_core.payload_ptr(off), pay_sz);
   m->mpmc_core.release_pin_batch(pin);
   if (meta_out) meta_out->payload_len = pay_sz;
@@ -712,33 +704,20 @@ umx_err TryRecvMpmcFixed(SubscriberBase *sub, void *out, size_t /*size*/,
 
 umx_err TryRecvMpmcObject(SubscriberBase *sub, void *dst, SampleMeta *meta_out,
                           bool latest_only, bool construct) noexcept {
-  if ((EngineAccess::SubFlags(*sub) & kSubFlagMpmcAttached) == 0u) {
-    return UMX_ERR_INVALID;
-  }
-  ChannelBacking *b = EngineAccess::SubBacking(*sub);
-  auto *m = reinterpret_cast<MpmcRingChannel *>(b);
-  if (!m->ops) return UMX_ERR_INVALID;
+  MpmcRingChannel *m = nullptr;
   PinSlot *pin = nullptr;
   uint32_t off = 0u;
   uint32_t cnt = 0u;
-  auto *primary_pin = static_cast<PinSlot *>(EngineAccess::SubPrimaryPin(*sub));
-  if (!MpmcScanAndClaim(&m->mpmc_core, GroupSlotPtr(sub), primary_pin,
-                        latest_only, pin, off, cnt)) {
-    return UMX_ERR_EMPTY;
-  }
+  const umx_err rc =
+      ClaimMpmcSubFrame(sub, latest_only, true, m, pin, off, cnt);
+  if (rc != UMX_OK) return rc;
   void *src = m->mpmc_core.payload_ptr(off);
   if (construct) {
-    if (m->ops->is_copyable) {
-      m->ops->copy_construct(dst, src);
-    } else {
-      m->ops->move_construct(dst, src);
-    }
+    if (m->ops->is_copyable) m->ops->copy_construct(dst, src);
+    else m->ops->move_construct(dst, src);
   } else {
-    if (m->ops->is_copyable) {
-      m->ops->copy_assign(dst, src);
-    } else {
-      m->ops->move_assign(dst, src);
-    }
+    if (m->ops->is_copyable) m->ops->copy_assign(dst, src);
+    else m->ops->move_assign(dst, src);
   }
   m->mpmc_core.release_pin_batch(pin);
   if (meta_out) meta_out->payload_len = m->max_user_bytes;
@@ -747,19 +726,14 @@ umx_err TryRecvMpmcObject(SubscriberBase *sub, void *dst, SampleMeta *meta_out,
 
 umx_err TryRecvMpmcVarView(SubscriberBase *sub, BytesView *out,
                            bool latest_only) noexcept {
-  if ((EngineAccess::SubFlags(*sub) & kSubFlagMpmcAttached) == 0u) {
-    return UMX_ERR_INVALID;
-  }
-  ChannelBacking *b = EngineAccess::SubBacking(*sub);
-  auto *m = reinterpret_cast<MpmcRingChannel *>(b);
+  MpmcRingChannel *m = nullptr;
   PinSlot *pin = nullptr;
   uint32_t off = 0u;
   uint32_t cnt = 0u;
-  auto *primary_pin = static_cast<PinSlot *>(EngineAccess::SubPrimaryPin(*sub));
-  if (!MpmcScanAndClaim(&m->mpmc_core, GroupSlotPtr(sub), primary_pin,
-                        latest_only, pin, off, cnt)) {
-    return UMX_ERR_EMPTY;
-  }
+  const umx_err rc =
+      ClaimMpmcSubFrame(sub, latest_only, false, m, pin, off, cnt);
+  if (rc != UMX_OK) return rc;
+  ChannelBacking *b = EngineAccess::SubBacking(*sub);
   const auto *base_ptr =
       static_cast<const uint8_t *>(m->mpmc_core.payload_ptr(off));
   RetainBacking(b);

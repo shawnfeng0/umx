@@ -102,9 +102,8 @@ void DestroyChannelBacking(ChannelBacking *b,
   }
 }
 
-umx_err ValidateRawConfig(const char *path,
-                          const RawChannelConfig &cfg) noexcept {
-  if (!path || !ValidateTopicName(path)) return UMX_ERR_INVALID;
+umx_err ValidateRawConfigFields(const RawChannelConfig &cfg,
+                                bool check_snap_obj_copyable) noexcept {
   if (cfg.depth == 0u || !cfg.engine_ops) return UMX_ERR_INVALID;
   if (!IsValidPublicFlags(cfg.flags)) return UMX_ERR_INVALID;
   if (!IsPow2In(cfg.payload_align, 1u, 4096u)) return UMX_ERR_INVALID;
@@ -117,13 +116,20 @@ umx_err ValidateRawConfig(const char *path,
     if (cfg.payload_size == 0u) return UMX_ERR_INVALID;
   } else if (cfg.payload_kind == PayloadKind::kObject) {
     if (cfg.payload_size == 0u || !cfg.object_ops) return UMX_ERR_INVALID;
-    if (cfg.depth == 1u && cfg.flags == 0u && !cfg.object_ops->is_copyable) {
+    if (check_snap_obj_copyable && cfg.depth == 1u && cfg.flags == 0u &&
+        !cfg.object_ops->is_copyable) {
       return UMX_ERR_UNSUPPORTED;
     }
   } else {
     return UMX_ERR_INVALID;
   }
   return UMX_OK;
+}
+
+umx_err ValidateRawConfig(const char *path,
+                          const RawChannelConfig &cfg) noexcept {
+  if (!path || !ValidateTopicName(path)) return UMX_ERR_INVALID;
+  return ValidateRawConfigFields(cfg, /*check_snap_obj_copyable=*/true);
 }
 
 bool BuildFullLayoutPlan(const RawChannelConfig &cfg, bool is_static,
@@ -177,15 +183,14 @@ ChannelBacking *CreateEngineChannel(const char *path,
       return nullptr;
     }
     base_mem = reinterpret_cast<void *>(aligned_addr);
-    ::memset(base_mem, 0, plan.total_bytes);
   } else {
     base_mem = pal::AllocAligned(plan.total_bytes, plan.block_align);
     if (!base_mem) {
       if (out_err) *out_err = UMX_ERR_NO_MEM;
       return nullptr;
     }
-    ::memset(base_mem, 0, plan.total_bytes);
   }
+  ::memset(base_mem, 0, plan.total_bytes);
 
   auto *raw_bytes = static_cast<uint8_t *>(base_mem);
   const umx_topic_meta_t *meta_ptr = cfg.static_meta;
@@ -557,6 +562,21 @@ namespace detail {
 // LoanBase
 // ============================================================================
 
+void LoanBase::ResetFields() noexcept {
+  backing_ = nullptr;
+  user_ptr_ = nullptr;
+  heap_buf_ = nullptr;
+  capacity_ = 0u;
+  frame_pos_ = 0u;
+  reserved_fb_ = 0u;
+  slot_idx_ = 0u;
+  slot_ver_ = 0u;
+  err_ = UMX_ERR_INVALID;
+  kind_ = kNone;
+  uses_sbo_ = false;
+  constructed_ = false;
+}
+
 void LoanBase::MoveFrom(LoanBase &other) noexcept {
   backing_ = other.backing_;
   heap_buf_ = other.heap_buf_;
@@ -578,38 +598,15 @@ void LoanBase::MoveFrom(LoanBase &other) noexcept {
   } else {
     user_ptr_ = other.user_ptr_;
   }
-
-  other.backing_ = nullptr;
-  other.user_ptr_ = nullptr;
-  other.heap_buf_ = nullptr;
-  other.capacity_ = 0u;
-  other.frame_pos_ = 0u;
-  other.reserved_fb_ = 0u;
-  other.slot_idx_ = 0u;
-  other.slot_ver_ = 0u;
-  other.err_ = UMX_ERR_INVALID;
-  other.kind_ = kNone;
-  other.uses_sbo_ = false;
-  other.constructed_ = false;
+  other.ResetFields();
 }
 
 void LoanBase::FinishSend(umx_err /*rc*/) noexcept {
   ChannelBacking *b = backing_;
   if (heap_buf_) {
     pal::FreeAligned(heap_buf_);
-    heap_buf_ = nullptr;
   }
-  backing_ = nullptr;
-  user_ptr_ = nullptr;
-  capacity_ = 0u;
-  frame_pos_ = 0u;
-  reserved_fb_ = 0u;
-  slot_idx_ = 0u;
-  slot_ver_ = 0u;
-  err_ = UMX_ERR_INVALID;
-  kind_ = kNone;
-  uses_sbo_ = false;
-  constructed_ = false;
+  ResetFields();
   if (b) {
     ReleaseBacking(b);
   }
@@ -625,6 +622,15 @@ void LoanBase::Discard() noexcept {
   FinishSend(UMX_ERR_INVALID);
 }
 
+umx_err LoanBase::CommitSend(uint32_t var_len) noexcept {
+  const EngineOps *ops = GetRegisteredEngineOps(backing_->engine_kind);
+  const umx_err rc = (ops && ops->send_loan)
+                         ? ops->send_loan(backing_, this, var_len)
+                         : UMX_ERR_INVALID;
+  FinishSend(rc);
+  return rc;
+}
+
 umx_err LoanBase::SendFixed() noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
   if (kind_ != kSnapU32 && kind_ != kSnapPodDirect &&
@@ -632,12 +638,7 @@ umx_err LoanBase::SendFixed() noexcept {
     FinishSend(UMX_ERR_INVALID);
     return UMX_ERR_INVALID;
   }
-  const EngineOps *ops = GetRegisteredEngineOps(backing_->engine_kind);
-  const umx_err rc = (ops && ops->send_loan)
-                         ? ops->send_loan(backing_, this, 0u)
-                         : UMX_ERR_INVALID;
-  FinishSend(rc);
-  return rc;
+  return CommitSend(0u);
 }
 
 umx_err LoanBase::SendObject() noexcept {
@@ -646,35 +647,36 @@ umx_err LoanBase::SendObject() noexcept {
     FinishSend(UMX_ERR_INVALID);
     return UMX_ERR_INVALID;
   }
-  const EngineOps *ops = GetRegisteredEngineOps(backing_->engine_kind);
-  const umx_err rc = (ops && ops->send_loan)
-                         ? ops->send_loan(backing_, this, 0u)
-                         : UMX_ERR_INVALID;
-  FinishSend(rc);
-  return rc;
+  return CommitSend(0u);
 }
 
 umx_err LoanBase::SendVar(uint32_t actual_len) noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  if (actual_len == 0u || actual_len > capacity_) {
+  if (actual_len == 0u || actual_len > capacity_ ||
+      (kind_ != kSlotVar && kind_ != kMpmcVar)) {
     Discard();
     return UMX_ERR_INVALID;
   }
-  if (kind_ != kSlotVar && kind_ != kMpmcVar) {
-    Discard();
-    return UMX_ERR_INVALID;
-  }
-  const EngineOps *ops = GetRegisteredEngineOps(backing_->engine_kind);
-  const umx_err rc = (ops && ops->send_loan)
-                         ? ops->send_loan(backing_, this, actual_len)
-                         : UMX_ERR_INVALID;
-  FinishSend(rc);
-  return rc;
+  return CommitSend(actual_len);
 }
 
 // ============================================================================
 // PublisherBase
 // ============================================================================
+
+struct PubOps {
+  static umx_err Resolve(PublisherBase *self, PayloadKind expected,
+                         ChannelBacking *&out_b,
+                         const EngineOps *&out_ops) noexcept {
+    if (!self->valid()) {
+      return self->err_ != UMX_OK ? self->err_ : UMX_ERR_INVALID;
+    }
+    out_b = self->backing_;
+    if (out_b->payload_kind() != expected) return UMX_ERR_UNSUPPORTED;
+    out_ops = GetRegisteredEngineOps(out_b->engine_kind);
+    return out_ops ? UMX_OK : UMX_ERR_UNSUPPORTED;
+  }
+};
 
 void PublisherBase::Close() noexcept {
   if (backing_) {
@@ -693,65 +695,65 @@ TopicInfo PublisherBase::Info() const noexcept {
 umx_err PublisherBase::LoanFixed(LoanBase *out) noexcept {
   if (!out) return UMX_ERR_INVALID;
   out->Discard();
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  ChannelBacking *b = backing_;
-  if (b->payload_kind() != PayloadKind::kFixed) return UMX_ERR_UNSUPPORTED;
-  const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
-  if (!ops || !ops->loan_fixed) return UMX_ERR_UNSUPPORTED;
-  return ops->loan_fixed(b, out);
+  ChannelBacking *b = nullptr;
+  const EngineOps *ops = nullptr;
+  const umx_err rc = PubOps::Resolve(this, PayloadKind::kFixed, b, ops);
+  if (rc != UMX_OK) return rc;
+  return ops->loan_fixed ? ops->loan_fixed(b, out) : UMX_ERR_UNSUPPORTED;
 }
 
 umx_err PublisherBase::LoanObject(LoanBase *out) noexcept {
   if (!out) return UMX_ERR_INVALID;
   out->Discard();
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  ChannelBacking *b = backing_;
-  if (b->payload_kind() != PayloadKind::kObject) return UMX_ERR_UNSUPPORTED;
-  const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
-  if (!ops || !ops->loan_object) return UMX_ERR_UNSUPPORTED;
-  return ops->loan_object(b, out);
+  ChannelBacking *b = nullptr;
+  const EngineOps *ops = nullptr;
+  const umx_err rc = PubOps::Resolve(this, PayloadKind::kObject, b, ops);
+  if (rc != UMX_OK) return rc;
+  return ops->loan_object ? ops->loan_object(b, out) : UMX_ERR_UNSUPPORTED;
 }
 
 umx_err PublisherBase::LoanVar(uint32_t size, LoanBase *out) noexcept {
   if (!out) return UMX_ERR_INVALID;
   out->Discard();
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  ChannelBacking *b = backing_;
-  if (b->payload_kind() != PayloadKind::kBytes) return UMX_ERR_UNSUPPORTED;
-  const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
-  if (!ops || !ops->loan_var) return UMX_ERR_UNSUPPORTED;
-  return ops->loan_var(b, size, out);
+  ChannelBacking *b = nullptr;
+  const EngineOps *ops = nullptr;
+  const umx_err rc = PubOps::Resolve(this, PayloadKind::kBytes, b, ops);
+  if (rc != UMX_OK) return rc;
+  return ops->loan_var ? ops->loan_var(b, size, out) : UMX_ERR_UNSUPPORTED;
 }
 
 umx_err PublisherBase::PublishFixed(const void *data, size_t size) noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  ChannelBacking *b = backing_;
-  if (b->payload_kind() != PayloadKind::kFixed) return UMX_ERR_UNSUPPORTED;
+  ChannelBacking *b = nullptr;
+  const EngineOps *ops = nullptr;
+  const umx_err rc = PubOps::Resolve(this, PayloadKind::kFixed, b, ops);
+  if (rc != UMX_OK) return rc;
   if (!data || size != b->meta->payload_size) return UMX_ERR_INVALID;
-  const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
-  if (!ops || !ops->publish_fixed) return UMX_ERR_UNSUPPORTED;
-  return ops->publish_fixed(b, data, size);
+  return ops->publish_fixed ? ops->publish_fixed(b, data, size)
+                            : UMX_ERR_UNSUPPORTED;
 }
 
 umx_err PublisherBase::PublishObject(void *src, bool is_move) noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
   if (!src) return UMX_ERR_INVALID;
-  ChannelBacking *b = backing_;
-  if (b->payload_kind() != PayloadKind::kObject) return UMX_ERR_UNSUPPORTED;
-  const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
-  if (!ops || !ops->publish_object) return UMX_ERR_UNSUPPORTED;
-  return ops->publish_object(b, src, is_move);
+  ChannelBacking *b = nullptr;
+  const EngineOps *ops = nullptr;
+  const umx_err rc = PubOps::Resolve(this, PayloadKind::kObject, b, ops);
+  if (rc != UMX_OK) return rc;
+  return ops->publish_object ? ops->publish_object(b, src, is_move)
+                             : UMX_ERR_UNSUPPORTED;
 }
 
 umx_err PublisherBase::PublishVar(const void *data, size_t size) noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  if (size > static_cast<size_t>(UINT32_MAX)) return UMX_ERR_INVALID;
-  if (size > 0u && !data) return UMX_ERR_INVALID;
-  ChannelBacking *b = backing_;
-  if (b->payload_kind() != PayloadKind::kBytes) return UMX_ERR_UNSUPPORTED;
-  const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
-  if (!ops || !ops->publish_var) return UMX_ERR_UNSUPPORTED;
-  return ops->publish_var(b, data, size);
+  if (size > static_cast<size_t>(UINT32_MAX) || (size > 0u && !data)) {
+    return UMX_ERR_INVALID;
+  }
+  ChannelBacking *b = nullptr;
+  const EngineOps *ops = nullptr;
+  const umx_err rc = PubOps::Resolve(this, PayloadKind::kBytes, b, ops);
+  if (rc != UMX_OK) return rc;
+  return ops->publish_var ? ops->publish_var(b, data, size)
+                          : UMX_ERR_UNSUPPORTED;
 }
 
 // ============================================================================
@@ -759,20 +761,20 @@ umx_err PublisherBase::PublishVar(const void *data, size_t size) noexcept {
 // ============================================================================
 
 void SubscriberBase::Close() noexcept {
+  bool reset_slot = true;
   if (backing_) {
     ChannelBacking *b = backing_;
     const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
     if (ops && ops->close_sub) {
       ops->close_sub(b, this);
-    } else {
-      state_.slot.next_seq = 0u;
-      state_.slot.dropped = 0u;
+      reset_slot = false;
     }
     b->hot.active_endpoints.fetch_sub(ChannelHotHeader::kSubStep,
                                       std::memory_order_acq_rel);
     ReleaseBacking(b);
     backing_ = nullptr;
-  } else {
+  }
+  if (reset_slot) {
     state_.slot.next_seq = 0u;
     state_.slot.dropped = 0u;
   }
@@ -826,13 +828,24 @@ bool SubscriberBase::has_backpressure() const noexcept {
 }
 
 struct SubOps {
-  static umx_err TryRecvFixed(SubscriberBase *self, void *out, size_t size,
-                              SampleMeta *meta_out, bool latest_only) noexcept {
+  static umx_err Resolve(SubscriberBase *self, PayloadKind expected,
+                         ChannelBacking *&out_b,
+                         const EngineOps *&out_ops) noexcept {
     if (!self->valid()) {
       return self->error() != UMX_OK ? self->error() : UMX_ERR_INVALID;
     }
-    ChannelBacking *b = self->backing_;
-    if (b->payload_kind() != PayloadKind::kFixed) return UMX_ERR_UNSUPPORTED;
+    out_b = self->backing_;
+    if (out_b->payload_kind() != expected) return UMX_ERR_UNSUPPORTED;
+    out_ops = GetRegisteredEngineOps(out_b->engine_kind);
+    return out_ops ? UMX_OK : UMX_ERR_UNSUPPORTED;
+  }
+
+  static umx_err TryRecvFixed(SubscriberBase *self, void *out, size_t size,
+                              SampleMeta *meta_out, bool latest_only) noexcept {
+    ChannelBacking *b = nullptr;
+    const EngineOps *ops = nullptr;
+    const umx_err rc = Resolve(self, PayloadKind::kFixed, b, ops);
+    if (rc != UMX_OK) return rc;
     const uint32_t pay_sz = b->meta->payload_size;
     if (!out) return UMX_ERR_INVALID;
     if (size < pay_sz) {
@@ -840,9 +853,9 @@ struct SubOps {
       if (meta_out) meta_out->payload_len = pay_sz;
       return UMX_ERR_NO_MEM;
     }
-    const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
-    if (!ops || !ops->try_recv_fixed) return UMX_ERR_UNSUPPORTED;
-    return ops->try_recv_fixed(self, out, size, meta_out, latest_only);
+    return ops->try_recv_fixed
+               ? ops->try_recv_fixed(self, out, size, meta_out, latest_only)
+               : UMX_ERR_UNSUPPORTED;
   }
 
   static umx_err TryRecvObject(SubscriberBase *self, void *dst,
@@ -852,38 +865,33 @@ struct SubOps {
       return self->error() != UMX_OK ? self->error() : UMX_ERR_INVALID;
     }
     ChannelBacking *b = self->backing_;
-    if (construct) {
-      if (!dst) return UMX_ERR_INVALID;
-      if (b->payload_kind() == PayloadKind::kFixed) {
-        return TryRecvFixed(self, dst, b->meta->payload_size, meta_out,
-                            latest_only);
-      }
-      if (b->payload_kind() != PayloadKind::kObject) {
-        return UMX_ERR_UNSUPPORTED;
-      }
-    } else {
-      if (b->payload_kind() != PayloadKind::kObject) {
-        return UMX_ERR_UNSUPPORTED;
-      }
-      if (!dst) return UMX_ERR_INVALID;
+    if (construct && !dst) return UMX_ERR_INVALID;
+    if (construct && b->payload_kind() == PayloadKind::kFixed) {
+      return TryRecvFixed(self, dst, b->meta->payload_size, meta_out,
+                          latest_only);
     }
+    if (b->payload_kind() != PayloadKind::kObject) {
+      return UMX_ERR_UNSUPPORTED;
+    }
+    if (!dst) return UMX_ERR_INVALID;
     const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
-    if (!ops || !ops->try_recv_object) return UMX_ERR_UNSUPPORTED;
-    return ops->try_recv_object(self, dst, meta_out, latest_only, construct);
+    return (ops && ops->try_recv_object)
+               ? ops->try_recv_object(self, dst, meta_out, latest_only,
+                                      construct)
+               : UMX_ERR_UNSUPPORTED;
   }
 
   static umx_err TryRecvVarView(SubscriberBase *self, BytesView *out,
                                 bool latest_only) noexcept {
     if (!out) return UMX_ERR_INVALID;
     out->Reset();
-    if (!self->valid()) {
-      return self->error() != UMX_OK ? self->error() : UMX_ERR_INVALID;
-    }
-    ChannelBacking *b = self->backing_;
-    if (b->payload_kind() != PayloadKind::kBytes) return UMX_ERR_UNSUPPORTED;
-    const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
-    if (!ops || !ops->try_recv_var_view) return UMX_ERR_UNSUPPORTED;
-    return ops->try_recv_var_view(self, out, latest_only);
+    ChannelBacking *b = nullptr;
+    const EngineOps *ops = nullptr;
+    const umx_err rc = Resolve(self, PayloadKind::kBytes, b, ops);
+    if (rc != UMX_OK) return rc;
+    return ops->try_recv_var_view
+               ? ops->try_recv_var_view(self, out, latest_only)
+               : UMX_ERR_UNSUPPORTED;
   }
 };
 
@@ -1058,17 +1066,8 @@ umx_err Node::GetTopicRaw(const char *path, const RawChannelConfig &cfg,
 
 size_t Node::RequiredStaticBytesRaw(const RawChannelConfig &cfg,
                                     const char *exact_path) noexcept {
-  if (cfg.depth == 0u || !IsValidPublicFlags(cfg.flags) ||
-      !detail::IsPow2In(cfg.payload_align, 1u, 4096u) || !cfg.engine_ops) {
-    return 0u;
-  }
-  if (cfg.payload_kind == PayloadKind::kBytes) {
-    if (cfg.payload_size != 0u || cfg.depth > (1u << 29u)) return 0u;
-  } else if (cfg.payload_kind == PayloadKind::kFixed) {
-    if (cfg.payload_size == 0u) return 0u;
-  } else if (cfg.payload_kind == PayloadKind::kObject) {
-    if (cfg.payload_size == 0u || !cfg.object_ops) return 0u;
-  } else {
+  if (ValidateRawConfigFields(cfg, /*check_snap_obj_copyable=*/false) !=
+      UMX_OK) {
     return 0u;
   }
 

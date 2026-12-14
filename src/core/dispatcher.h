@@ -1,6 +1,6 @@
 /**
  * @file dispatcher.h
- * Process-scoped / domain-scoped NotifyHub, packed TopicNotifySlot bitmap,
+ * Process-scoped NotifyHub, packed TopicNotifySlot bitmap,
  * intrusive O(1) control queues, and direct hardware/RTOS/OS waker fast path.
  */
 
@@ -180,14 +180,21 @@ class NotifyHub {
   static void DispatcherThreadEntry(void *raw) noexcept;
   static void InvokeDirectAdapter(uint8_t kind, void *target,
                                   uint32_t extra) noexcept;
+  static void InvokeWaker(const umx_waker_t &w) noexcept;
 
   TopicNotifySlot *GetSlot(uint32_t topic_id) const noexcept;
+  void InitTopicSlotLocked(TopicNotifySlot *s, ChannelHotHeader *hot,
+                           uint32_t tid) noexcept;
   uint32_t BindTopicSlotLocked(ChannelHotHeader *hot) noexcept;
   bool IsOnDispatcherThread() const noexcept;
+  void StoreDispTid(uint64_t tid) noexcept;
+  void DrainDirectSlotLocked(TopicNotifySlot *s) noexcept;
+  void FreeDynamicChunks() noexcept;
 
   void LinkWatcher(TopicNotifySlot *slot, WatcherNode *node) noexcept;
   void UnlinkWatcher(TopicNotifySlot *slot, WatcherNode *node) noexcept;
   void ReleaseWatcherRef(TopicNotifySlot *slot) noexcept;
+  void UnlinkAndReleaseRef(TopicNotifySlot *slot, WatcherNode *n) noexcept;
 
   void PushPendingAddLocked(WatcherNode *node) noexcept;
   WatcherNode *PopPendingAddLocked() noexcept;

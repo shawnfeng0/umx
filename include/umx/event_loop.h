@@ -260,23 +260,19 @@ class EventLoop {
   template <typename T, typename Fn>
   EventHandle OnData(Subscriber<T> &sub, Fn &&on_data,
                      bool latest_only = false) noexcept {
-    if (!sub.valid()) return EventHandle{};
     using Decayed = typename std::decay<Fn>::type;
-    detail::Callback<int()> dispatch(detail::TypedSubDispatch<T, Decayed>{
-        &sub, std::forward<Fn>(on_data), latest_only});
-    return AddWatcher(WaitItem(sub), std::move(dispatch), 0u,
-                      detail::Callback<void()>{});
+    return WatchSubImpl<Subscriber<T>, detail::TypedSubDispatch<T, Decayed>>(
+        sub, std::forward<Fn>(on_data), 0u, detail::Callback<void()>{},
+        latest_only);
   }
 
   template <typename Fn>
   EventHandle OnData(BytesSubscriber &sub, Fn &&on_data,
                      bool latest_only = false) noexcept {
-    if (!sub.valid()) return EventHandle{};
     using Decayed = typename std::decay<Fn>::type;
-    detail::Callback<int()> dispatch(detail::BytesSubDispatch<Decayed>{
-        &sub, std::forward<Fn>(on_data), latest_only});
-    return AddWatcher(WaitItem(sub), std::move(dispatch), 0u,
-                      detail::Callback<void()>{});
+    return WatchSubImpl<BytesSubscriber, detail::BytesSubDispatch<Decayed>>(
+        sub, std::forward<Fn>(on_data), 0u, detail::Callback<void()>{},
+        latest_only);
   }
 
   // ---- 2. Deadline Watchdog: OnDataWithDeadline ----
@@ -285,26 +281,24 @@ class EventLoop {
   EventHandle OnDataWithDeadline(Subscriber<T> &sub, uint64_t deadline_ns,
                                  DataFn &&on_data, TimeoutFn &&on_timeout,
                                  bool latest_only = false) noexcept {
-    if (!sub.valid() || deadline_ns == 0u) return EventHandle{};
-    using DecayedData = typename std::decay<DataFn>::type;
-    detail::Callback<int()> dispatch(detail::TypedSubDispatch<T, DecayedData>{
-        &sub, std::forward<DataFn>(on_data), latest_only});
-    detail::Callback<void()> timeout_cb(std::forward<TimeoutFn>(on_timeout));
-    return AddWatcher(WaitItem(sub), std::move(dispatch), deadline_ns,
-                      std::move(timeout_cb));
+    if (deadline_ns == 0u) return EventHandle{};
+    using Decayed = typename std::decay<DataFn>::type;
+    return WatchSubImpl<Subscriber<T>, detail::TypedSubDispatch<T, Decayed>>(
+        sub, std::forward<DataFn>(on_data), deadline_ns,
+        detail::Callback<void()>(std::forward<TimeoutFn>(on_timeout)),
+        latest_only);
   }
 
   template <typename DataFn, typename TimeoutFn>
   EventHandle OnDataWithDeadline(BytesSubscriber &sub, uint64_t deadline_ns,
                                  DataFn &&on_data, TimeoutFn &&on_timeout,
                                  bool latest_only = false) noexcept {
-    if (!sub.valid() || deadline_ns == 0u) return EventHandle{};
-    using DecayedData = typename std::decay<DataFn>::type;
-    detail::Callback<int()> dispatch(detail::BytesSubDispatch<DecayedData>{
-        &sub, std::forward<DataFn>(on_data), latest_only});
-    detail::Callback<void()> timeout_cb(std::forward<TimeoutFn>(on_timeout));
-    return AddWatcher(WaitItem(sub), std::move(dispatch), deadline_ns,
-                      std::move(timeout_cb));
+    if (deadline_ns == 0u) return EventHandle{};
+    using Decayed = typename std::decay<DataFn>::type;
+    return WatchSubImpl<BytesSubscriber, detail::BytesSubDispatch<Decayed>>(
+        sub, std::forward<DataFn>(on_data), deadline_ns,
+        detail::Callback<void()>(std::forward<TimeoutFn>(on_timeout)),
+        latest_only);
   }
 
   // ---- 3. Phase-Aligned Interval Timer: AddPeriodic ----
@@ -331,6 +325,17 @@ class EventLoop {
   struct WatcherEntry;
   struct TimerEntry;
 
+  template <typename Sub, typename DispatchT, typename Fn>
+  EventHandle WatchSubImpl(Sub &sub, Fn &&on_data, uint64_t deadline_ns,
+                           detail::Callback<void()> &&on_timeout,
+                           bool latest_only) noexcept {
+    if (!sub.valid()) return EventHandle{};
+    detail::Callback<int()> dispatch(
+        DispatchT{&sub, std::forward<Fn>(on_data), latest_only});
+    return AddWatcher(WaitItem(sub), std::move(dispatch), deadline_ns,
+                      std::move(on_timeout));
+  }
+
   void SignalWakeup() noexcept;
   EventHandle AddWatcher(const WaitItem &item,
                          detail::Callback<int()> &&dispatch,
@@ -338,8 +343,6 @@ class EventLoop {
                          detail::Callback<void()> &&on_timeout) noexcept;
   EventHandle AddTimer(uint64_t period_ns,
                        detail::Callback<void()> &&on_tick) noexcept;
-  void UnlinkWatcherLocked(WatcherEntry *target) noexcept;
-  void UnlinkTimerLocked(TimerEntry *target) noexcept;
   size_t DispatchWatchers(uint32_t round_epoch) noexcept;
   size_t DispatchTimers(uint32_t round_epoch) noexcept;
 
@@ -352,7 +355,6 @@ class EventLoop {
   uint32_t next_handle_id_{1u};
   uint32_t dispatch_epoch_{0u};
   uint32_t max_drain_per_tick_{16u};
-  size_t watcher_count_{0u};
   WatcherEntry *watchers_head_{nullptr};
   TimerEntry *timers_head_{nullptr};
 };
