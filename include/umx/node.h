@@ -1,6 +1,6 @@
 /**
  * @file node.h
- * Unified Node / Publisher<T> / Subscriber<T> / Loan<T> / Bytes / Raw APIs
+ * Unified Publisher<T> / Subscriber<T> / Loan<T> / Bytes / Static APIs
  * for UMX (zero heap dynamic-bypass option, zero RTTI, C++17).
  */
 
@@ -35,7 +35,6 @@ struct NodeAccess;
 struct SubOps;
 }  // namespace detail
 
-class Node;
 class WaitItem;
 class WakerRegistration;
 template <typename T>
@@ -49,13 +48,8 @@ class BytesPublisher;
 class BytesSubscriber;
 
 // ============================================================================
-// Node Options & Discovery Metadata
+// Channel Discovery Metadata
 // ============================================================================
-
-struct NodeOptions {
-  DispatcherMode dispatcher_mode{DispatcherMode::kLazy};
-  DispatcherOptions dispatcher{};
-};
 
 struct TopicInfo {
   const char *topic{nullptr};
@@ -64,7 +58,6 @@ struct TopicInfo {
   uint32_t payload_align{1u};
   uint32_t queue_depth{0u};
   PayloadKind payload_kind{PayloadKind::kFixed};
-  Encoding encoding{Encoding::kRawPod};
   uint8_t flags{0u};
   uint16_t active_pubs{0u};
   uint16_t active_subs{0u};
@@ -182,7 +175,6 @@ namespace detail {
 
 struct RawChannelConfig {
   PayloadKind payload_kind{PayloadKind::kFixed};
-  Encoding encoding{Encoding::kRawPod};
   uint32_t payload_size{0u};
   uint32_t payload_align{1u};
   uint32_t depth{0u}; /**< Queue depth (fixed/object) or arena_bytes (bytes) */
@@ -232,14 +224,12 @@ class LoanBase {
   enum Kind : uint8_t {
     kNone = 0u,
     kSnapU32 = 1u,
-    kSnapPodDirect = 2u,
-    kSnapPodStaged = 3u,
-    kSnapObj = 4u,
-    kSlotFixed = 5u,
-    kSlotVar = 6u,
-    kMpmcFixed = 7u,
-    kMpmcVar = 8u,
-    kObjRing = 9u,
+    kSnap = 2u,
+    kSlotFixed = 3u,
+    kSlotVar = 4u,
+    kMpmcFixed = 5u,
+    kMpmcVar = 6u,
+    kObjRing = 7u,
   };
 
   friend struct EngineAccess;
@@ -263,7 +253,6 @@ class LoanBase {
   uint32_t frame_pos_{0u};
   uint32_t reserved_fb_{0u};
   uint32_t slot_idx_{0u};
-  uint32_t slot_ver_{0u};
   umx_err err_{UMX_ERR_INVALID};
   uint8_t kind_{kNone};
   bool uses_sbo_{false};
@@ -319,11 +308,14 @@ class PublisherBase {
 
  private:
   friend struct EngineAccess;
+  friend struct NodeAccess;
   friend struct PubOps;
-  friend class umx::Node;
   template <typename T>
   friend class umx::Publisher;
   friend class umx::BytesPublisher;
+  friend umx_err OpenPublisherRaw(const char *path,
+                                  const RawChannelConfig &cfg,
+                                  PublisherBase *out) noexcept;
 
   ChannelBacking *backing_{nullptr};
   umx_err err_{UMX_ERR_INVALID};
@@ -389,7 +381,6 @@ class SubscriberBase {
                       const std::atomic<bool> *cancel = nullptr) noexcept;
 
  private:
-  friend class umx::Node;
   template <typename T>
   friend class umx::Subscriber;
   friend class umx::BytesSubscriber;
@@ -397,6 +388,13 @@ class SubscriberBase {
   friend struct NodeAccess;
   friend struct EngineAccess;
   friend struct SubOps;
+  friend umx_err AttachSubscriberToBacking(ChannelBacking *b,
+                                           const SubscribeOptions &opts,
+                                           SubscriberBase *out) noexcept;
+  friend umx_err OpenSubscriberRaw(const char *path,
+                                   const RawChannelConfig &cfg,
+                                   const SubscribeOptions &opts,
+                                   SubscriberBase *out) noexcept;
 
   void MoveFrom(SubscriberBase &other) noexcept;
   void SetError(umx_err err) noexcept { err_code_ = static_cast<int16_t>(err); }
@@ -493,8 +491,9 @@ class Publisher {
     }
   }
 
-  template <bool NonPodMovable = !IsWireSafePod<T>::value &&
-                                 std::is_move_constructible<T>::value,
+  template <typename U = T,
+            bool NonPodMovable = (!IsWireSafePod<U>::value &&
+                                  std::is_move_constructible<U>::value),
             typename std::enable_if<NonPodMovable, int>::type = 0>
   umx_err Publish(T &&msg) noexcept {
     return base_.PublishObjectMove(&msg);
@@ -535,7 +534,7 @@ class Publisher {
   }
 
  private:
-  friend class Node;
+  friend struct detail::NodeAccess;
   detail::PublisherBase base_{};
 };
 
@@ -598,7 +597,6 @@ class Subscriber {
   }
 
  private:
-  friend class Node;
   friend class WaitItem;
   friend class WakerRegistration;
   friend struct detail::NodeAccess;
@@ -606,7 +604,7 @@ class Subscriber {
 };
 
 // ============================================================================
-// Variable-Length Zero-Copy Bytes & Dynamic Raw Handles
+// Variable-Length Zero-Copy Bytes Handles
 // ============================================================================
 
 class BytesLoan {
@@ -675,24 +673,8 @@ class BytesPublisher {
     return base_.PublishVar(data, size);
   }
 
-  template <typename T>
-  umx_err PublishEncoded(const T &msg) noexcept {
-    static_assert(detail::HasCodec<T>::value,
-                  "PublishEncoded<T> requires umx::Codec<T> specialization");
-    const size_t max_sz = Codec<T>::MaxEncodedSize(msg);
-    BytesLoan loan = Loan(max_sz);
-    if (!loan.valid()) return loan.error();
-    uint32_t actual_len = 0u;
-    if (!Codec<T>::Encode(msg, loan.data(), loan.capacity(), &actual_len) ||
-        actual_len > loan.capacity()) {
-      loan.Discard();
-      return UMX_ERR_INVALID;
-    }
-    return loan.Send(actual_len);
-  }
-
  private:
-  friend class Node;
+  friend struct detail::NodeAccess;
   detail::PublisherBase base_{};
 };
 
@@ -734,35 +716,7 @@ class BytesSubscriber {
     return base_.RecvVarView(out, timeout_ns, cancel);
   }
 
-  template <typename T>
-  umx_err TryRecvDecoded(T *out_msg, SampleMeta *meta_out = nullptr) noexcept {
-    return TryRecvDecodedImpl(out_msg, meta_out, false);
-  }
-
-  template <typename T>
-  umx_err TryRecvLatestDecoded(T *out_msg,
-                               SampleMeta *meta_out = nullptr) noexcept {
-    return TryRecvDecodedImpl(out_msg, meta_out, true);
-  }
-
  private:
-  template <typename T>
-  umx_err TryRecvDecodedImpl(T *out_msg, SampleMeta *meta_out,
-                             bool latest_only) noexcept {
-    static_assert(detail::HasCodec<T>::value,
-                  "Decoded recv requires umx::Codec<T> specialization");
-    if (!out_msg) return UMX_ERR_INVALID;
-    BytesView view;
-    const umx_err rc = latest_only ? TryRecvLatest(&view) : TryRecv(&view);
-    if (rc != UMX_OK) return rc;
-    if (!Codec<T>::Decode(view.data(), view.size(), out_msg)) {
-      return UMX_ERR_CORRUPTED;
-    }
-    if (meta_out) *meta_out = view.meta();
-    return UMX_OK;
-  }
-
-  friend class Node;
   friend class WaitItem;
   friend class WakerRegistration;
   friend struct detail::NodeAccess;
@@ -790,300 +744,71 @@ inline umx_err WakerRegistration::Register(const BytesSubscriber &sub,
 }
 
 // ============================================================================
-// Node (Scoped Domain Coordinator & Factory)
+// Internal Raw Registry Primitives & Access Bridge
 // ============================================================================
 
-class Node {
- public:
-  explicit Node(const NodeOptions &opts = NodeOptions{}) noexcept;
-  ~Node() noexcept;
-
-  Node(const Node &) = delete;
-  Node &operator=(const Node &) = delete;
-  Node(Node &&other) noexcept;
-  Node &operator=(Node &&other) noexcept;
-
-  bool valid() const noexcept { return open_ && err_ == UMX_OK; }
-  explicit operator bool() const noexcept { return valid(); }
-  umx_err error() const noexcept { return err_; }
-  DispatcherMode dispatcher_mode() const noexcept { return dispatcher_mode_; }
-  void Close() noexcept;
-
-  umx_err StartDispatcher(
-      const DispatcherOptions &opts = DispatcherOptions{}) noexcept;
-  void StopDispatcher() noexcept;
-  umx_err DrainDispatcher() noexcept;
-  bool dispatcher_running() const noexcept;
-  NotifyStats notify_stats() const noexcept;
-
-  // ---- Typed Topic<T> / BoundTopic<T> Advertise / Subscribe / Get ----
-
-  template <typename T>
-  Publisher<T> Advertise(const Topic<T> &topic) noexcept {
-    Publisher<T> pub;
-    const umx_err rc =
-        OpenPublisherRaw(topic.name(), MakeTopicRawConfig(topic), &pub.base_);
-    if (rc != UMX_OK) pub.base_.err_ = rc;
-    return pub;
-  }
-
-  template <typename T>
-  Publisher<T> Advertise(const BoundTopic<T> &bt) noexcept {
-    return Advertise(static_cast<Topic<T>>(bt));
-  }
-
-  template <typename T>
-  Publisher<T> Advertise(const char *path, TopicConfig cfg,
-                         uint32_t type_hash = Topic<T>::kDefaultTypeHash) noexcept {
-    return Advertise(Topic<T>(path, cfg, type_hash));
-  }
-
-  template <typename T>
-  Subscriber<T> Subscribe(
-      const Topic<T> &topic,
-      const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
-    Subscriber<T> sub;
-    const umx_err rc = OpenSubscriberRaw(topic.name(), MakeTopicRawConfig(topic),
-                                         opts, &sub.base_);
-    if (rc != UMX_OK) sub.base_.SetError(rc);
-    return sub;
-  }
-
-  template <typename T>
-  Subscriber<T> Subscribe(
-      const BoundTopic<T> &bt,
-      const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
-    return Subscribe(static_cast<Topic<T>>(bt), opts);
-  }
-
-  template <typename T>
-  Subscriber<T> Subscribe(
-      const char *path, TopicConfig cfg,
-      const SubscribeOptions &opts = SubscribeOptions{},
-      uint32_t type_hash = Topic<T>::kDefaultTypeHash) noexcept {
-    return Subscribe(Topic<T>(path, cfg, type_hash), opts);
-  }
-
-  template <typename T>
-  umx_err Get(const Topic<T> &topic, T *out) noexcept {
-    static_assert(std::is_copy_constructible<T>::value,
-                  "umx::Get requires copy-constructible T");
-    if (!out) return UMX_ERR_INVALID;
-    return GetTopicRaw(topic.name(), MakeTopicRawConfig(topic), out);
-  }
-
-  template <typename T>
-  umx_err Get(const BoundTopic<T> &bt, T *out) noexcept {
-    return Get(static_cast<Topic<T>>(bt), out);
-  }
-
-  // ---- Variable-Length Zero-Copy BytesTopic Advertise / Subscribe ----
-
-  BytesPublisher Advertise(const BytesTopic &topic,
-                           Encoding enc = Encoding::kRawBytes) noexcept {
-    BytesPublisher pub;
-    const umx_err rc = OpenPublisherRaw(
-        topic.name(), MakeBytesRawConfig(topic, enc), &pub.base_);
-    if (rc != UMX_OK) pub.base_.err_ = rc;
-    return pub;
-  }
-
-  BytesPublisher Advertise(const BoundBytesTopic &bt,
-                           Encoding enc = Encoding::kRawBytes) noexcept {
-    return Advertise(static_cast<BytesTopic>(bt), enc);
-  }
-
-  BytesPublisher Advertise(const char *path, BytesTopicConfig cfg,
-                           Encoding enc = Encoding::kRawBytes,
-                           uint32_t type_hash = 0u) noexcept {
-    return Advertise(BytesTopic(path, cfg, type_hash), enc);
-  }
-
-  BytesSubscriber Subscribe(
-      const BytesTopic &topic,
-      const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
-    BytesSubscriber sub;
-    const umx_err rc = OpenSubscriberRaw(
-        topic.name(), MakeBytesRawConfig(topic, Encoding::kRawBytes), opts,
-        &sub.base_);
-    if (rc != UMX_OK) sub.base_.SetError(rc);
-    return sub;
-  }
-
-  BytesSubscriber Subscribe(
-      const BoundBytesTopic &bt,
-      const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
-    return Subscribe(static_cast<BytesTopic>(bt), opts);
-  }
-
-  BytesSubscriber Subscribe(
-      const char *path, BytesTopicConfig cfg,
-      const SubscribeOptions &opts = SubscribeOptions{},
-      uint32_t type_hash = 0u) noexcept {
-    return Subscribe(BytesTopic(path, cfg, type_hash), opts);
-  }
-
-  // ---- Static Zero-Heap Registration ----
-
-  template <typename T>
-  static size_t RequiredStaticBytes(TopicConfig cfg) noexcept {
-    detail::RawChannelConfig raw{};
-    raw.payload_kind = Topic<T>::kPayloadKind;
-    raw.encoding =
-        Topic<T>::kIsWirePod ? Encoding::kRawPod : Encoding::kRawBytes;
-    raw.payload_size = static_cast<uint32_t>(sizeof(T));
-    raw.payload_align = static_cast<uint32_t>(alignof(T));
-    raw.depth = cfg.depth;
-    raw.flags = cfg.flags;
-    raw.object_ops = detail::GetObjectTypeOps<T>();
-    raw.engine_ops = detail::SelectEngineOps<T>(cfg.depth, cfg.flags);
-    return RequiredStaticBytesRaw(raw, nullptr);
-  }
-
-  template <typename T>
-  static size_t RequiredStaticBytes(const Topic<T> &topic) noexcept {
-    return RequiredStaticBytesRaw(MakeTopicRawConfig(topic), topic.name());
-  }
-
-  template <typename T>
-  static size_t RequiredStaticBytes(const BoundTopic<T> &bt) noexcept {
-    return RequiredStaticBytes(static_cast<Topic<T>>(bt));
-  }
-
-  static size_t RequiredStaticBytes(const BytesTopicConfig &cfg) noexcept {
-    detail::RawChannelConfig raw{};
-    raw.payload_kind = PayloadKind::kBytes;
-    raw.encoding = Encoding::kRawBytes;
-    raw.payload_size = 0u;
-    raw.payload_align = cfg.align;
-    raw.depth = static_cast<uint32_t>(cfg.arena_bytes);
-    raw.flags = cfg.flags;
-    raw.engine_ops = detail::SelectBytesEngineOps(cfg.flags);
-    return RequiredStaticBytesRaw(raw, nullptr);
-  }
-
-  static size_t RequiredStaticBytes(const BytesTopic &topic) noexcept {
-    return RequiredStaticBytesRaw(
-        MakeBytesRawConfig(topic, Encoding::kRawBytes), topic.name());
-  }
-
-  static size_t RequiredStaticBytes(const BoundBytesTopic &bt) noexcept {
-    return RequiredStaticBytes(static_cast<BytesTopic>(bt));
-  }
-
-  template <typename T>
-  umx_err RegisterStatic(const Topic<T> &topic, void *static_buf,
-                         size_t static_bytes) noexcept {
-    return RegisterStaticRaw(topic.name(), MakeTopicRawConfig(topic),
-                             static_buf, static_bytes);
-  }
-
-  template <typename T>
-  umx_err RegisterStatic(const BoundTopic<T> &bt, void *static_buf,
-                         size_t static_bytes) noexcept {
-    return RegisterStatic(static_cast<Topic<T>>(bt), static_buf, static_bytes);
-  }
-
-  template <typename T>
-  umx_err RegisterStatic(const char *path, void *static_buf, size_t static_bytes,
-                         TopicConfig cfg,
-                         uint32_t hash = Topic<T>::kDefaultTypeHash) noexcept {
-    return RegisterStatic(Topic<T>(path, cfg, hash), static_buf, static_bytes);
-  }
-
-  umx_err RegisterStatic(const BytesTopic &topic, void *static_buf,
-                         size_t static_bytes,
-                         Encoding enc = Encoding::kRawBytes) noexcept {
-    return RegisterStaticRaw(topic.name(), MakeBytesRawConfig(topic, enc),
-                             static_buf, static_bytes);
-  }
-
-  umx_err RegisterStatic(const BoundBytesTopic &bt, void *static_buf,
-                         size_t static_bytes,
-                         Encoding enc = Encoding::kRawBytes) noexcept {
-    return RegisterStatic(static_cast<BytesTopic>(bt), static_buf, static_bytes,
-                          enc);
-  }
-
-  umx_err RegisterStatic(const char *path, void *static_buf,
-                         size_t static_bytes, BytesTopicConfig cfg,
-                         Encoding enc = Encoding::kRawBytes,
-                         uint32_t hash = 0u) noexcept {
-    return RegisterStatic(BytesTopic(path, cfg, hash), static_buf, static_bytes,
-                          enc);
-  }
-
- private:
-  friend struct detail::NodeAccess;
-  friend struct detail::EngineAccess;
-
-  static size_t RequiredStaticBytesRaw(
-      const detail::RawChannelConfig &cfg,
-      const char *exact_path = nullptr) noexcept;
-  umx_err RegisterStaticRaw(const char *path,
-                            const detail::RawChannelConfig &cfg,
-                            void *static_buf, size_t static_bytes) noexcept;
-  umx_err OpenPublisherRaw(const char *path,
-                           const detail::RawChannelConfig &cfg,
-                           detail::PublisherBase *out) noexcept;
-  umx_err OpenSubscriberRaw(const char *path,
-                            const detail::RawChannelConfig &cfg,
-                            const SubscribeOptions &opts,
-                            detail::SubscriberBase *out) noexcept;
-  umx_err GetTopicRaw(const char *path, const detail::RawChannelConfig &cfg,
-                      void *out_buf) noexcept;
-
-  template <typename T>
-  static detail::RawChannelConfig MakeTopicRawConfig(
-      const Topic<T> &topic) noexcept {
-    detail::RawChannelConfig raw{};
-    const TopicConfig cfg = topic.effective_config();
-    raw.payload_kind = Topic<T>::kPayloadKind;
-    raw.encoding = Encoding::kRawPod;
-    raw.payload_size = static_cast<uint32_t>(sizeof(T));
-    raw.payload_align = static_cast<uint32_t>(alignof(T));
-    raw.depth = cfg.depth;
-    raw.type_hash = topic.effective_type_hash();
-    raw.flags = cfg.flags;
-    raw.static_meta = detail::TopicAccess::StaticMeta(topic);
-    raw.object_ops = detail::GetObjectTypeOps<T>();
-    raw.init_fn = detail::TopicAccess::InitFn(topic);
-    raw.engine_ops = detail::TopicAccess::EngineOps(topic);
-    return raw;
-  }
-
-  static detail::RawChannelConfig MakeBytesRawConfig(const BytesTopic &topic,
-                                                     Encoding enc) noexcept {
-    detail::RawChannelConfig raw{};
-    const BytesTopicConfig cfg = topic.effective_config();
-    raw.payload_kind = PayloadKind::kBytes;
-    raw.encoding = enc;
-    raw.payload_size = 0u;
-    raw.payload_align = cfg.align;
-    raw.depth = static_cast<uint32_t>(cfg.arena_bytes);
-    raw.type_hash = topic.effective_type_hash();
-    raw.flags = cfg.flags;
-    raw.static_meta = detail::TopicAccess::StaticMeta(topic);
-    raw.object_ops = nullptr;
-    raw.init_fn = nullptr;
-    raw.engine_ops = detail::TopicAccess::EngineOps(topic);
-    return raw;
-  }
-
-  static umx_err AttachSubscriberToBacking(detail::ChannelBacking *b,
-                                           const SubscribeOptions &opts,
-                                           detail::SubscriberBase *out) noexcept;
-
-  bool open_{false};
-  DispatcherMode dispatcher_mode_{DispatcherMode::kLazy};
-  umx_err err_{UMX_ERR_INVALID};
-};
-
 namespace detail {
+
+size_t RequiredStaticBytesRaw(const RawChannelConfig &cfg,
+                              const char *exact_path = nullptr) noexcept;
+umx_err RegisterStaticRaw(const char *path, const RawChannelConfig &cfg,
+                          void *static_buf, size_t static_bytes) noexcept;
+umx_err OpenPublisherRaw(const char *path, const RawChannelConfig &cfg,
+                         PublisherBase *out) noexcept;
+umx_err OpenSubscriberRaw(const char *path, const RawChannelConfig &cfg,
+                          const SubscribeOptions &opts,
+                          SubscriberBase *out) noexcept;
+umx_err GetTopicRaw(const char *path, const RawChannelConfig &cfg,
+                    void *out_buf) noexcept;
+
+template <typename T>
+inline RawChannelConfig MakeTopicRawConfig(const Topic<T> &topic) noexcept {
+  RawChannelConfig raw{};
+  const TopicConfig cfg = topic.effective_config();
+  raw.payload_kind = Topic<T>::kPayloadKind;
+  raw.payload_size = static_cast<uint32_t>(sizeof(T));
+  raw.payload_align = static_cast<uint32_t>(alignof(T));
+  raw.depth = cfg.depth;
+  raw.type_hash = topic.effective_type_hash();
+  raw.flags = cfg.flags;
+  raw.static_meta = TopicAccess::StaticMeta(topic);
+  raw.object_ops = GetObjectTypeOps<T>();
+  raw.init_fn = TopicAccess::InitFn(topic);
+  raw.engine_ops = TopicAccess::EngineOps(topic);
+  return raw;
+}
+
+inline RawChannelConfig MakeBytesRawConfig(const BytesTopic &topic) noexcept {
+  RawChannelConfig raw{};
+  const BytesTopicConfig cfg = topic.effective_config();
+  raw.payload_kind = PayloadKind::kBytes;
+  raw.payload_size = 0u;
+  raw.payload_align = cfg.align;
+  raw.depth = static_cast<uint32_t>(cfg.arena_bytes);
+  raw.type_hash = topic.effective_type_hash();
+  raw.flags = cfg.flags;
+  raw.static_meta = TopicAccess::StaticMeta(topic);
+  raw.object_ops = nullptr;
+  raw.init_fn = nullptr;
+  raw.engine_ops = TopicAccess::EngineOps(topic);
+  return raw;
+}
 
 struct NodeAccess {
   static const SubscriberBase *SubBase(const WaitItem &w) noexcept {
     return w.sub_;
+  }
+  template <typename T>
+  static PublisherBase &PubBase(Publisher<T> &p) noexcept {
+    return p.base_;
+  }
+  static PublisherBase &PubBase(BytesPublisher &p) noexcept { return p.base_; }
+  template <typename T>
+  static SubscriberBase &SubBaseRef(Subscriber<T> &s) noexcept {
+    return s.base_;
+  }
+  static SubscriberBase &SubBaseRef(BytesSubscriber &s) noexcept {
+    return s.base_;
   }
 
   template <typename T>
@@ -1099,86 +824,157 @@ struct NodeAccess {
                                bool wake_on_add = false) noexcept {
     return reg.RegisterBase(sub, waker, wake_on_add);
   }
-
-  static umx_err OpenPublisher(Node &node, const char *path,
-                               const RawChannelConfig &cfg,
-                               PublisherBase *out) noexcept {
-    return node.OpenPublisherRaw(path, cfg, out);
-  }
-  static umx_err OpenSubscriber(Node &node, const char *path,
-                                const RawChannelConfig &cfg,
-                                const SubscribeOptions &opts,
-                                SubscriberBase *out) noexcept {
-    return node.OpenSubscriberRaw(path, cfg, opts, out);
-  }
-  static umx_err GetTopic(Node &node, const char *path,
-                          const RawChannelConfig &cfg, void *out_buf) noexcept {
-    return node.GetTopicRaw(path, cfg, out_buf);
-  }
 };
 
 }  // namespace detail
 
 // ============================================================================
-// Process-Wide DefaultNode & Unified Zero-Boilerplate Free Functions
+// Process-Wide Lifecycle, Dispatcher Controls & Topic Free Functions
 // ============================================================================
 
-Node &DefaultNode() noexcept;
+void Shutdown() noexcept;
+
+umx_err StartDispatcher(
+    const DispatcherOptions &opts = DispatcherOptions{}) noexcept;
+void StopDispatcher() noexcept;
+bool DispatcherRunning() noexcept;
+NotifyStats GetNotifyStats() noexcept;
 
 template <typename T>
 inline Publisher<T> Advertise(const Topic<T> &topic) noexcept {
-  return DefaultNode().Advertise(topic);
+  Publisher<T> pub;
+  (void)detail::OpenPublisherRaw(topic.name(),
+                                 detail::MakeTopicRawConfig(topic),
+                                 &detail::NodeAccess::PubBase(pub));
+  return pub;
 }
 
 template <typename T>
-inline Publisher<T> Advertise(const BoundTopic<T> &bt) noexcept {
-  return DefaultNode().Advertise(bt);
-}
-
-inline BytesPublisher Advertise(const BytesTopic &topic,
-                                Encoding enc = Encoding::kRawBytes) noexcept {
-  return DefaultNode().Advertise(topic, enc);
-}
-
-inline BytesPublisher Advertise(const BoundBytesTopic &bt,
-                                Encoding enc = Encoding::kRawBytes) noexcept {
-  return DefaultNode().Advertise(bt, enc);
+inline Publisher<T> Advertise(
+    const char *path, TopicConfig cfg,
+    uint32_t type_hash = Topic<T>::kDefaultTypeHash) noexcept {
+  return Advertise(Topic<T>(path, cfg, type_hash));
 }
 
 template <typename T>
 inline Subscriber<T> Subscribe(
     const Topic<T> &topic,
     const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
-  return DefaultNode().Subscribe(topic, opts);
+  Subscriber<T> sub;
+  (void)detail::OpenSubscriberRaw(topic.name(),
+                                  detail::MakeTopicRawConfig(topic), opts,
+                                  &detail::NodeAccess::SubBaseRef(sub));
+  return sub;
 }
 
 template <typename T>
 inline Subscriber<T> Subscribe(
-    const BoundTopic<T> &bt,
-    const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
-  return DefaultNode().Subscribe(bt, opts);
+    const char *path, TopicConfig cfg,
+    const SubscribeOptions &opts = SubscribeOptions{},
+    uint32_t type_hash = Topic<T>::kDefaultTypeHash) noexcept {
+  return Subscribe(Topic<T>(path, cfg, type_hash), opts);
+}
+
+template <typename T>
+inline umx_err Get(const Topic<T> &topic, T *out) noexcept {
+  static_assert(std::is_copy_constructible<T>::value,
+                "umx::Get requires copy-constructible T");
+  if (!out) return UMX_ERR_INVALID;
+  return detail::GetTopicRaw(topic.name(), detail::MakeTopicRawConfig(topic),
+                             out);
+}
+
+inline BytesPublisher Advertise(const BytesTopic &topic) noexcept {
+  BytesPublisher pub;
+  (void)detail::OpenPublisherRaw(topic.name(),
+                                 detail::MakeBytesRawConfig(topic),
+                                 &detail::NodeAccess::PubBase(pub));
+  return pub;
+}
+
+inline BytesPublisher Advertise(const char *path, BytesTopicConfig cfg,
+                                uint32_t type_hash = 0u) noexcept {
+  return Advertise(BytesTopic(path, cfg, type_hash));
 }
 
 inline BytesSubscriber Subscribe(
     const BytesTopic &topic,
     const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
-  return DefaultNode().Subscribe(topic, opts);
+  BytesSubscriber sub;
+  (void)detail::OpenSubscriberRaw(topic.name(),
+                                  detail::MakeBytesRawConfig(topic), opts,
+                                  &detail::NodeAccess::SubBaseRef(sub));
+  return sub;
 }
 
 inline BytesSubscriber Subscribe(
-    const BoundBytesTopic &bt,
-    const SubscribeOptions &opts = SubscribeOptions{}) noexcept {
-  return DefaultNode().Subscribe(bt, opts);
+    const char *path, BytesTopicConfig cfg,
+    const SubscribeOptions &opts = SubscribeOptions{},
+    uint32_t type_hash = 0u) noexcept {
+  return Subscribe(BytesTopic(path, cfg, type_hash), opts);
 }
 
 template <typename T>
-inline umx_err Get(const Topic<T> &topic, T *out) noexcept {
-  return DefaultNode().Get(topic, out);
+inline size_t RequiredStaticBytes(TopicConfig cfg) noexcept {
+  detail::RawChannelConfig raw{};
+  raw.payload_kind = Topic<T>::kPayloadKind;
+  raw.payload_size = static_cast<uint32_t>(sizeof(T));
+  raw.payload_align = static_cast<uint32_t>(alignof(T));
+  raw.depth = cfg.depth;
+  raw.flags = cfg.flags;
+  raw.object_ops = detail::GetObjectTypeOps<T>();
+  raw.engine_ops = detail::SelectEngineOps<T>(cfg.depth, cfg.flags);
+  return detail::RequiredStaticBytesRaw(raw, nullptr);
 }
 
 template <typename T>
-inline umx_err Get(const BoundTopic<T> &bt, T *out) noexcept {
-  return DefaultNode().Get(bt, out);
+inline size_t RequiredStaticBytes(const Topic<T> &topic) noexcept {
+  return detail::RequiredStaticBytesRaw(detail::MakeTopicRawConfig(topic),
+                                        topic.name());
+}
+
+inline size_t RequiredStaticBytes(const BytesTopicConfig &cfg) noexcept {
+  detail::RawChannelConfig raw{};
+  raw.payload_kind = PayloadKind::kBytes;
+  raw.payload_size = 0u;
+  raw.payload_align = cfg.align;
+  raw.depth = static_cast<uint32_t>(cfg.arena_bytes);
+  raw.flags = cfg.flags;
+  raw.engine_ops = detail::SelectBytesEngineOps(cfg.flags);
+  return detail::RequiredStaticBytesRaw(raw, nullptr);
+}
+
+inline size_t RequiredStaticBytes(const BytesTopic &topic) noexcept {
+  return detail::RequiredStaticBytesRaw(detail::MakeBytesRawConfig(topic),
+                                        topic.name());
+}
+
+template <typename T>
+inline umx_err RegisterStatic(const Topic<T> &topic, void *static_buf,
+                              size_t static_bytes) noexcept {
+  return detail::RegisterStaticRaw(topic.name(),
+                                   detail::MakeTopicRawConfig(topic),
+                                   static_buf, static_bytes);
+}
+
+template <typename T>
+inline umx_err RegisterStatic(
+    const char *path, void *static_buf, size_t static_bytes, TopicConfig cfg,
+    uint32_t hash = Topic<T>::kDefaultTypeHash) noexcept {
+  return RegisterStatic(Topic<T>(path, cfg, hash), static_buf, static_bytes);
+}
+
+inline umx_err RegisterStatic(const BytesTopic &topic, void *static_buf,
+                              size_t static_bytes) noexcept {
+  return detail::RegisterStaticRaw(topic.name(),
+                                   detail::MakeBytesRawConfig(topic),
+                                   static_buf, static_bytes);
+}
+
+inline umx_err RegisterStatic(const char *path, void *static_buf,
+                              size_t static_bytes, BytesTopicConfig cfg,
+                              uint32_t hash = 0u) noexcept {
+  return RegisterStatic(BytesTopic(path, cfg, hash), static_buf, static_bytes);
 }
 
 umx_err WaitAny(const WaitItem *items, size_t count, int64_t timeout_ns,

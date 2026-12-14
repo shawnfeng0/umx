@@ -74,14 +74,6 @@ typedef enum {
   UMX_PAYLOAD_OBJECT = 2, /**< Process-local non-trivial C++ object topic (Topic<T>) */
 } umx_payload_kind_t;
 
-typedef enum {
-  UMX_ENCODING_RAW_POD = 0,     /**< Native trivially-copyable struct */
-  UMX_ENCODING_RAW_BYTES = 1,   /**< Opaque byte buffer / media frame */
-  UMX_ENCODING_FLATBUFFERS = 2, /**< FlatBuffers zero-copy payload */
-  UMX_ENCODING_PROTOBUF = 3,    /**< Protobuf / Nanopb encoded payload */
-  UMX_ENCODING_UMX_POD = 4,     /**< Built-in lightweight binary/TLV codec */
-} umx_encoding_t;
-
 typedef void (*umx_init_fn_t)(void *dst);
 
 typedef struct umx_topic_meta_s {
@@ -97,8 +89,7 @@ typedef struct umx_topic_meta_s {
 
 struct umx_engine_ops_s;
 extern const struct umx_engine_ops_s umx_engine_snap_u32_ops;
-extern const struct umx_engine_ops_s umx_engine_snap_pod_ops;
-extern const struct umx_engine_ops_s umx_engine_snap_obj_ops;
+extern const struct umx_engine_ops_s umx_engine_snap_ops;
 extern const struct umx_engine_ops_s umx_engine_slot_fixed_ops;
 extern const struct umx_engine_ops_s umx_engine_slot_bytes_ops;
 extern const struct umx_engine_ops_s umx_engine_mpmc_ring_ops;
@@ -144,14 +135,6 @@ enum class PayloadKind : uint8_t {
   kFixed = UMX_PAYLOAD_FIXED,
   kBytes = UMX_PAYLOAD_BYTES,
   kObject = UMX_PAYLOAD_OBJECT,
-};
-
-enum class Encoding : uint8_t {
-  kRawPod = UMX_ENCODING_RAW_POD,
-  kRawBytes = UMX_ENCODING_RAW_BYTES,
-  kFlatBuffers = UMX_ENCODING_FLATBUFFERS,
-  kProtobuf = UMX_ENCODING_PROTOBUF,
-  kUmxPod = UMX_ENCODING_UMX_POD,
 };
 
 inline constexpr History ResolveTopicHistory(uint32_t topic_flags,

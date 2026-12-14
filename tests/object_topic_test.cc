@@ -80,27 +80,15 @@ static_assert(!umx::IsWireSafePod<std::shared_ptr<int>>::value,
               "std::shared_ptr must route to kObject, not kFixed");
 static_assert(!umx::IsWireSafePod<std::function<void()>>::value,
               "std::function must route to kObject, not kFixed");
-static_assert(umx::IsSerializable<PlainWirePod>::value,
-              "PlainWirePod is serializable as wire POD");
-static_assert(!umx::IsSerializable<std::string>::value,
-              "std::string requires an explicit Codec<T> to be serializable");
-static_assert(!umx::IsSerializable<std::unique_ptr<int>>::value,
-              "Move-only unique_ptr must not be serializable");
-static_assert(!umx::IsSerializable<std::shared_ptr<int>>::value,
-              "shared_ptr without Codec must not be serializable");
-static_assert(!umx::IsSerializable<std::function<void()>>::value,
-              "std::function without Codec must not be serializable");
+
 
 TEST(UmxObjectTopicTest, LocalObjectRingFunctionPointersLifecycleAndGroups) {
   TrackedCallbackTask::live_instances.store(0);
   {
-    umx::NodeOptions nopts{};
-    umx::Node node(nopts);
-    ASSERT_TRUE(node.valid());
 
     const umx::Topic<TrackedCallbackTask> kTopic(
         "/obj/callbacks", umx::TopicConfig{4u, UMX_BACKPRESSURE});
-    auto pub = node.Advertise(kTopic);
+    auto pub = umx::Advertise(kTopic);
     ASSERT_TRUE(pub.valid());
 
     umx::SubscribeOptions g_opts{};
@@ -111,8 +99,8 @@ TEST(UmxObjectTopicTest, LocalObjectRingFunctionPointersLifecycleAndGroups) {
     be_opts.backpressure = false;
     be_opts.history = umx::History::kNone;
 
-    auto w1 = node.Subscribe(kTopic, g_opts);
-    auto obs = node.Subscribe(kTopic, be_opts);
+    auto w1 = umx::Subscribe(kTopic, g_opts);
+    auto obs = umx::Subscribe(kTopic, be_opts);
     ASSERT_TRUE(w1.valid() && obs.valid());
 
     // Fill depth=4 -> 5th returns UMX_ERR_FULL due to backpressured subscriber!
@@ -153,19 +141,18 @@ TEST(UmxObjectTopicTest, LocalObjectRingFunctionPointersLifecycleAndGroups) {
     ASSERT_EQ(obs.TryRecv(&obs_got), UMX_OK);
     ASSERT_GT(obs.dropped_count(), 0u);
   }
-  // Exact 0 leaked C++ objects after node & ring teardown!
+  umx::Shutdown();
+  // Exact 0 leaked C++ objects after ring teardown & Shutdown!
   ASSERT_EQ(TrackedCallbackTask::live_instances.load(), 0);
 }
 
 TEST(UmxObjectTopicTest, LocalObjectRingMoveOnlyUniquePtr) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
+  {
 
   const umx::Topic<std::unique_ptr<int>> kTopic(
       "/obj/unique", umx::TopicConfig{4u, UMX_LOSSLESS});
-  auto pub = node.Advertise(kTopic);
-  auto reader = node.Subscribe(kTopic);
+  auto pub = umx::Advertise(kTopic);
+  auto reader = umx::Subscribe(kTopic);
   ASSERT_TRUE(pub.valid() && reader.valid());
 
   ASSERT_EQ(pub.Publish(std::unique_ptr<int>(new int(1234))), UMX_OK);
@@ -180,6 +167,8 @@ TEST(UmxObjectTopicTest, LocalObjectRingMoveOnlyUniquePtr) {
   ASSERT_NE(out, nullptr);
   ASSERT_EQ(*out, 5678);
   ASSERT_EQ(reader.TryRecv(&out), UMX_ERR_EMPTY);
+  }
+  umx::Shutdown();
 }
 
 }  // namespace

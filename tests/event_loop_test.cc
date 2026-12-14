@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <umx/event_loop.h>
+#include <umx_loop/event_loop.h>
 #include <umx/node.h>
 #include <umx/topic.h>
 #include <umx_pal/pal.h>
@@ -46,22 +46,20 @@ struct ScopedClockReset {
 // ============================================================================
 
 TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  ASSERT_TRUE(node);
+  {
 
   const umx::TopicConfig icfg{8u};
   const umx::BytesTopicConfig bcfg{2048u, 0u, 64u};
   const umx::SubscribeOptions sopts{false, umx::History::kNone};
 
-  auto imu_pub = node.Advertise<ImuMsg>("/el/imu", icfg);
-  auto imu_sub = node.Subscribe<ImuMsg>("/el/imu", icfg, sopts);
+  auto imu_pub = umx::Advertise<ImuMsg>("/el/imu", icfg);
+  auto imu_sub = umx::Subscribe<ImuMsg>("/el/imu", icfg, sopts);
 
-  auto cmd_pub = node.Advertise<CmdMsg>("/el/cmd", icfg);
-  auto cmd_sub = node.Subscribe<CmdMsg>("/el/cmd", icfg, sopts);
+  auto cmd_pub = umx::Advertise<CmdMsg>("/el/cmd", icfg);
+  auto cmd_sub = umx::Subscribe<CmdMsg>("/el/cmd", icfg, sopts);
 
-  auto blob_pub = node.Advertise("/el/blob", bcfg);
-  auto blob_sub = node.Subscribe("/el/blob", bcfg, sopts);
+  auto blob_pub = umx::Advertise("/el/blob", bcfg);
+  auto blob_sub = umx::Subscribe("/el/blob", bcfg, sopts);
 
   ASSERT_TRUE(imu_pub && imu_sub && cmd_pub && cmd_sub && blob_pub &&
               blob_sub);
@@ -122,8 +120,8 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
   ASSERT_EQ(last_blob, "frame_ok");
 
   // Verify OnData(..., /*latest_only=*/true) collapses backlog to newest sample.
-  auto latest_sub = node.Subscribe<ImuMsg>("/el/imu_latest", icfg);
-  auto latest_pub = node.Advertise<ImuMsg>("/el/imu_latest", icfg);
+  auto latest_sub = umx::Subscribe<ImuMsg>("/el/imu_latest", icfg);
+  auto latest_pub = umx::Advertise<ImuMsg>("/el/imu_latest", icfg);
   ASSERT_TRUE(latest_sub && latest_pub);
   uint32_t latest_calls = 0u;
   uint32_t latest_seq = 0u;
@@ -141,6 +139,8 @@ TEST(UmxEventLoopTest, OnDataTypedBytesRawAndMultiChannelWakeup) {
   ASSERT_EQ(loop.RunOnce(0), UMX_OK);
   ASSERT_EQ(latest_calls, 1u);
   ASSERT_EQ(latest_seq, 3u);
+  }
+  umx::Shutdown();
 }
 
 // ============================================================================
@@ -152,13 +152,10 @@ TEST(UmxEventLoopTest, DeadlineWatchdogAndPhaseAlignedPeriodicWithSimClock) {
   g_sim_clock_ns.store(1000ULL * umx::pal::kNsPerMs, std::memory_order_release);
   umx::pal::SetClockHook(&ReadSimClock);
 
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  ASSERT_TRUE(node);
-
+  {
   const umx::TopicConfig cfg{8u};
-  auto pub = node.Advertise<ImuMsg>("/sim/imu", cfg);
-  auto sub = node.Subscribe<ImuMsg>(
+  auto pub = umx::Advertise<ImuMsg>("/sim/imu", cfg);
+  auto sub = umx::Subscribe<ImuMsg>(
       "/sim/imu", cfg, umx::SubscribeOptions{false, umx::History::kNone});
   ASSERT_TRUE(pub && sub);
 
@@ -202,6 +199,8 @@ TEST(UmxEventLoopTest, DeadlineWatchdogAndPhaseAlignedPeriodicWithSimClock) {
   ASSERT_EQ(loop.RunOnce(0), UMX_OK);
   ASSERT_EQ(periodic_hits, 4);
   ASSERT_EQ(watchdog_hits, 1);
+  }
+  umx::Shutdown();
 }
 
 // ============================================================================
@@ -209,13 +208,11 @@ TEST(UmxEventLoopTest, DeadlineWatchdogAndPhaseAlignedPeriodicWithSimClock) {
 // ============================================================================
 
 TEST(UmxEventLoopTest, StopWakesBlockedRunAndReentrantRemoveIsSafe) {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  ASSERT_TRUE(node);
+  {
 
   const umx::TopicConfig cfg{8u};
-  auto pub = node.Advertise<CmdMsg>("/stop/cmd", cfg);
-  auto sub = node.Subscribe<CmdMsg>(
+  auto pub = umx::Advertise<CmdMsg>("/stop/cmd", cfg);
+  auto sub = umx::Subscribe<CmdMsg>(
       "/stop/cmd", cfg, umx::SubscribeOptions{false, umx::History::kNone});
   ASSERT_TRUE(pub && sub);
 
@@ -256,6 +253,8 @@ TEST(UmxEventLoopTest, StopWakesBlockedRunAndReentrantRemoveIsSafe) {
                          std::chrono::steady_clock::now() - t0)
                          .count();
   ASSERT_LT(dt_ms, 100);
+  }
+  umx::Shutdown();
 }
 
 // ============================================================================
@@ -263,13 +262,11 @@ TEST(UmxEventLoopTest, StopWakesBlockedRunAndReentrantRemoveIsSafe) {
 // ============================================================================
 
 TEST(UmxEventLoopTest, EventLoopCrossThreadRemoveWaitsForInFlightCallback) {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  ASSERT_TRUE(node);
+  {
 
   const umx::TopicConfig cfg{8u};
-  auto pub = node.Advertise<CmdMsg>("/async/cmd", cfg);
-  auto sub = node.Subscribe<CmdMsg>(
+  auto pub = umx::Advertise<CmdMsg>("/async/cmd", cfg);
+  auto sub = umx::Subscribe<CmdMsg>(
       "/async/cmd", cfg, umx::SubscribeOptions{false, umx::History::kNone});
   ASSERT_TRUE(pub && sub);
 
@@ -305,6 +302,8 @@ TEST(UmxEventLoopTest, EventLoopCrossThreadRemoveWaitsForInFlightCallback) {
 
   loop.Stop();
   worker.join();
+  }
+  umx::Shutdown();
 }
 
 }  // namespace

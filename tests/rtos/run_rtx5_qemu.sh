@@ -22,7 +22,7 @@ CF="${CPU} -Os -fno-strict-aliasing -ffunction-sections -fdata-sections ${INC}"
 CXXF="-std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
   -Wall -Wextra -Wshadow -DUMX_PAL_RTX5=1 \
   -isystem ${ZERORING_ROOT}/include -I${UMX_ROOT}/include -I${UMX_ROOT}/src \
-  -I${UMX_ROOT}/components/umx_pal/include -I${UMX_ROOT}/components/umx_wq/include"
+  -I${UMX_ROOT}/components/umx_pal/include -I${UMX_ROOT}/components/umx_wq/include -I${UMX_ROOT}/components/umx_loop/include"
 
 mkdir -p "${O}"; cd "${O}"; rm -f ./*.o
 
@@ -40,9 +40,9 @@ SRCS=(
   components/umx_pal/src/pal_rtx5.cc
   components/umx_wq/src/work_queue.cc
   src/core/types.cc src/core/dispatcher.cc src/core/wake.cc
-  src/core/engine_snap_u32.cc src/core/engine_snap_pod.cc src/core/engine_snap_obj.cc
+  src/core/engine_snap_u32.cc src/core/engine_snap.cc
   src/core/engine_slot_fixed.cc src/core/engine_slot_bytes.cc src/core/engine_mpmc_ring.cc
-  src/core/node.cc src/core/event_loop.cc src/api/umx_c.cc
+  src/core/node.cc components/umx_loop/src/event_loop.cc src/api/umx_c.cc
   tests/rtos/umx_rtos_smoke.cc
   tests/rtos/rtx5/pal_rtx5_smoke.cc
 )
@@ -56,7 +56,7 @@ if arm-none-eabi-nm -u umx_*.o | grep -E '(__atomic_.*_8|__cxa_guard)'; then
   exit 1
 fi
 if arm-none-eabi-strings umx_types.o umx_dispatcher.o umx_wake.o \
-    umx_engine_snap_u32.o umx_engine_snap_pod.o umx_engine_snap_obj.o \
+    umx_engine_snap_u32.o umx_engine_snap.o \
     umx_engine_slot_fixed.o umx_engine_slot_bytes.o umx_engine_mpmc_ring.o \
     umx_node.o umx_event_loop.o umx_umx_c.o | \
     grep -E '(PRETTY_FUNCTION|TypeHash)'; then

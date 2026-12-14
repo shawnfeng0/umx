@@ -96,7 +96,7 @@ umx_err WaitItemsImpl(const WaitChannelItem *items, size_t count,
                       WatcherNode *nodes, bool heap_allocated,
                       int64_t timeout_ns, size_t *out_ready_idx,
                       const std::atomic<bool> *cancel) noexcept {
-  NotifyHub *hub = EnsureDefaultNotifyHub();
+  NotifyHub *hub = DefaultNotifyHub();
   if (!hub) return UMX_ERR_INVALID;
 
   const uint64_t deadline_ns = ComputeDeadlineNs(timeout_ns);
@@ -105,7 +105,7 @@ umx_err WaitItemsImpl(const WaitChannelItem *items, size_t count,
   // before WakeEvent destructs.
   pal::WakeEvent ev;
   WatcherGroupGuard guard{nodes, 0u, heap_allocated};
-  const umx_waker_t waker = MakeDirectWakeEventWaker(&ev);
+  const umx_waker_t waker = MakeWakeEventWaker(&ev);
 
   for (size_t i = 0u; i < count; ++i) {
     const umx_err rc =
@@ -129,12 +129,6 @@ umx_err WaitItemsImpl(const WaitChannelItem *items, size_t count,
         if (out_ready_idx) *out_ready_idx = i;
         return UMX_OK;
       }
-    }
-    if (hub->NeedLazyRetry()) {
-      const umx_err retry_rc =
-          hub->StartDispatcher(nullptr, /*wait_if_starting=*/false);
-      if (retry_rc != UMX_OK) return retry_rc;
-      continue;
     }
 
     uint64_t slice_ns = 0u;
@@ -182,19 +176,6 @@ WaitChannelItem MakeWaitChannelItem(const WaitItem &item) noexcept {
 ChannelHotHeader *GetHotHeader(const WaitItem &item) noexcept {
   return MakeWaitChannelItem(item).hot;
 }
-
-void RetainChannelBacking(ChannelBacking *b) noexcept { RetainBacking(b); }
-
-ChannelBacking *RetainChannelBackingForWaitItem(const WaitItem &item) noexcept {
-  const SubscriberBase *sub = NodeAccess::SubBase(item);
-  if (!sub || !sub->valid()) return nullptr;
-  ChannelBacking *b = EngineAccess::SubBacking(*sub);
-  if (!b) return nullptr;
-  RetainBacking(b);
-  return b;
-}
-
-void ReleaseChannelBacking(ChannelBacking *b) noexcept { ReleaseBacking(b); }
 
 void NotifyChannel(ChannelHotHeader *hot) noexcept { NotifyChannelHot(hot); }
 

@@ -38,13 +38,11 @@ set(UMX_SOURCES
     src/core/dispatcher.cc
     src/core/wake.cc
     src/core/engine_snap_u32.cc
-    src/core/engine_snap_pod.cc
-    src/core/engine_snap_obj.cc
+    src/core/engine_snap.cc
     src/core/engine_slot_fixed.cc
     src/core/engine_slot_bytes.cc
     src/core/engine_mpmc_ring.cc
     src/core/node.cc
-    src/core/event_loop.cc
     src/api/umx_c.cc
 )
 
@@ -76,6 +74,9 @@ target_link_libraries(umx
 add_subdirectory(components/umx_wq)
 add_library(umx::umx_wq ALIAS umx_wq)
 
+add_subdirectory(components/umx_loop)
+add_library(umx::umx_loop ALIAS umx_loop)
+
 # =============================================================================
 # Tests
 # =============================================================================
@@ -103,7 +104,7 @@ if (UMX_BUILD_TESTS)
 
     add_executable(umx_test ${UMX_TEST_SOURCES})
     target_include_directories(umx_test PRIVATE src)
-    target_link_libraries(umx_test PRIVATE umx umx_wq umx_pal GTest::gtest_main)
+    target_link_libraries(umx_test PRIVATE umx umx_wq umx_loop umx_pal GTest::gtest_main)
     add_test(NAME umx_test COMMAND umx_test)
 
     # Pure C11 ABI verification target (strictly compiled with the C11 compiler).
@@ -125,7 +126,7 @@ endif ()
 if (UMX_BUILD_EXAMPLES)
     add_executable(example_basic_pubsub examples/basic_pubsub.cc)
     target_compile_options(example_basic_pubsub PRIVATE -fno-exceptions -fno-rtti)
-    target_link_libraries(example_basic_pubsub PRIVATE umx)
+    target_link_libraries(example_basic_pubsub PRIVATE umx umx_loop)
 
     add_executable(example_zero_copy_bytes examples/zero_copy_bytes.cc)
     target_compile_options(example_zero_copy_bytes PRIVATE -fno-exceptions -fno-rtti)
@@ -151,7 +152,7 @@ if (UMX_BUILD_EXAMPLES)
 
     add_executable(example_multiplex_and_callbacks_demo examples/multiplex_and_callbacks_demo.cc)
     target_compile_options(example_multiplex_and_callbacks_demo PRIVATE -fno-exceptions -fno-rtti)
-    target_link_libraries(example_multiplex_and_callbacks_demo PRIVATE umx umx_wq)
+    target_link_libraries(example_multiplex_and_callbacks_demo PRIVATE umx umx_wq umx_loop)
 
     # Mandatory end-to-end business scenario examples (REQ-SCENARIO-01..04; 05 deferred)
     foreach (_scen
@@ -172,7 +173,7 @@ endif ()
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-install(TARGETS umx umx_pal umx_wq
+install(TARGETS umx umx_pal umx_wq umx_loop
     EXPORT umxTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -200,3 +201,4 @@ install(FILES
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY components/umx_pal/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY components/umx_wq/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY components/umx_loop/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

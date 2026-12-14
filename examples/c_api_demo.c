@@ -24,25 +24,15 @@ UMX_DEFINE_TOPIC(pid_gain, pid_gain_t, 1u, UMX_INIT({1.5f, 0.2f}));
 UMX_DEFINE_BYTES_TOPIC(frame_bus, 4096u);
 
 int main(void) {
-  umx_node_options_t nopts;
-  umx_node_options_default(&nopts);
-
-  umx_node_t *node = NULL;
-  if (umx_node_create(&nopts, &node) != UMX_OK) {
-    return 1;
-  }
-
   pid_gain_t gain = {0.0f, 0.0f};
-  if (umx_topic_get(node, UMX_ID(pid_gain), &gain, sizeof(gain)) != UMX_OK) {
-    umx_node_destroy(node);
+  if (umx_topic_get(UMX_ID(pid_gain), &gain, sizeof(gain)) != UMX_OK) {
     return 1;
   }
 
   umx_topic_pub_t *pub = NULL;
   umx_topic_sub_t *sub = NULL;
-  if (umx_topic_pub_create(node, UMX_ID(sensor_temp), &pub) != UMX_OK ||
-      umx_topic_sub_create(node, UMX_ID(sensor_temp), NULL, &sub) != UMX_OK) {
-    umx_node_destroy(node);
+  if (umx_topic_pub_create(UMX_ID(sensor_temp), &pub) != UMX_OK ||
+      umx_topic_sub_create(UMX_ID(sensor_temp), NULL, &sub) != UMX_OK) {
     return 1;
   }
 
@@ -60,8 +50,8 @@ int main(void) {
 
   umx_bytes_pub_t *bpub = NULL;
   umx_bytes_sub_t *bsub = NULL;
-  if (umx_bytes_pub_create(node, UMX_ID(frame_bus), &bpub) != UMX_OK ||
-      umx_bytes_sub_create(node, UMX_ID(frame_bus), NULL, &bsub) != UMX_OK) {
+  if (umx_bytes_pub_create(UMX_ID(frame_bus), &bpub) != UMX_OK ||
+      umx_bytes_sub_create(UMX_ID(frame_bus), NULL, &bsub) != UMX_OK) {
     return 1;
   }
 
@@ -88,6 +78,6 @@ int main(void) {
   umx_bytes_pub_destroy(bpub);
   umx_topic_sub_destroy(sub);
   umx_topic_pub_destroy(pub);
-  umx_node_destroy(node);
+  umx_shutdown();
   return 0;
 }

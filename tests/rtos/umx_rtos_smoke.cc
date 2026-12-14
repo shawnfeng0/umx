@@ -7,7 +7,7 @@
  */
 
 #include "core/wake.h"
-#include <umx/event_loop.h>
+#include <umx_loop/event_loop.h>
 #include <umx/node.h>
 #include <umx/topic.h>
 #include <umx/types.h>
@@ -84,6 +84,10 @@ UMX_DEFINE_TOPIC(mcu_snap_u32, uint32_t, 1, UMX_INIT(42u));
 UMX_DEFINE_TOPIC(mcu_snap_pod, McuImuPod, 1, UMX_INIT({7u, {1, 2, 3}}));
 
 namespace {
+
+struct ScopedShutdown {
+  ~ScopedShutdown() noexcept { umx::Shutdown(); }
+};
 
 void QemuExit(int code) {
   (void)code;
@@ -243,22 +247,19 @@ void TestNameValidationOnMcu() {
 
 // 5. Static best-effort Topic<T> (SlotPubSubRingCore) pub/sub + Loan on Cortex-M3
 void TestInlineRingOnMcu() {
+  ScopedShutdown shutdown_guard;
   alignas(64) static uint8_t s_ring_buf[512];
-
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  UMX_RTOS_CHECK(node.valid());
 
   const umx::TopicConfig cfg{4u};
   const umx::Topic<McuImuPod> kImu("/mcu/slot/imu", cfg);
 
-  const size_t req = umx::Node::RequiredStaticBytes(kImu);
+  const size_t req = umx::RequiredStaticBytes(kImu);
   UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_ring_buf));
-  UMX_RTOS_CHECK(node.RegisterStatic(kImu, s_ring_buf, sizeof(s_ring_buf)) ==
+  UMX_RTOS_CHECK(umx::RegisterStatic(kImu, s_ring_buf, sizeof(s_ring_buf)) ==
                  UMX_OK);
 
-  auto pub = node.Advertise(kImu);
-  auto sub = node.Subscribe(kImu, umx::SubscribeOptions{false, umx::History::kNone});
+  auto pub = umx::Advertise(kImu);
+  auto sub = umx::Subscribe(kImu, umx::SubscribeOptions{false, umx::History::kNone});
   UMX_RTOS_CHECK(pub.valid() && sub.valid());
 
   for (uint32_t i = 0; i < 6; ++i) {
@@ -295,23 +296,20 @@ void TestInlineRingOnMcu() {
 
 // 6. Static UMX_LOSSLESS BytesTopic (MpmcRingCore) Shrink-on-Send + 1-to-2 zero-copy on Cortex-M3
 void TestZeroCopyRingOnMcu() {
+  ScopedShutdown shutdown_guard;
   alignas(64) static uint8_t s_zc_buf[2560];
-
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  UMX_RTOS_CHECK(node.valid());
 
   const umx::BytesTopicConfig bcfg{512u, UMX_LOSSLESS, 8u};
   const umx::BytesTopic kBlob("/mcu/zc/blob", bcfg, 0x55667788u);
 
-  const size_t req = umx::Node::RequiredStaticBytes(kBlob);
+  const size_t req = umx::RequiredStaticBytes(kBlob);
   UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_zc_buf));
-  UMX_RTOS_CHECK(node.RegisterStatic(kBlob, s_zc_buf, sizeof(s_zc_buf)) ==
+  UMX_RTOS_CHECK(umx::RegisterStatic(kBlob, s_zc_buf, sizeof(s_zc_buf)) ==
                  UMX_OK);
 
-  auto pub = node.Advertise(kBlob);
-  auto sub1 = node.Subscribe(kBlob);
-  auto sub2 = node.Subscribe(kBlob);
+  auto pub = umx::Advertise(kBlob);
+  auto sub1 = umx::Subscribe(kBlob);
+  auto sub2 = umx::Subscribe(kBlob);
   UMX_RTOS_CHECK(pub.valid() && sub1.valid() && sub2.valid());
 
   // Reserve 128 B each time, commit only 20 B -> Shrink-on-Send fits 6 frames in 512 B!
@@ -338,7 +336,6 @@ void TestZeroCopyRingOnMcu() {
 
 // 9. ChannelWake zero-RMW fast path + cross-pthread WaitForData & WaitAnyChannel on Cortex-M3
 struct McuWakeCtx {
-  umx::Node *node;
   umx::detail::ChannelHotHeader *hot_a;
   umx::detail::ChannelHotHeader *hot_b;
   umx::TopicConfig cfg;
@@ -346,8 +343,8 @@ struct McuWakeCtx {
 
 void *McuWakeProducerEntry(void *arg) {
   auto *ctx = static_cast<McuWakeCtx *>(arg);
-  auto pub_a = ctx->node->Advertise<McuImuPod>("/mcu/wake/a", ctx->cfg);
-  auto pub_b = ctx->node->Advertise<McuImuPod>("/mcu/wake/b", ctx->cfg);
+  auto pub_a = umx::Advertise<McuImuPod>("/mcu/wake/a", ctx->cfg);
+  auto pub_b = umx::Advertise<McuImuPod>("/mcu/wake/b", ctx->cfg);
   UMX_RTOS_CHECK(pub_a.valid() && pub_b.valid());
 
   // Wait until main thread parks on channel A, then publish.
@@ -367,25 +364,22 @@ void *McuWakeProducerEntry(void *arg) {
 }
 
 void TestChannelWakeOnMcu() {
+  ScopedShutdown shutdown_guard;
   alignas(64) static uint8_t s_wake_a[512];
   alignas(64) static uint8_t s_wake_b[512];
-
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  UMX_RTOS_CHECK(node.valid());
 
   const umx::TopicConfig cfg{2u};
   const umx::SubscribeOptions no_hist{false, umx::History::kNone};
 
-  const size_t req = umx::Node::RequiredStaticBytes<McuImuPod>(cfg);
+  const size_t req = umx::RequiredStaticBytes<McuImuPod>(cfg);
   UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_wake_a));
-  UMX_RTOS_CHECK(node.RegisterStatic<McuImuPod>("/mcu/wake/a", s_wake_a,
+  UMX_RTOS_CHECK(umx::RegisterStatic<McuImuPod>("/mcu/wake/a", s_wake_a,
                                                 sizeof(s_wake_a), cfg) == UMX_OK);
-  UMX_RTOS_CHECK(node.RegisterStatic<McuImuPod>("/mcu/wake/b", s_wake_b,
+  UMX_RTOS_CHECK(umx::RegisterStatic<McuImuPod>("/mcu/wake/b", s_wake_b,
                                                 sizeof(s_wake_b), cfg) == UMX_OK);
 
-  auto sub_a = node.Subscribe<McuImuPod>("/mcu/wake/a", cfg, no_hist);
-  auto sub_b = node.Subscribe<McuImuPod>("/mcu/wake/b", cfg, no_hist);
+  auto sub_a = umx::Subscribe<McuImuPod>("/mcu/wake/a", cfg, no_hist);
+  auto sub_b = umx::Subscribe<McuImuPod>("/mcu/wake/b", cfg, no_hist);
   UMX_RTOS_CHECK(sub_a.valid() && sub_b.valid());
 
   umx::detail::ChannelHotHeader *hot_a =
@@ -396,7 +390,7 @@ void TestChannelWakeOnMcu() {
 
   // Verify zero-RMW fast path: publishing with 0 watchers leaves notify_flags == 0.
   {
-    auto w = node.Advertise<McuImuPod>("/mcu/wake/a", cfg);
+    auto w = umx::Advertise<McuImuPod>("/mcu/wake/a", cfg);
     UMX_RTOS_CHECK(w.valid());
     McuImuPod p0{0u, {0, 0, 0}};
     UMX_RTOS_CHECK(w.Publish(p0) == UMX_OK);
@@ -409,7 +403,7 @@ void TestChannelWakeOnMcu() {
   UMX_RTOS_CHECK(sub_a.WaitForData(10LL * static_cast<int64_t>(umx::pal::kNsPerMs)) ==
                  UMX_ERR_TIMEOUT);
 
-  McuWakeCtx ctx{&node, hot_a, hot_b, cfg};
+  McuWakeCtx ctx{hot_a, hot_b, cfg};
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setstacksize(&attr, 1536);
@@ -436,24 +430,22 @@ void TestChannelWakeOnMcu() {
   std::printf("[PASS] 7/14 umx ChannelWake WaitForData & WaitAnyChannel on Cortex-M3\n");
 }
 
-// 8. L3 Node + Topic<T>/TopicGroup<T> + RegisterStatic + C11 ABI on Cortex-M3
+// 8. L3 Process-global Topic<T> + FormatTopicPath + RegisterStatic + C11 ABI on Cortex-M3
 void TestNodeAndCAbiOnMcu() {
+  ScopedShutdown shutdown_guard;
   alignas(64) static uint8_t s_node_static[512];
 
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  UMX_RTOS_CHECK(node.valid());
-
   const umx::TopicConfig cfg{1u};
-  const umx::TopicGroup<McuImuPod> kImu("/mcu/imu", cfg);
+  const auto imu_path = umx::FormatTopicPath("/mcu/imu", 0u);
+  const umx::Topic<McuImuPod> kImu0(imu_path.c_str(), cfg);
 
-  UMX_RTOS_CHECK(umx::Node::RequiredStaticBytes<McuImuPod>(cfg) <=
+  UMX_RTOS_CHECK(umx::RequiredStaticBytes<McuImuPod>(cfg) <=
                  sizeof(s_node_static));
-  UMX_RTOS_CHECK(node.RegisterStatic(kImu[0], s_node_static,
+  UMX_RTOS_CHECK(umx::RegisterStatic(kImu0, s_node_static,
                                      sizeof(s_node_static)) == UMX_OK);
 
-  auto pub = node.Advertise(kImu[0]);
-  auto sub = node.Subscribe(kImu[0]);
+  auto pub = umx::Advertise(kImu0);
+  auto sub = umx::Subscribe(kImu0);
   UMX_RTOS_CHECK(pub.valid() && sub.valid());
 
   McuImuPod sample{321u, {10, -20, 30}};
@@ -466,17 +458,12 @@ void TestNodeAndCAbiOnMcu() {
                  meta.payload_len == sizeof(McuImuPod));
 
   // Verify C11 ABI attaches to the exact same topic on Cortex-M3!
-  umx_node_options_t copts;
-  umx_node_options_default(&copts);
-  umx_node_t *cnode = nullptr;
-  UMX_RTOS_CHECK(umx_node_create(&copts, &cnode) == UMX_OK);
-
+  const umx_topic_meta_t cmeta_desc = umx_topic_meta(
+      "/mcu/imu/0", static_cast<uint32_t>(sizeof(McuImuPod)),
+      static_cast<uint16_t>(alignof(McuImuPod)), 1u, 0u,
+      umx::TypeHash<McuImuPod>());
   umx_topic_sub_t *csub = nullptr;
-  UMX_RTOS_CHECK(umx_topic_sub_create_dynamic(
-                     cnode, "/mcu/imu/0",
-                     static_cast<uint32_t>(sizeof(McuImuPod)),
-                     static_cast<uint32_t>(alignof(McuImuPod)), 1u, 0u,
-                     umx::TypeHash<McuImuPod>(), nullptr, &csub) == UMX_OK);
+  UMX_RTOS_CHECK(umx_topic_sub_create(&cmeta_desc, nullptr, &csub) == UMX_OK);
   McuImuPod cout{};
   umx_sample_meta_t cmeta{};
   UMX_RTOS_CHECK(umx_topic_sub_try_recv(csub, &cout, sizeof(cout), &cmeta) ==
@@ -485,24 +472,20 @@ void TestNodeAndCAbiOnMcu() {
                  cmeta.payload_len == sizeof(McuImuPod));
 
   umx_topic_sub_destroy(csub);
-  umx_node_destroy(cnode);
-  std::printf("[PASS] 8/14 umx Node, TopicGroup, RegisterStatic & C11 ABI on Cortex-M3\n");
+  std::printf("[PASS] 8/14 umx FormatTopicPath, RegisterStatic & C11 ABI on Cortex-M3\n");
 }
 
 // 9. Three-in-one EventLoop (sync & cross-thread) on Cortex-M3 (real RTOS pthread)
 void TestEventLoopOnMcu() {
+  ScopedShutdown shutdown_guard;
   alignas(64) static uint8_t s_el_buf[512];
 
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  UMX_RTOS_CHECK(node.valid());
-
   const umx::TopicConfig cfg{2u};
-  UMX_RTOS_CHECK(node.RegisterStatic<McuImuPod>("/mcu/el", s_el_buf,
+  UMX_RTOS_CHECK(umx::RegisterStatic<McuImuPod>("/mcu/el", s_el_buf,
                                                 sizeof(s_el_buf), cfg) == UMX_OK);
 
-  auto pub = node.Advertise<McuImuPod>("/mcu/el", cfg);
-  auto sub = node.Subscribe<McuImuPod>(
+  auto pub = umx::Advertise<McuImuPod>("/mcu/el", cfg);
+  auto sub = umx::Subscribe<McuImuPod>(
       "/mcu/el", cfg, umx::SubscribeOptions{false, umx::History::kNone});
   UMX_RTOS_CHECK(pub.valid() && sub.valid());
 
@@ -562,23 +545,21 @@ void TestEventLoopOnMcu() {
 
 // 10. UMX_LOSSLESS 0-subscriber retention on Cortex-M3
 void TestLosslessOnMcu() {
+  ScopedShutdown shutdown_guard;
   // Static UMX_LOSSLESS 0-subscriber retention + strict subscribers on Cortex-M3
   alignas(64) static uint8_t s_kafka_buf[2048];
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  UMX_RTOS_CHECK(node.valid());
 
   const umx::Topic<McuImuPod> kTopic("/mcu/kafka",
                                      umx::TopicConfig{2u, UMX_LOSSLESS});
 
-  UMX_RTOS_CHECK(umx::Node::RequiredStaticBytes(kTopic) <= sizeof(s_kafka_buf));
-  UMX_RTOS_CHECK(node.RegisterStatic(kTopic, s_kafka_buf, sizeof(s_kafka_buf)) ==
+  UMX_RTOS_CHECK(umx::RequiredStaticBytes(kTopic) <= sizeof(s_kafka_buf));
+  UMX_RTOS_CHECK(umx::RegisterStatic(kTopic, s_kafka_buf, sizeof(s_kafka_buf)) ==
                  UMX_OK);
 
   McuImuPod tmp_get{};
-  UMX_RTOS_CHECK(node.Get(kTopic, &tmp_get) == UMX_ERR_UNSUPPORTED);
+  UMX_RTOS_CHECK(umx::Get(kTopic, &tmp_get) == UMX_ERR_UNSUPPORTED);
 
-  auto pub = node.Advertise(kTopic);
+  auto pub = umx::Advertise(kTopic);
   UMX_RTOS_CHECK(pub.valid());
   McuImuPod p1{11u, {1, 2, 3}};
   McuImuPod p2{22u, {4, 5, 6}};
@@ -587,8 +568,8 @@ void TestLosslessOnMcu() {
   UMX_RTOS_CHECK(pub.Publish(p2) == UMX_OK);
   UMX_RTOS_CHECK(pub.Publish(p3) == UMX_ERR_FULL);
 
-  auto s1 = node.Subscribe(kTopic);
-  auto s2 = node.Subscribe(kTopic);
+  auto s1 = umx::Subscribe(kTopic);
+  auto s2 = umx::Subscribe(kTopic);
   UMX_RTOS_CHECK(s1.valid() && s2.valid());
   UMX_RTOS_CHECK(s1.has_backpressure() && s2.has_backpressure());
 
@@ -618,17 +599,15 @@ void TestWorkQueueOnMcu() {
   UMX_RTOS_CHECK(!wq.RunOnce(0));
   UMX_RTOS_CHECK(runs == 1u);
 
+  ScopedShutdown shutdown_guard;
   // TypedSubWorkItem draining static Topic<T> on WorkQueue
   alignas(64) static uint8_t s_wq_ring[512];
-  umx::NodeOptions no{};
-  umx::Node node(no);
-  UMX_RTOS_CHECK(node.valid());
 
   umx::Topic<McuImuPod> top("/wq/imu", umx::TopicConfig{2u});
-  UMX_RTOS_CHECK(node.RegisterStatic(top, s_wq_ring, sizeof(s_wq_ring)) ==
+  UMX_RTOS_CHECK(umx::RegisterStatic(top, s_wq_ring, sizeof(s_wq_ring)) ==
                  UMX_OK);
-  auto pub = node.Advertise(top);
-  auto sub = node.Subscribe(top);
+  auto pub = umx::Advertise(top);
+  auto sub = umx::Subscribe(top);
   UMX_RTOS_CHECK(pub.valid() && sub.valid());
 
   uint32_t sub_sum = 0u;
@@ -719,21 +698,18 @@ void OnRtx5Irq0Publish() { McuIsrEmitOnce(); }
 #endif
 
 void TestIsrPublishOnMcu() {
-  umx::NodeOptions nopts{};
-  nopts.dispatcher_mode = umx::DispatcherMode::kExplicitOnly;
-  umx::Node node(nopts);
-  UMX_RTOS_CHECK(node.valid());
+  ScopedShutdown shutdown_guard;
 
   const umx::TopicConfig cfg{4u};
   const umx::SubscribeOptions no_hist{false, umx::History::kNone};
-  const size_t req = umx::Node::RequiredStaticBytes<McuImuPod>(cfg);
+  const size_t req = umx::RequiredStaticBytes<McuImuPod>(cfg);
   UMX_RTOS_CHECK(req > 0u && req <= sizeof(s_isr_ring));
-  UMX_RTOS_CHECK(node.RegisterStatic<McuImuPod>("/mcu/isr/sig", s_isr_ring,
+  UMX_RTOS_CHECK(umx::RegisterStatic<McuImuPod>("/mcu/isr/sig", s_isr_ring,
                                                 sizeof(s_isr_ring),
                                                 cfg) == UMX_OK);
 
-  auto pub = node.Advertise<McuImuPod>("/mcu/isr/sig", cfg);
-  auto sub = node.Subscribe<McuImuPod>("/mcu/isr/sig", cfg, no_hist);
+  auto pub = umx::Advertise<McuImuPod>("/mcu/isr/sig", cfg);
+  auto sub = umx::Subscribe<McuImuPod>("/mcu/isr/sig", cfg, no_hist);
   UMX_RTOS_CHECK(pub.valid() && sub.valid());
 
   g_mcu_isr_seq.store(0u, std::memory_order_relaxed);
@@ -742,12 +718,8 @@ void TestIsrPublishOnMcu() {
   g_mcu_u32_isr_pub = nullptr;
   g_mcu_snap_pod_isr_pub = nullptr;
 
-  // Before StartDispatcher(), callback waker must return UMX_ERR_STATE.
-  auto noop_cb = [](void *, void *) {};
   umx::WakerRegistration cb_reg;
-  UMX_RTOS_CHECK(cb_reg.Register(sub, umx::MakeCallbackWaker(noop_cb, nullptr)) ==
-                 UMX_ERR_STATE);
-  UMX_RTOS_CHECK(!node.dispatcher_running());
+  UMX_RTOS_CHECK(!umx::DispatcherRunning());
 
   // Phase A: Direct RTOS waker signaled straight from real ISR (0 dispatcher thread).
   {
@@ -757,7 +729,7 @@ void TestIsrPublishOnMcu() {
     k_timer_init(&s_z_isr_timer, &OnZephyrIsrTimer, nullptr);
     UMX_RTOS_CHECK(
         direct_reg.Register(sub, umx_waker_zephyr_sem(&s_z_isr_sem)) == UMX_OK);
-    UMX_RTOS_CHECK(!node.dispatcher_running());
+    UMX_RTOS_CHECK(!umx::DispatcherRunning());
     k_timer_start(&s_z_isr_timer, K_MSEC(5), K_NO_WAIT);
     UMX_RTOS_CHECK(k_sem_take(&s_z_isr_sem, K_MSEC(1000)) == 0);
     k_timer_stop(&s_z_isr_timer);
@@ -767,7 +739,7 @@ void TestIsrPublishOnMcu() {
     UMX_RTOS_CHECK(
         direct_reg.Register(sub, umx_waker_posix_sem(&s_nuttx_isr_sem)) ==
         UMX_OK);
-    UMX_RTOS_CHECK(!node.dispatcher_running());
+    UMX_RTOS_CHECK(!umx::DispatcherRunning());
     UMX_RTOS_CHECK(wd_start(&s_nuttx_isr_wdog, 2, &OnNuttXIsrWdog, 0u) == 0);
     UMX_RTOS_CHECK(sem_wait(&s_nuttx_isr_sem) == 0);
     (void)wd_cancel(&s_nuttx_isr_wdog);
@@ -776,7 +748,7 @@ void TestIsrPublishOnMcu() {
     UMX_RTOS_CHECK(rtx_sem != nullptr);
     UMX_RTOS_CHECK(
         direct_reg.Register(sub, umx_waker_rtx5_sem(rtx_sem)) == UMX_OK);
-    UMX_RTOS_CHECK(!node.dispatcher_running());
+    UMX_RTOS_CHECK(!umx::DispatcherRunning());
     UmxRtx5SetIrq0Callback(&OnRtx5Irq0Publish);
     UmxRtx5TriggerIrq0();
     UMX_RTOS_CHECK(osSemaphoreAcquire(rtx_sem, 1000u) == osOK);
@@ -785,7 +757,7 @@ void TestIsrPublishOnMcu() {
     (void)osSemaphoreDelete(rtx_sem);
 #endif
     direct_reg.Unregister();
-    UMX_RTOS_CHECK(!node.dispatcher_running());
+    UMX_RTOS_CHECK(!umx::DispatcherRunning());
     McuImuPod got{};
     UMX_RTOS_CHECK(sub.TryRecv(&got) == UMX_OK);
     UMX_RTOS_CHECK(got.seq_val == 0xABCD0001u);
@@ -799,8 +771,8 @@ void TestIsrPublishOnMcu() {
     dopts.stack_bytes = sizeof(s_isr_disp_stack);
     dopts.priority = UMX_DISPATCHER_PRIORITY_DEFAULT;
     dopts.name = "isr_disp";
-    UMX_RTOS_CHECK(node.StartDispatcher(dopts) == UMX_OK);
-    UMX_RTOS_CHECK(node.dispatcher_running());
+    UMX_RTOS_CHECK(umx::StartDispatcher(dopts) == UMX_OK);
+    UMX_RTOS_CHECK(umx::DispatcherRunning());
 
     struct IsrCbCtx {
       umx::Subscriber<McuImuPod> *sub{nullptr};
@@ -847,8 +819,8 @@ void TestIsrPublishOnMcu() {
     UMX_RTOS_CHECK(cb_ctx.last_seq == 0xABCD0002u);
     UMX_RTOS_CHECK(g_mcu_isr_err.load(std::memory_order_acquire) == 0u);
     cb_reg.Unregister();
-    node.StopDispatcher();
-    UMX_RTOS_CHECK(!node.dispatcher_running());
+    umx::StopDispatcher();
+    UMX_RTOS_CHECK(!umx::DispatcherRunning());
   }
 
   g_mcu_isr_pub = nullptr;
@@ -858,13 +830,14 @@ void TestIsrPublishOnMcu() {
 
 // 14. Unified UMX_DEFINE_TOPIC (SnapU32/SnapPod + UMX_INIT + Get + ISR + Footprints)
 void TestUnifiedTopicAndFootprintOnMcu() {
+  ScopedShutdown shutdown_guard;
   alignas(8) static uint8_t s_u32_buf[128];
   alignas(8) static uint8_t s_pod_buf[256];
 
-  const size_t req_u32 = umx::Node::RequiredStaticBytes(UMX_ID(mcu_snap_u32));
-  const size_t req_pod = umx::Node::RequiredStaticBytes(UMX_ID(mcu_snap_pod));
+  const size_t req_u32 = umx::RequiredStaticBytes(UMX_ID(mcu_snap_u32));
+  const size_t req_pod = umx::RequiredStaticBytes(UMX_ID(mcu_snap_pod));
   const size_t req_slot4 =
-      umx::Node::RequiredStaticBytes<McuImuPod>(umx::TopicConfig{4u});
+      umx::RequiredStaticBytes<McuImuPod>(umx::TopicConfig{4u});
   UMX_RTOS_CHECK(req_u32 > 0u && req_u32 <= sizeof(s_u32_buf));
   UMX_RTOS_CHECK(req_pod > 0u && req_pod <= sizeof(s_pod_buf));
 
@@ -877,37 +850,34 @@ void TestUnifiedTopicAndFootprintOnMcu() {
       static_cast<unsigned>(req_u32), static_cast<unsigned>(req_pod),
       static_cast<unsigned>(req_slot4));
 
-  umx::NodeOptions nopts{};
-  nopts.dispatcher_mode = umx::DispatcherMode::kExplicitOnly;
-  umx::Node node(nopts);
-  UMX_RTOS_CHECK(node.valid());
 
-  UMX_RTOS_CHECK(node.RegisterStatic(UMX_ID(mcu_snap_u32), s_u32_buf,
+
+  UMX_RTOS_CHECK(umx::RegisterStatic(UMX_ID(mcu_snap_u32), s_u32_buf,
                                      sizeof(s_u32_buf)) == UMX_OK);
-  UMX_RTOS_CHECK(node.RegisterStatic(UMX_ID(mcu_snap_pod), s_pod_buf,
+  UMX_RTOS_CHECK(umx::RegisterStatic(UMX_ID(mcu_snap_pod), s_pod_buf,
                                      sizeof(s_pod_buf)) == UMX_OK);
 
   uint32_t u32_val = 0u;
-  UMX_RTOS_CHECK(node.Get(UMX_ID(mcu_snap_u32), &u32_val) == UMX_OK);
+  UMX_RTOS_CHECK(umx::Get(UMX_ID(mcu_snap_u32), &u32_val) == UMX_OK);
   UMX_RTOS_CHECK(u32_val == 42u);
 
   McuImuPod pod_val{};
-  UMX_RTOS_CHECK(node.Get(UMX_ID(mcu_snap_pod), &pod_val) == UMX_OK);
+  UMX_RTOS_CHECK(umx::Get(UMX_ID(mcu_snap_pod), &pod_val) == UMX_OK);
   UMX_RTOS_CHECK(pod_val.seq_val == 7u && pod_val.gyro_xyz[0] == 1 &&
                  pod_val.gyro_xyz[2] == 3);
 
   const umx::SubscribeOptions no_hist{false, umx::History::kNone};
-  auto u32_pub = node.Advertise(UMX_ID(mcu_snap_u32));
-  auto u32_sub = node.Subscribe(UMX_ID(mcu_snap_u32), no_hist);
-  auto pod_pub = node.Advertise(UMX_ID(mcu_snap_pod));
-  auto pod_sub = node.Subscribe(UMX_ID(mcu_snap_pod), no_hist);
+  auto u32_pub = umx::Advertise(UMX_ID(mcu_snap_u32));
+  auto u32_sub = umx::Subscribe(UMX_ID(mcu_snap_u32), no_hist);
+  auto pod_pub = umx::Advertise(UMX_ID(mcu_snap_pod));
+  auto pod_sub = umx::Subscribe(UMX_ID(mcu_snap_pod), no_hist);
   UMX_RTOS_CHECK(u32_pub.valid() && u32_sub.valid() && pod_pub.valid() &&
                  pod_sub.valid());
 
   // Verify Publish + TryRecv + Get before real ISR emit
   UMX_RTOS_CHECK(u32_pub.Publish(100u) == UMX_OK);
   UMX_RTOS_CHECK(u32_sub.TryRecv(&u32_val) == UMX_OK && u32_val == 100u);
-  UMX_RTOS_CHECK(node.Get(UMX_ID(mcu_snap_u32), &u32_val) == UMX_OK &&
+  UMX_RTOS_CHECK(umx::Get(UMX_ID(mcu_snap_u32), &u32_val) == UMX_OK &&
                  u32_val == 100u);
 
   // Real ISR publish into SnapU32 and SnapPod
@@ -952,7 +922,7 @@ void TestUnifiedTopicAndFootprintOnMcu() {
   g_mcu_u32_isr_pub = nullptr;
   g_mcu_snap_pod_isr_pub = nullptr;
   UMX_RTOS_CHECK(g_mcu_isr_err.load(std::memory_order_acquire) == 0u);
-  UMX_RTOS_CHECK(node.Get(UMX_ID(mcu_snap_u32), &u32_val) == UMX_OK &&
+  UMX_RTOS_CHECK(umx::Get(UMX_ID(mcu_snap_u32), &u32_val) == UMX_OK &&
                  u32_val == 0xCAFE1234u);
   UMX_RTOS_CHECK(pod_sub.TryRecv(&pod_val) == UMX_OK &&
                  pod_val.seq_val == 0x8899u);

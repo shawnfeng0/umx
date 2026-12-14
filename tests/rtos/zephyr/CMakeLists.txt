@@ -17,6 +17,7 @@ target_include_directories(app PRIVATE
     "${UMX_ROOT}/src"
     "${UMX_ROOT}/components/umx_pal/include"
     "${UMX_ROOT}/components/umx_wq/include"
+    "${UMX_ROOT}/components/umx_loop/include"
 )
 
 target_sources(app PRIVATE
@@ -26,13 +27,12 @@ target_sources(app PRIVATE
     "${UMX_ROOT}/src/core/dispatcher.cc"
     "${UMX_ROOT}/src/core/wake.cc"
     "${UMX_ROOT}/src/core/engine_snap_u32.cc"
-    "${UMX_ROOT}/src/core/engine_snap_pod.cc"
-    "${UMX_ROOT}/src/core/engine_snap_obj.cc"
+    "${UMX_ROOT}/src/core/engine_snap.cc"
     "${UMX_ROOT}/src/core/engine_slot_fixed.cc"
     "${UMX_ROOT}/src/core/engine_slot_bytes.cc"
     "${UMX_ROOT}/src/core/engine_mpmc_ring.cc"
     "${UMX_ROOT}/src/core/node.cc"
-    "${UMX_ROOT}/src/core/event_loop.cc"
+    "${UMX_ROOT}/components/umx_loop/src/event_loop.cc"
     "${UMX_ROOT}/src/api/umx_c.cc"
     "${UMX_ROOT}/tests/rtos/umx_rtos_smoke.cc"
 )

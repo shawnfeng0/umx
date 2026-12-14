@@ -20,6 +20,8 @@
 
 namespace umx {
 
+void Shutdown() noexcept;
+
 using detail::LoanBase;
 using detail::PublisherBase;
 using detail::RawChannelConfig;
@@ -37,33 +39,27 @@ using namespace detail;
 
 struct ProcessRegistry {
   pal::Mutex mu{};
-  uint32_t node_refcount{0u};
   uint32_t live_backings{0u};
   ChannelBacking *channels_head{nullptr};
-  DispatcherOptions dispatcher_opts{};
-  DispatcherMode dispatcher_mode{DispatcherMode::kLazy};
+  bool shutdown_pending{false};
+  bool atexit_registered{false};
 };
 
 ProcessRegistry g_registry;
 std::atomic<const EngineOps *>
     g_engines[static_cast<size_t>(EngineKind::kEngineCount)]{};
 
-struct DefaultNodeStorage {
-  std::atomic<uint32_t> state{0u};  // 0=uninit, 1=initing, 2=ready, 3=destroyed
-  alignas(Node) uint8_t buf[sizeof(Node)]{};
-};
-
-DefaultNodeStorage g_default_node;
-
 #if !UMX_SINGLE_CORE_MCU
-void AtExitDestroyDefaultNode() noexcept {
-  uint32_t st = g_default_node.state.load(std::memory_order_acquire);
-  if (st == 2u && g_default_node.state.compare_exchange_strong(
-                      st, 3u, std::memory_order_acq_rel,
-                      std::memory_order_acquire)) {
-    reinterpret_cast<Node *>(g_default_node.buf)->~Node();
+void AtExitShutdown() noexcept { ::umx::Shutdown(); }
+
+void RegisterAtExitLocked() noexcept {
+  if (!g_registry.atexit_registered) {
+    g_registry.atexit_registered = true;
+    (void)::atexit(&AtExitShutdown);
   }
 }
+#else
+inline void RegisterAtExitLocked() noexcept {}
 #endif
 
 inline bool IsValidPublicFlags(uint32_t flags) noexcept {
@@ -92,7 +88,7 @@ void DestroyChannelBacking(ChannelBacking *b,
       pal::LockGuard<pal::Mutex> lk(g_registry.mu);
       if (g_registry.live_backings > 0u &&
           --g_registry.live_backings == 0u &&
-          g_registry.node_refcount == 0u) {
+          g_registry.shutdown_pending) {
         should_reset = true;
       }
     }
@@ -224,7 +220,7 @@ ChannelBacking *CreateEngineChannel(const char *path,
 
   b->refcount.store(1u, std::memory_order_relaxed);
   b->engine_kind = cfg.engine_ops->kind;
-  b->encoding = static_cast<uint8_t>(cfg.encoding);
+  b->pad0 = 0u;
   b->backing_flags = bflags;
   b->meta = meta_ptr;
   b->next = nullptr;
@@ -317,6 +313,8 @@ umx_err EnsureChannelRetained(const char *path, const RawChannelConfig &cfg,
       cand->next = g_registry.channels_head;
       g_registry.channels_head = cand;
       ++g_registry.live_backings;
+      g_registry.shutdown_pending = false;
+      RegisterAtExitLocked();
       RetainBacking(cand);  // 1 ref for registry list, 1 ref for caller
       winner = cand;
       cand = nullptr;
@@ -331,56 +329,6 @@ umx_err EnsureChannelRetained(const char *path, const RawChannelConfig &cfg,
   return UMX_OK;
 }
 
-bool AcquireNodeRef(const NodeOptions &opts, DispatcherMode *out_effective_mode,
-                    umx_err *out_err) noexcept {
-  if (opts.dispatcher_mode != DispatcherMode::kLazy &&
-      opts.dispatcher_mode != DispatcherMode::kExplicitOnly &&
-      opts.dispatcher_mode != DispatcherMode::kExternal) {
-    if (out_err) *out_err = UMX_ERR_INVALID;
-    return false;
-  }
-
-  pal::LockGuard<pal::Mutex> lk(g_registry.mu);
-  if (g_registry.node_refcount == 0u) {
-    g_registry.dispatcher_opts = opts.dispatcher;
-    g_registry.dispatcher_mode = opts.dispatcher_mode;
-  }
-  ++g_registry.node_refcount;
-  if (out_effective_mode) *out_effective_mode = g_registry.dispatcher_mode;
-  if (out_err) *out_err = UMX_OK;
-  return true;
-}
-
-void ReleaseNodeRef() noexcept {
-  ChannelBacking *channels_to_release = nullptr;
-  bool should_reset = false;
-  {
-    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
-    if (g_registry.node_refcount == 0u || --g_registry.node_refcount != 0u) {
-      return;
-    }
-    channels_to_release = g_registry.channels_head;
-    g_registry.channels_head = nullptr;
-    should_reset = (g_registry.live_backings == 0u);
-  }
-
-  ChannelBacking *cur = channels_to_release;
-  while (cur != nullptr) {
-    ChannelBacking *nxt = cur->next;
-    cur->next = nullptr;
-    ReleaseBacking(cur);
-    cur = nxt;
-  }
-
-  if (should_reset) {
-    const NotifyRuntimeOps *nops =
-        g_notify_ops.load(std::memory_order_acquire);
-    if (nops && nops->reset_default_hub) {
-      nops->reset_default_hub();
-    }
-  }
-}
-
 TopicInfo MakeTopicInfo(const ChannelBacking *b) noexcept {
   TopicInfo info{};
   if (!b || !b->meta) return info;
@@ -390,7 +338,6 @@ TopicInfo MakeTopicInfo(const ChannelBacking *b) noexcept {
   info.payload_align = b->meta->payload_align;
   info.queue_depth = b->meta->depth;
   info.payload_kind = static_cast<PayloadKind>(b->meta->payload_kind);
-  info.encoding = static_cast<Encoding>(b->encoding);
   info.flags = static_cast<uint8_t>(b->public_flags());
   const uint32_t ep = b->hot.active_endpoints.load(std::memory_order_acquire);
   info.active_pubs = static_cast<uint16_t>(ep & 0xFFFFu);
@@ -407,21 +354,6 @@ namespace detail {
 // ============================================================================
 
 pal::Mutex &RegistryMutex() noexcept { return g_registry.mu; }
-
-void GetDispatcherConfig(DispatcherOptions *out_opts,
-                         DispatcherMode *out_mode) noexcept {
-  if (out_opts) *out_opts = g_registry.dispatcher_opts;
-  if (out_mode) *out_mode = g_registry.dispatcher_mode;
-}
-
-void ResetDefaultNodeForTest() noexcept {
-  uint32_t st = g_default_node.state.load(std::memory_order_acquire);
-  if (st == 2u && g_default_node.state.compare_exchange_strong(
-                      st, 0u, std::memory_order_acq_rel,
-                      std::memory_order_acquire)) {
-    reinterpret_cast<Node *>(g_default_node.buf)->~Node();
-  }
-}
 
 void RetainBacking(ChannelBacking *b) noexcept {
   if (b) {
@@ -570,7 +502,6 @@ void LoanBase::ResetFields() noexcept {
   frame_pos_ = 0u;
   reserved_fb_ = 0u;
   slot_idx_ = 0u;
-  slot_ver_ = 0u;
   err_ = UMX_ERR_INVALID;
   kind_ = kNone;
   uses_sbo_ = false;
@@ -584,7 +515,6 @@ void LoanBase::MoveFrom(LoanBase &other) noexcept {
   frame_pos_ = other.frame_pos_;
   reserved_fb_ = other.reserved_fb_;
   slot_idx_ = other.slot_idx_;
-  slot_ver_ = other.slot_ver_;
   err_ = other.err_;
   kind_ = other.kind_;
   uses_sbo_ = other.uses_sbo_;
@@ -633,8 +563,8 @@ umx_err LoanBase::CommitSend(uint32_t var_len) noexcept {
 
 umx_err LoanBase::SendFixed() noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  if (kind_ != kSnapU32 && kind_ != kSnapPodDirect &&
-      kind_ != kSnapPodStaged && kind_ != kSlotFixed && kind_ != kMpmcFixed) {
+  if (kind_ != kSnapU32 && kind_ != kSnap && kind_ != kSlotFixed &&
+      kind_ != kMpmcFixed) {
     FinishSend(UMX_ERR_INVALID);
     return UMX_ERR_INVALID;
   }
@@ -643,7 +573,7 @@ umx_err LoanBase::SendFixed() noexcept {
 
 umx_err LoanBase::SendObject() noexcept {
   if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  if (kind_ != kSnapObj && kind_ != kObjRing) {
+  if (kind_ != kSnap && kind_ != kObjRing) {
     FinishSend(UMX_ERR_INVALID);
     return UMX_ERR_INVALID;
   }
@@ -931,104 +861,58 @@ umx_err SubscriberBase::TryRecvLatestVarView(BytesView *out) noexcept {
 }  // namespace detail
 
 // ============================================================================
-// Node Lifecycle, Open/Attach, Discovery, RegisterStatic & Get
+// Process-Global Open/Attach, RegisterStatic, Get & Shutdown
 // ============================================================================
 
-Node::Node(const NodeOptions &opts) noexcept {
-  umx_err rc = UMX_OK;
-  DispatcherMode eff_mode = opts.dispatcher_mode;
-  open_ = AcquireNodeRef(opts, &eff_mode, &rc);
-  err_ = rc;
-  dispatcher_mode_ = eff_mode;
-}
+namespace detail {
 
-Node::~Node() noexcept { Close(); }
-
-Node::Node(Node &&other) noexcept
-    : open_(other.open_),
-      dispatcher_mode_(other.dispatcher_mode_),
-      err_(other.err_) {
-  other.open_ = false;
-  other.err_ = UMX_ERR_INVALID;
-}
-
-Node &Node::operator=(Node &&other) noexcept {
-  if (this != &other) {
-    Close();
-    open_ = other.open_;
-    dispatcher_mode_ = other.dispatcher_mode_;
-    err_ = other.err_;
-    other.open_ = false;
-    other.err_ = UMX_ERR_INVALID;
-  }
-  return *this;
-}
-
-void Node::Close() noexcept {
-  if (open_) {
-    ReleaseNodeRef();
-    open_ = false;
-  }
-  err_ = UMX_ERR_INVALID;
-}
-
-umx_err Node::OpenPublisherRaw(const char *path, const RawChannelConfig &cfg,
-                               PublisherBase *out) noexcept {
-  if (!out) return UMX_ERR_INVALID;
-  out->Close();
-  if (!valid()) {
-    out->err_ = err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-    return out->err_;
-  }
-  ChannelBacking *b = nullptr;
-  const umx_err rc = EnsureChannelRetained(path, cfg, &b);
-  if (rc != UMX_OK) {
-    out->err_ = rc;
-    return rc;
-  }
-  b->hot.active_endpoints.fetch_add(detail::ChannelHotHeader::kPubStep,
-                                    std::memory_order_acq_rel);
-  out->backing_ = b;
-  out->err_ = UMX_OK;
-  return UMX_OK;
-}
-
-umx_err Node::AttachSubscriberToBacking(detail::ChannelBacking *b,
-                                         const SubscribeOptions &opts,
-                                         SubscriberBase *out) noexcept {
+umx_err AttachSubscriberToBacking(ChannelBacking *b,
+                                  const SubscribeOptions &opts,
+                                  SubscriberBase *out) noexcept {
   if (opts.history != History::kDefault && opts.history != History::kNone &&
       opts.history != History::kLatest && opts.history != History::kAll) {
-    detail::ReleaseBacking(b);
+    ReleaseBacking(b);
     return UMX_ERR_INVALID;
   }
-  const detail::EngineOps *ops =
-      detail::GetRegisteredEngineOps(b->engine_kind);
+  const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
   if (!ops || !ops->attach_sub) {
-    detail::ReleaseBacking(b);
+    ReleaseBacking(b);
     return UMX_ERR_INVALID;
   }
   const umx_err rc = ops->attach_sub(b, opts, out);
   if (rc != UMX_OK) {
-    detail::ReleaseBacking(b);
+    ReleaseBacking(b);
     return rc;
   }
-  b->hot.active_endpoints.fetch_add(detail::ChannelHotHeader::kSubStep,
+  b->hot.active_endpoints.fetch_add(ChannelHotHeader::kSubStep,
                                     std::memory_order_acq_rel);
   out->backing_ = b;
   out->SetError(UMX_OK);
   return UMX_OK;
 }
 
-umx_err Node::OpenSubscriberRaw(const char *path, const RawChannelConfig &cfg,
-                                const SubscribeOptions &opts,
-                                SubscriberBase *out) noexcept {
+umx_err OpenPublisherRaw(const char *path, const RawChannelConfig &cfg,
+                         PublisherBase *out) noexcept {
   if (!out) return UMX_ERR_INVALID;
   out->Close();
-  if (!valid()) {
-    const umx_err nrc = err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-    out->SetError(nrc);
-    return nrc;
+  ChannelBacking *b = nullptr;
+  const umx_err rc = EnsureChannelRetained(path, cfg, &b);
+  if (rc != UMX_OK) {
+    out->err_ = rc;
+    return rc;
   }
+  b->hot.active_endpoints.fetch_add(ChannelHotHeader::kPubStep,
+                                    std::memory_order_acq_rel);
+  out->backing_ = b;
+  out->err_ = UMX_OK;
+  return UMX_OK;
+}
+
+umx_err OpenSubscriberRaw(const char *path, const RawChannelConfig &cfg,
+                          const SubscribeOptions &opts,
+                          SubscriberBase *out) noexcept {
+  if (!out) return UMX_ERR_INVALID;
+  out->Close();
   ChannelBacking *b = nullptr;
   const umx_err rc = EnsureChannelRetained(path, cfg, &b);
   if (rc != UMX_OK) {
@@ -1042,9 +926,8 @@ umx_err Node::OpenSubscriberRaw(const char *path, const RawChannelConfig &cfg,
   return arc;
 }
 
-umx_err Node::GetTopicRaw(const char *path, const RawChannelConfig &cfg,
-                          void *out_buf) noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+umx_err GetTopicRaw(const char *path, const RawChannelConfig &cfg,
+                    void *out_buf) noexcept {
   if (!out_buf) return UMX_ERR_INVALID;
   if (cfg.payload_kind == PayloadKind::kBytes) return UMX_ERR_UNSUPPORTED;
 
@@ -1053,19 +936,18 @@ umx_err Node::GetTopicRaw(const char *path, const RawChannelConfig &cfg,
   if (rc != UMX_OK) return rc;
 
   if (b->public_flags() == UMX_LOSSLESS) {
-    detail::ReleaseBacking(b);
+    ReleaseBacking(b);
     return UMX_ERR_UNSUPPORTED;
   }
-  const detail::EngineOps *ops =
-      detail::GetRegisteredEngineOps(b->engine_kind);
+  const EngineOps *ops = GetRegisteredEngineOps(b->engine_kind);
   const umx_err grc =
       (ops && ops->get_topic) ? ops->get_topic(b, out_buf) : UMX_ERR_UNSUPPORTED;
-  detail::ReleaseBacking(b);
+  ReleaseBacking(b);
   return grc;
 }
 
-size_t Node::RequiredStaticBytesRaw(const RawChannelConfig &cfg,
-                                    const char *exact_path) noexcept {
+size_t RequiredStaticBytesRaw(const RawChannelConfig &cfg,
+                              const char *exact_path) noexcept {
   if (ValidateRawConfigFields(cfg, /*check_snap_obj_copyable=*/false) !=
       UMX_OK) {
     return 0u;
@@ -1078,7 +960,7 @@ size_t Node::RequiredStaticBytesRaw(const RawChannelConfig &cfg,
     path_buf_len = ::strlen(exact_path) + 1u;
   }
 
-  detail::EngineLayoutInfo plan{};
+  EngineLayoutInfo plan{};
   if (!BuildFullLayoutPlan(cfg, /*is_static=*/true, path_buf_len, &plan)) {
     return 0u;
   }
@@ -1088,10 +970,8 @@ size_t Node::RequiredStaticBytesRaw(const RawChannelConfig &cfg,
   return plan.total_bytes + align_pad;
 }
 
-umx_err Node::RegisterStaticRaw(const char *path, const RawChannelConfig &cfg,
-                                void *static_buf,
-                                size_t static_bytes) noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
+umx_err RegisterStaticRaw(const char *path, const RawChannelConfig &cfg,
+                          void *static_buf, size_t static_bytes) noexcept {
   if (!static_buf || static_bytes == 0u) return UMX_ERR_INVALID;
   const umx_err vrc = ValidateRawConfig(path, cfg);
   if (vrc != UMX_OK) return vrc;
@@ -1117,6 +997,8 @@ umx_err Node::RegisterStaticRaw(const char *path, const RawChannelConfig &cfg,
       cand->next = g_registry.channels_head;
       g_registry.channels_head = cand;
       ++g_registry.live_backings;
+      g_registry.shutdown_pending = false;
+      RegisterAtExitLocked();
     }
   }
   if (existed) {
@@ -1126,28 +1008,35 @@ umx_err Node::RegisterStaticRaw(const char *path, const RawChannelConfig &cfg,
   return UMX_OK;
 }
 
-Node &DefaultNode() noexcept {
-  const uint32_t st = g_default_node.state.load(std::memory_order_acquire);
-  if (UMX_LIKELY(st == 2u)) {
-    return *reinterpret_cast<Node *>(g_default_node.buf);
+}  // namespace detail
+
+void Shutdown() noexcept {
+  detail::ChannelBacking *channels_to_release = nullptr;
+  bool should_reset = false;
+  {
+    pal::LockGuard<pal::Mutex> lk(g_registry.mu);
+    g_registry.shutdown_pending = true;
+    channels_to_release = g_registry.channels_head;
+    g_registry.channels_head = nullptr;
+    should_reset =
+        (channels_to_release == nullptr && g_registry.live_backings == 0u);
   }
-  if (st == 3u) {
-    return *reinterpret_cast<Node *>(g_default_node.buf);
+
+  detail::ChannelBacking *cur = channels_to_release;
+  while (cur != nullptr) {
+    detail::ChannelBacking *nxt = cur->next;
+    cur->next = nullptr;
+    detail::ReleaseBacking(cur);
+    cur = nxt;
   }
-  uint32_t expected = 0u;
-  if (g_default_node.state.compare_exchange_strong(
-          expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-    ::new (static_cast<void *>(g_default_node.buf)) Node(NodeOptions{});
-#if !UMX_SINGLE_CORE_MCU
-    (void)::atexit(&AtExitDestroyDefaultNode);
-#endif
-    g_default_node.state.store(2u, std::memory_order_release);
-  } else {
-    while (g_default_node.state.load(std::memory_order_acquire) == 1u) {
-      pal::PauseOrYield();
+
+  if (should_reset) {
+    const detail::NotifyRuntimeOps *nops =
+        detail::g_notify_ops.load(std::memory_order_acquire);
+    if (nops && nops->reset_default_hub) {
+      nops->reset_default_hub();
     }
   }
-  return *reinterpret_cast<Node *>(g_default_node.buf);
 }
 
 }  // namespace umx

@@ -30,10 +30,10 @@ struct LogEntry {
 };
 UMX_ASSERT_WIRE_POD(LogEntry, 76);
 
-static int RunBroadcastOverwriteDemo(umx::Node &node) {
+static int RunBroadcastOverwriteDemo() {
   umx::Topic<LogEntry> topic("/example/log/overwrite", umx::TopicConfig{16u});
-  auto console_sink = node.Subscribe(topic);
-  auto file_sink = node.Subscribe(topic);
+  auto console_sink = umx::Subscribe(topic);
+  auto file_sink = umx::Subscribe(topic);
   if (!console_sink || !file_sink) return 1;
 
   std::atomic<bool> done{false};
@@ -66,7 +66,7 @@ static int RunBroadcastOverwriteDemo(umx::Node &node) {
 
   constexpr uint32_t kPerProducer = 50u;
   auto produce = [&](uint32_t pid) {
-    auto pub = node.Advertise(topic);
+    auto pub = umx::Advertise(topic);
     for (uint32_t i = 0u; i < kPerProducer; ++i) {
       LogEntry e{};
       e.producer_id = pid;
@@ -96,12 +96,12 @@ static int RunBroadcastOverwriteDemo(umx::Node &node) {
              : 2;
 }
 
-static int RunQueueBackpressureDemo(umx::Node &node) {
+static int RunQueueBackpressureDemo() {
   umx::Topic<LogEntry> topic("/example/log/bounded_queue",
                              umx::TopicConfig{8u, UMX_LOSSLESS});
-  auto console_sink = node.Subscribe(topic);
-  auto file_sink = node.Subscribe(topic);
-  auto pub = node.Advertise(topic);
+  auto console_sink = umx::Subscribe(topic);
+  auto file_sink = umx::Subscribe(topic);
+  auto pub = umx::Advertise(topic);
   if (!console_sink || !file_sink || !pub) return 3;
 
   uint32_t accepted = 0u;
@@ -128,11 +128,7 @@ static int RunQueueBackpressureDemo(umx::Node &node) {
 }
 
 int main() {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  if (!node) return 1;
-
-  int rc = RunBroadcastOverwriteDemo(node);
+  int rc = RunBroadcastOverwriteDemo();
   if (rc != 0) return rc;
-  return RunQueueBackpressureDemo(node);
+  return RunQueueBackpressureDemo();
 }

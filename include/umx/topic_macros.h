@@ -69,14 +69,14 @@ template <typename T>
 inline constexpr const struct umx_engine_ops_s *SelectEngineOps(
     uint32_t depth, uint32_t flags) noexcept {
   if constexpr (!IsWireSafePod<T>::value) {
-    return (depth == 1u && flags == 0u) ? &umx_engine_snap_obj_ops
+    return (depth == 1u && flags == 0u) ? &umx_engine_snap_ops
                                         : &umx_engine_mpmc_ring_ops;
   } else {
     if (depth == 1u && flags == 0u) {
       if constexpr (sizeof(T) <= 4u && alignof(T) <= 4u) {
         return &umx_engine_snap_u32_ops;
       } else {
-        return &umx_engine_snap_pod_ops;
+        return &umx_engine_snap_ops;
       }
     }
     return (flags == 0u) ? &umx_engine_slot_fixed_ops
@@ -214,7 +214,7 @@ struct StaticTopicSelector<BytesTopicTag> {
       ((uint32_t)(depth_) == 1u && (uint32_t)(flags_) == 0u)                   \
           ? ((sizeof(Type) <= 4u && _Alignof(Type) <= 4u)                      \
                  ? &umx_engine_snap_u32_ops                                    \
-                 : &umx_engine_snap_pod_ops)                                   \
+                 : &umx_engine_snap_ops)                                       \
           : (((uint32_t)(flags_) == 0u) ? &umx_engine_slot_fixed_ops           \
                                         : &umx_engine_mpmc_ring_ops)
 

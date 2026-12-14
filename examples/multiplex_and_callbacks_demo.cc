@@ -24,7 +24,7 @@
 #include <unistd.h>
 #endif
 
-#include <umx/event_loop.h>
+#include <umx_loop/event_loop.h>
 #include <umx/node.h>
 #include <umx/topic_macros.h>
 #include <umx/waker.h>
@@ -110,14 +110,11 @@ void OnWorkItemSample(const ImuSample &msg, const umx::SampleMeta & /*meta*/,
 }
 
 int DemoWaitAny() noexcept {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  DEMO_CHECK(node.valid());
-
-  auto pub_imu = node.Advertise(UMX_ID(demo_imu));
-  auto sub_imu = node.Subscribe(UMX_ID(demo_imu));
-  auto pub_batt = node.Advertise(UMX_ID(demo_battery));
-  auto sub_batt = node.Subscribe(UMX_ID(demo_battery));
+  {
+  auto pub_imu = umx::Advertise(UMX_ID(demo_imu));
+  auto sub_imu = umx::Subscribe(UMX_ID(demo_imu));
+  auto pub_batt = umx::Advertise(UMX_ID(demo_battery));
+  auto sub_batt = umx::Subscribe(UMX_ID(demo_battery));
   DEMO_CHECK(pub_imu.valid() && sub_imu.valid() && pub_batt.valid() &&
              sub_batt.valid());
 
@@ -143,18 +140,18 @@ int DemoWaitAny() noexcept {
     }
   }
   producer.join();
+  }
+  umx::Shutdown();
   std::printf("[1/5] WaitAny multiplexed 2 topics cleanly\n");
   return 0;
 }
 
 int DemoCallbackWakerLazy() noexcept {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  DEMO_CHECK(node.valid());
-  DEMO_CHECK(!node.dispatcher_running());
+  {
+  DEMO_CHECK(!umx::DispatcherRunning());
 
-  auto pub = node.Advertise(UMX_ID(demo_imu));
-  auto sub = node.Subscribe(UMX_ID(demo_imu));
+  auto pub = umx::Advertise(UMX_ID(demo_imu));
+  auto sub = umx::Subscribe(UMX_ID(demo_imu));
   DEMO_CHECK(pub.valid() && sub.valid());
 
   WakerCbContext ctx{};
@@ -162,7 +159,7 @@ int DemoCallbackWakerLazy() noexcept {
   umx::WakerRegistration reg;
   DEMO_CHECK(reg.Register(sub, umx::MakeCallbackWaker(&OnImuReady, &ctx)) ==
              UMX_OK);
-  DEMO_CHECK(WaitUntil([&]() { return node.dispatcher_running(); }));
+  DEMO_CHECK(WaitUntil([&]() { return umx::DispatcherRunning(); }));
 
   DEMO_CHECK(pub.Publish(ImuSample{9.79f, 11u}) == UMX_OK);
   DEMO_CHECK(WaitUntil([&]() {
@@ -170,28 +167,28 @@ int DemoCallbackWakerLazy() noexcept {
   }));
   DEMO_CHECK(ctx.last_seq.load(std::memory_order_acquire) == 11u);
   reg.Unregister();
+  }
+  umx::Shutdown();
 
   std::printf("[2/5] WakerRegistration + MakeCallbackWaker (lazy start) ok\n");
   return 0;
 }
 
 int DemoExternalOsPoll() noexcept {
-#if defined(__linux__)
-  umx::NodeOptions opts{};
-  umx::Node node_ext(opts);
-  DEMO_CHECK(node_ext.valid());
-  DEMO_CHECK(!node_ext.dispatcher_running());
+  {
+  DEMO_CHECK(!umx::DispatcherRunning());
 
-  auto pub = node_ext.Advertise(UMX_ID(demo_imu));
-  auto sub = node_ext.Subscribe(UMX_ID(demo_imu));
+  auto pub = umx::Advertise(UMX_ID(demo_imu));
+  auto sub = umx::Subscribe(UMX_ID(demo_imu));
   DEMO_CHECK(pub.valid() && sub.valid());
 
+#if defined(__linux__)
   const int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   DEMO_CHECK(efd >= 0);
 
   umx::WakerRegistration reg;
   DEMO_CHECK(reg.Register(sub, umx_waker_eventfd(efd)) == UMX_OK);
-  DEMO_CHECK(!node_ext.dispatcher_running());
+  DEMO_CHECK(!umx::DispatcherRunning());
 
   DEMO_CHECK(pub.Publish(ImuSample{9.80f, 42u}) == UMX_OK);
 
@@ -207,62 +204,39 @@ int DemoExternalOsPoll() noexcept {
   ImuSample sample{};
   DEMO_CHECK(sub.TryRecv(&sample) == UMX_OK);
   DEMO_CHECK(sample.seq == 42u);
-  DEMO_CHECK(!node_ext.dispatcher_running());
+  DEMO_CHECK(!umx::DispatcherRunning());
 
   reg.Unregister();
   ::close(efd);
   std::printf("[3/5] Direct umx_waker_eventfd + poll (0 dispatcher thread) ok\n");
 #else
-  umx::NodeOptions opts{};
-  opts.dispatcher_mode = umx::DispatcherMode::kExternal;
-  umx::Node node_ext(opts);
-  DEMO_CHECK(node_ext.valid());
-  DEMO_CHECK(!node_ext.dispatcher_running());
-
-  auto pub = node_ext.Advertise(UMX_ID(demo_imu));
-  auto sub = node_ext.Subscribe(UMX_ID(demo_imu));
-  DEMO_CHECK(pub.valid() && sub.valid());
-
-  int pfd_pair[2]{-1, -1};
-  DEMO_CHECK(::pipe(pfd_pair) == 0);
-
+  umx::pal::WakeEvent wake_ev;
   umx::WakerRegistration reg;
-  DEMO_CHECK(reg.Register(sub, umx::MakeCallbackWaker(&OnPipeWake, &pfd_pair[1])) ==
-             UMX_OK);
-  DEMO_CHECK(!node_ext.dispatcher_running());
+  DEMO_CHECK(reg.Register(sub, umx::MakeWakeEventWaker(&wake_ev)) == UMX_OK);
+  DEMO_CHECK(!umx::DispatcherRunning());
 
   DEMO_CHECK(pub.Publish(ImuSample{9.80f, 42u}) == UMX_OK);
-  DEMO_CHECK(node_ext.DrainDispatcher() == UMX_OK);
-
-  struct pollfd pfd{};
-  pfd.fd = pfd_pair[0];
-  pfd.events = POLLIN;
-  DEMO_CHECK(::poll(&pfd, 1, 1000) == 1);
-  uint8_t byte = 0u;
-  DEMO_CHECK(::read(pfd_pair[0], &byte, 1u) == 1);
+  wake_ev.Wait();
 
   ImuSample sample{};
   DEMO_CHECK(sub.TryRecv(&sample) == UMX_OK);
   DEMO_CHECK(sample.seq == 42u);
-  DEMO_CHECK(!node_ext.dispatcher_running());
+  DEMO_CHECK(!umx::DispatcherRunning());
 
   reg.Unregister();
-  ::close(pfd_pair[0]);
-  ::close(pfd_pair[1]);
-  std::printf("[3/5] External pipe + poll (0 dispatcher thread) ok\n");
+  std::printf("[3/5] Direct MakeWakeEventWaker (0 dispatcher thread) ok\n");
 #endif
+  }
+  umx::Shutdown();
   return 0;
 }
 
 int DemoEventLoop() noexcept {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  DEMO_CHECK(node.valid());
-
-  auto pub_imu = node.Advertise(UMX_ID(demo_imu));
-  auto sub_imu = node.Subscribe(UMX_ID(demo_imu));
-  auto pub_batt = node.Advertise(UMX_ID(demo_battery));
-  auto sub_batt = node.Subscribe(UMX_ID(demo_battery));
+  {
+  auto pub_imu = umx::Advertise(UMX_ID(demo_imu));
+  auto sub_imu = umx::Subscribe(UMX_ID(demo_imu));
+  auto pub_batt = umx::Advertise(UMX_ID(demo_battery));
+  auto sub_batt = umx::Subscribe(UMX_ID(demo_battery));
   DEMO_CHECK(pub_imu.valid() && sub_imu.valid() && pub_batt.valid() &&
              sub_batt.valid());
 
@@ -318,17 +292,16 @@ int DemoEventLoop() noexcept {
   bg_loop.Stop();
   bg_th.join();
 
+  }
+  umx::Shutdown();
   std::printf("[4/5] EventLoop (sync & cross-thread) ok\n");
   return 0;
 }
 
 int DemoWorkQueueSubItem() noexcept {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  DEMO_CHECK(node.valid());
-
-  auto pub = node.Advertise(UMX_ID(demo_imu));
-  auto sub = node.Subscribe(UMX_ID(demo_imu));
+  {
+  auto pub = umx::Advertise(UMX_ID(demo_imu));
+  auto sub = umx::Subscribe(UMX_ID(demo_imu));
   DEMO_CHECK(pub.valid() && sub.valid());
 
   umx::wq::WorkQueue wq;
@@ -351,6 +324,8 @@ int DemoWorkQueueSubItem() noexcept {
 
   wi.CancelAndWait();
   wq.Stop();
+  }
+  umx::Shutdown();
   std::printf("[5/5] umx_wq::WorkQueue + TypedSubWorkItem ok\n");
   return 0;
 }

@@ -20,7 +20,7 @@
 #endif
 
 #include <gtest/gtest.h>
-#include <umx/event_loop.h>
+#include <umx_loop/event_loop.h>
 #include <umx_pal/pal.h>
 
 #include <atomic>
@@ -42,45 +42,44 @@ UMX_ASSERT_WIRE_POD(HygienePod, 8);
 }  // namespace
 
 TEST(HeaderHygieneTest, PublicWaitItemAndWaitAnyWorkWithoutDetailHeaders) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
+  {
+    const umx::TopicConfig cfg{4u};
+    const umx::SubscribeOptions sopts{false, umx::History::kNone};
+    auto pub_a = umx::Advertise<HygienePod>("/hyg/a", cfg);
+    auto pub_b = umx::Advertise("/hyg/b", umx::BytesTopicConfig{256u});
+    auto sub_a = umx::Subscribe<HygienePod>("/hyg/a", cfg, sopts);
+    auto sub_b = umx::Subscribe("/hyg/b", umx::BytesTopicConfig{256u}, sopts);
+    ASSERT_TRUE(pub_a.valid() && pub_b.valid() && sub_a.valid() && sub_b.valid());
 
-  const umx::TopicConfig cfg{4u};
-  const umx::SubscribeOptions sopts{false, umx::History::kNone};
-  auto pub_a = node.Advertise<HygienePod>("/hyg/a", cfg);
-  auto pub_b = node.Advertise("/hyg/b", umx::BytesTopicConfig{256u});
-  auto sub_a = node.Subscribe<HygienePod>("/hyg/a", cfg, sopts);
-  auto sub_b = node.Subscribe("/hyg/b", umx::BytesTopicConfig{256u}, sopts);
-  ASSERT_TRUE(pub_a.valid() && pub_b.valid() && sub_a.valid() && sub_b.valid());
+    umx::WaitItem empty_item{};
+    ASSERT_FALSE(empty_item.valid());
+    const umx::WaitItem items[2] = {umx::WaitItem(sub_a), umx::WaitItem(sub_b)};
+    ASSERT_TRUE(items[0].valid());
+    ASSERT_TRUE(items[1].valid());
 
-  umx::WaitItem empty_item{};
-  ASSERT_FALSE(empty_item.valid());
-  const umx::WaitItem items[2] = {umx::WaitItem(sub_a), umx::WaitItem(sub_b)};
-  ASSERT_TRUE(items[0].valid());
-  ASSERT_TRUE(items[1].valid());
+    size_t ready_idx = 99u;
+    ASSERT_EQ(umx::WaitAny(items, 2u,
+                           10LL * static_cast<int64_t>(umx::pal::kNsPerMs),
+                           &ready_idx),
+              UMX_ERR_TIMEOUT);
 
-  size_t ready_idx = 99u;
-  ASSERT_EQ(umx::WaitAny(items, 2u,
-                         10LL * static_cast<int64_t>(umx::pal::kNsPerMs),
-                         &ready_idx),
-            UMX_ERR_TIMEOUT);
+    std::thread producer([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      const uint32_t b_val = 42u;
+      ASSERT_EQ(pub_b.Publish(&b_val, sizeof(b_val)), UMX_OK);
+    });
 
-  std::thread producer([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(8));
-    const uint32_t b_val = 42u;
-    ASSERT_EQ(pub_b.Publish(&b_val, sizeof(b_val)), UMX_OK);
-  });
-
-  ASSERT_EQ(umx::WaitAny(items, 2u,
-                         2LL * static_cast<int64_t>(umx::pal::kNsPerSec),
-                         &ready_idx),
-            UMX_OK);
-  ASSERT_EQ(ready_idx, 1u);
-  umx::BytesView view;
-  ASSERT_EQ(sub_b.TryRecv(&view), UMX_OK);
-  uint32_t decoded = 0u;
-  std::memcpy(&decoded, view.bytes(), sizeof(decoded));
-  ASSERT_EQ(decoded, 42u);
-  producer.join();
+    ASSERT_EQ(umx::WaitAny(items, 2u,
+                           2LL * static_cast<int64_t>(umx::pal::kNsPerSec),
+                           &ready_idx),
+              UMX_OK);
+    ASSERT_EQ(ready_idx, 1u);
+    umx::BytesView view;
+    ASSERT_EQ(sub_b.TryRecv(&view), UMX_OK);
+    uint32_t decoded = 0u;
+    std::memcpy(&decoded, view.bytes(), sizeof(decoded));
+    ASSERT_EQ(decoded, 42u);
+    producer.join();
+  }
+  umx::Shutdown();
 }

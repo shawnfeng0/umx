@@ -35,12 +35,11 @@ class NotifyHub;
 
 enum class EngineKind : uint8_t {
   kSnapU32 = 0u,
-  kSnapPod = 1u,
-  kSnapObj = 2u,
-  kSlotFixed = 3u,
-  kSlotBytes = 4u,
-  kMpmcRing = 5u,
-  kEngineCount = 6u,
+  kSnap = 1u,
+  kSlotFixed = 2u,
+  kSlotBytes = 3u,
+  kMpmcRing = 4u,
+  kEngineCount = 5u,
 };
 
 constexpr uint8_t kBackingStatic = (1u << 0);
@@ -55,7 +54,7 @@ constexpr uint8_t kSubFlagMpmcAttached = (1u << 1);
 struct ChannelBacking {
   std::atomic<uint32_t> refcount{1u};
   EngineKind engine_kind{EngineKind::kSnapU32};
-  uint8_t encoding{0u};
+  uint8_t pad0{0u};
   uint8_t backing_flags{0u};
   uint8_t reserved{0u};
   const umx_topic_meta_t *meta{nullptr};
@@ -89,10 +88,10 @@ struct EngineLayoutInfo {
   size_t name_off{0u};
   size_t total_bytes{0u};
   uint32_t max_user_bytes{0u};
-  uint32_t param0{0u};  /**< snap word_count / slot capacity / mpmc elem_size */
+  uint32_t param0{0u};  /**< slot capacity / mpmc elem_size */
   uint32_t param1{0u};  /**< snap stride / slot granule / mpmc frame_align */
-  uint32_t param2{0u};  /**< obj overflow payload offset / mpmc payload_off */
-  size_t aux_size{0u};  /**< slot external bytes / mpmc capacity_bytes */
+  uint32_t param2{0u};  /**< snap overflow payload offset / mpmc payload_off */
+  size_t aux_size{0u};  /**< snap overflow table offset / slot/mpmc aux bytes */
 };
 
 struct NotifyRuntimeOps {
@@ -154,9 +153,7 @@ struct EngineAccess {
   // LoanBase helpers & kinds
   static constexpr uint8_t kLoanNone = LoanBase::kNone;
   static constexpr uint8_t kLoanSnapU32 = LoanBase::kSnapU32;
-  static constexpr uint8_t kLoanSnapPodDirect = LoanBase::kSnapPodDirect;
-  static constexpr uint8_t kLoanSnapPodStaged = LoanBase::kSnapPodStaged;
-  static constexpr uint8_t kLoanSnapObj = LoanBase::kSnapObj;
+  static constexpr uint8_t kLoanSnap = LoanBase::kSnap;
   static constexpr uint8_t kLoanSlotFixed = LoanBase::kSlotFixed;
   static constexpr uint8_t kLoanSlotVar = LoanBase::kSlotVar;
   static constexpr uint8_t kLoanMpmcFixed = LoanBase::kMpmcFixed;
@@ -174,7 +171,6 @@ struct EngineAccess {
     return l.reserved_fb_;
   }
   static uint32_t &LoanSlotIdx(LoanBase &l) noexcept { return l.slot_idx_; }
-  static uint32_t &LoanSlotVer(LoanBase &l) noexcept { return l.slot_ver_; }
   static umx_err &LoanErr(LoanBase &l) noexcept { return l.err_; }
   static uint8_t &LoanKind(LoanBase &l) noexcept { return l.kind_; }
   static bool &LoanUsesSbo(LoanBase &l) noexcept { return l.uses_sbo_; }
@@ -241,8 +237,6 @@ inline bool IsPow2In(uint32_t v, uint32_t lo, uint32_t hi) noexcept {
 
 // Shared runtime primitives implemented in node.cc
 pal::Mutex &RegistryMutex() noexcept;
-void GetDispatcherConfig(DispatcherOptions *out_opts,
-                         DispatcherMode *out_mode) noexcept;
 void RetainBacking(ChannelBacking *b) noexcept;
 void ReleaseBacking(ChannelBacking *b) noexcept;
 void RegisterEngineOps(const struct umx_engine_ops_s *ops) noexcept;

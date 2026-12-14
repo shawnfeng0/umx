@@ -2,7 +2,7 @@
 
 #if defined(__linux__)
 
-#include <umx/event_loop.h>
+#include <umx_loop/event_loop.h>
 #include <umx/node.h>
 #include <umx/waker.h>
 #include <umx/waker_posix.h>
@@ -96,19 +96,17 @@ bool PollEventfdRetryEintr(int efd, int timeout_ms) noexcept {
 }
 
 TEST(NotifyIsrTest, SigalrmPublishWakesRecvEventLoopAndEventfd) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
+  {
 
   const umx::TopicConfig bcfg{16u};
   const umx::TopicConfig scfg{8u, UMX_BACKPRESSURE};
 
-  auto pub_bcast = node.Advertise<IsrPod>("/isr/sigalrm/bcast", bcfg);
-  auto sub_bcast = node.Subscribe<IsrPod>("/isr/sigalrm/bcast", bcfg);
-  auto pub_loop = node.Advertise<IsrPod>("/isr/sigalrm/loop", bcfg);
-  auto sub_loop = node.Subscribe<IsrPod>("/isr/sigalrm/loop", bcfg);
-  auto pub_stream = node.Advertise<IsrPod>("/isr/sigalrm/stream", scfg);
-  auto sub_stream = node.Subscribe<IsrPod>(
+  auto pub_bcast = umx::Advertise<IsrPod>("/isr/sigalrm/bcast", bcfg);
+  auto sub_bcast = umx::Subscribe<IsrPod>("/isr/sigalrm/bcast", bcfg);
+  auto pub_loop = umx::Advertise<IsrPod>("/isr/sigalrm/loop", bcfg);
+  auto sub_loop = umx::Subscribe<IsrPod>("/isr/sigalrm/loop", bcfg);
+  auto pub_stream = umx::Advertise<IsrPod>("/isr/sigalrm/stream", scfg);
+  auto sub_stream = umx::Subscribe<IsrPod>(
       "/isr/sigalrm/stream", scfg,
       umx::SubscribeOptions{false, umx::History::kLatest});
   ASSERT_TRUE(pub_bcast.valid() && sub_bcast.valid());
@@ -198,20 +196,20 @@ TEST(NotifyIsrTest, SigalrmPublishWakesRecvEventLoopAndEventfd) {
 
   efd_reg.Unregister();
   ::close(efd);
+  }
+  umx::Shutdown();
 }
 
 TEST(NotifyIsrTest, Sigusr1BurstFromThreadPreemptingReceiver) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
+  {
 
   const umx::TopicConfig bcfg{32u};
   const umx::TopicConfig scfg{4u, UMX_BACKPRESSURE};
 
-  auto pub_bcast = node.Advertise<IsrPod>("/isr/sigusr1/bcast", bcfg);
-  auto sub_bcast = node.Subscribe<IsrPod>("/isr/sigusr1/bcast", bcfg);
-  auto pub_stream = node.Advertise<IsrPod>("/isr/sigusr1/stream", scfg);
-  auto sub_stream = node.Subscribe<IsrPod>(
+  auto pub_bcast = umx::Advertise<IsrPod>("/isr/sigusr1/bcast", bcfg);
+  auto sub_bcast = umx::Subscribe<IsrPod>("/isr/sigusr1/bcast", bcfg);
+  auto pub_stream = umx::Advertise<IsrPod>("/isr/sigusr1/stream", scfg);
+  auto sub_stream = umx::Subscribe<IsrPod>(
       "/isr/sigusr1/stream", scfg,
       umx::SubscribeOptions{false, umx::History::kLatest});
   ASSERT_TRUE(pub_bcast.valid() && sub_bcast.valid());
@@ -285,6 +283,8 @@ TEST(NotifyIsrTest, Sigusr1BurstFromThreadPreemptingReceiver) {
 
   efd_reg.Unregister();
   ::close(efd);
+  }
+  umx::Shutdown();
 }
 
 }  // namespace

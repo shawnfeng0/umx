@@ -53,15 +53,12 @@ void PrintRow(const char *label, const Percentiles &s, const char *budget) {
 
 void BenchIntraProcess(const char *label, const char *path,
                        const umx::TopicConfig &cfg) {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-
   const umx::Topic<SmallPod> kTopic(path, cfg);
 
-  auto pub = node.Advertise(kTopic);
+  auto pub = umx::Advertise(kTopic);
   umx::SubscribeOptions sopts{};
   sopts.history = umx::History::kNone;
-  auto sub = node.Subscribe(kTopic, sopts);
+  auto sub = umx::Subscribe(kTopic, sopts);
 
   constexpr int kWarmup = 5000;
   constexpr int kIters = 100000;

@@ -22,22 +22,18 @@
 #include <thread>
 
 int main() {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  if (!node) return 1;
-
   constexpr uint32_t kPcmBytes = 640u;  // 20ms @ 16kHz 16-bit mono
   constexpr uint32_t kFrames = 60u;
 
   umx::BytesTopicConfig cfg{128u * 1024u, UMX_BACKPRESSURE};
 
   umx::BytesTopic mic("/example/audio/mic", cfg);
-  auto pub = node.Advertise(mic);
-  auto sub_denoise = node.Subscribe(mic);
-  auto sub_record = node.Subscribe(mic);
-  auto sub_translate = node.Subscribe(mic);
-  auto sub_call = node.Subscribe(mic);
-  auto sub_debug = node.Subscribe(mic);
+  auto pub = umx::Advertise(mic);
+  auto sub_denoise = umx::Subscribe(mic);
+  auto sub_record = umx::Subscribe(mic);
+  auto sub_translate = umx::Subscribe(mic);
+  auto sub_call = umx::Subscribe(mic);
+  auto sub_debug = umx::Subscribe(mic);
   if (!pub || !sub_denoise || !sub_record || !sub_translate || !sub_call ||
       !sub_debug) {
     return 1;
@@ -90,7 +86,7 @@ int main() {
           v.Release();
           std::this_thread::sleep_for(std::chrono::milliseconds(15));
           sub_debug.Close();
-          sub_debug = node.Subscribe(mic);
+          sub_debug = umx::Subscribe(mic);
           stalled_once = true;
         }
       } else {

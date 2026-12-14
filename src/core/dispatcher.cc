@@ -27,7 +27,6 @@ std::atomic<uint32_t> g_disp_start_fail_count{0u};
 
 struct DefaultHubStorage {
   std::atomic<uint32_t> init_state{0u};  // 0=uninit, 1=initing, 2=ready, 3=destroyed
-  std::atomic<bool> configured{false};
   alignas(NotifyHub) uint8_t raw[sizeof(NotifyHub)];
 };
 
@@ -145,32 +144,10 @@ NotifyHub *DefaultNotifyHub() noexcept {
   }
 }
 
-NotifyHub *EnsureDefaultNotifyHub() noexcept {
-  NotifyHub *h = DefaultNotifyHubIfReady();
-  if (UMX_LIKELY(h != nullptr &&
-                 g_default_hub.configured.load(std::memory_order_acquire))) {
-    return h;
-  }
-  pal::LockGuard<pal::Mutex> lk(RegistryMutex());
-  h = DefaultNotifyHub();
-  if (!h) {
-    return nullptr;
-  }
-  if (!g_default_hub.configured.load(std::memory_order_acquire)) {
-    DispatcherOptions opts{};
-    DispatcherMode mode = DispatcherMode::kLazy;
-    GetDispatcherConfig(&opts, &mode);
-    (void)h->Configure(opts, mode, 0u);
-    g_default_hub.configured.store(true, std::memory_order_release);
-  }
-  return h;
-}
-
 void ResetDefaultNotifyHub() noexcept {
   NotifyHub *h = DefaultNotifyHubIfReady();
   if (h) {
     h->ResetForReuse();
-    g_default_hub.configured.store(false, std::memory_order_release);
   }
 }
 
@@ -185,23 +162,6 @@ NotifyHub::NotifyHub() noexcept {
 }
 
 NotifyHub::~NotifyHub() noexcept { Shutdown(); }
-
-umx_err NotifyHub::Configure(const DispatcherOptions &opts, DispatcherMode mode,
-                             uint32_t event_ring_cap) noexcept {
-  if (mode != DispatcherMode::kLazy &&
-      mode != DispatcherMode::kExplicitOnly &&
-      mode != DispatcherMode::kExternal) {
-    return UMX_ERR_INVALID;
-  }
-  default_opts_ = opts;
-  mode_ = mode;
-  if (event_ring_cap > 0u) {
-    if (!event_ring_.Init(event_ring_cap)) {
-      return UMX_ERR_NO_MEM;
-    }
-  }
-  return UMX_OK;
-}
 
 NotifyHub::TopicNotifySlot *NotifyHub::GetSlot(
     uint32_t topic_id) const noexcept {
@@ -581,15 +541,6 @@ void NotifyHub::HandleStartFailureLocked() noexcept {
 
 umx_err NotifyHub::StartDispatcher(const DispatcherOptions *override_opts,
                                    bool wait_if_starting) noexcept {
-  const bool is_explicit = (override_opts != nullptr);
-  if (mode_ == DispatcherMode::kExternal) {
-    return is_explicit ? UMX_ERR_UNSUPPORTED : UMX_OK;
-  }
-  if (!is_explicit && mode_ == DispatcherMode::kExplicitOnly &&
-      state_.load(std::memory_order_acquire) != kRunning) {
-    return UMX_ERR_STATE;
-  }
-
   for (;;) {
     const uint32_t st = state_.load(std::memory_order_acquire);
     if (st == kRunning) {
@@ -609,8 +560,8 @@ umx_err NotifyHub::StartDispatcher(const DispatcherOptions *override_opts,
           disp_entered_ = false;
         }
 
-        const DispatcherOptions &use_opts =
-            override_opts ? *override_opts : default_opts_;
+        const DispatcherOptions use_opts =
+            override_opts ? *override_opts : DispatcherOptions{};
         pal::ThreadOptions topts{};
         topts.stack_bytes = (use_opts.stack_bytes > 0u)
                                 ? use_opts.stack_bytes
@@ -739,7 +690,7 @@ void NotifyHub::ResetForReuse() noexcept {
     inline_slots_[i].direct_target = nullptr;
   }
 #endif
-  (void)event_ring_.Init(MpscEventRing::kDefaultCapacity);
+  event_ring_.Reset();
   pending_add_head_ = nullptr;
   pending_add_tail_ = nullptr;
   pending_remove_head_ = nullptr;
@@ -748,33 +699,11 @@ void NotifyHub::ResetForReuse() noexcept {
   state_.store(kNone, std::memory_order_release);
   stop_requested_.store(0u, std::memory_order_release);
   StoreDispTid(0u);
-  external_draining_.store(0u, std::memory_order_release);
   rescan_all_count_.store(0u, std::memory_order_release);
   dispatched_events_.store(0u, std::memory_order_release);
   spawning_ = false;
   disp_entered_ = false;
   shutdown_done_ = false;
-  mode_ = DispatcherMode::kLazy;
-  default_opts_ = DispatcherOptions{};
-}
-
-umx_err NotifyHub::DrainExternal() noexcept {
-  if (mode_ != DispatcherMode::kExternal) {
-    return UMX_ERR_STATE;
-  }
-  uint32_t expected = 0u;
-  if (!external_draining_.compare_exchange_strong(expected, 1u,
-                                                  std::memory_order_acq_rel,
-                                                  std::memory_order_acquire)) {
-    return UMX_ERR_BUSY;
-  }
-  StoreDispTid(pal::CurrentThreadId());
-
-  DrainOnce();
-
-  StoreDispTid(0u);
-  external_draining_.store(0u, std::memory_order_release);
-  return UMX_OK;
 }
 
 umx_err NotifyHub::RegisterWatcher(ChannelHotHeader *hot, WatcherNode *node,
@@ -846,9 +775,6 @@ umx_err NotifyHub::RegisterWatcher(ChannelHotHeader *hot, WatcherNode *node,
     if (st == kStopped) {
       return UMX_ERR_CANCELED;
     }
-    if (mode_ == DispatcherMode::kExplicitOnly && st != kRunning) {
-      return UMX_ERR_STATE;
-    }
 
     slot->ref_watchers.fetch_add(1u, std::memory_order_seq_cst);
     hot->notify_flags.fetch_or(ChannelHotHeader::kFlagHasWatchers,
@@ -865,7 +791,8 @@ umx_err NotifyHub::RegisterWatcher(ChannelHotHeader *hot, WatcherNode *node,
     PushPendingAddLocked(node);
   }
 
-  const umx_err drc = StartDispatcher(nullptr, /*wait_if_starting=*/false);
+  const umx_err drc =
+      StartDispatcher(nullptr, /*wait_if_starting=*/!IsOnDispatcherThread());
   if (drc != UMX_OK) {
     UnregisterWatcher(node);
     return drc;
@@ -931,7 +858,7 @@ void NotifyHub::UnregisterWatcher(WatcherNode *node) noexcept {
       UnlinkAndReleaseRef(slot, node);
     } else {
       const uint32_t st = state_.load(std::memory_order_acquire);
-      if (st == kNone || st == kStopped || mode_ == DispatcherMode::kExternal) {
+      if (st == kNone || st == kStopped) {
         UnlinkAndReleaseRef(slot, node);
       } else {
         rem.next = nullptr;
@@ -1211,7 +1138,7 @@ umx_err WakerRegistration::RegisterBase(const detail::SubscriberBase &sub,
   }
   detail::ChannelBacking *b = detail::EngineAccess::SubBacking(sub);
   if (!b) return UMX_ERR_INVALID;
-  detail::NotifyHub *hub = detail::EnsureDefaultNotifyHub();
+  detail::NotifyHub *hub = detail::DefaultNotifyHub();
   if (!hub) return UMX_ERR_INVALID;
   detail::ChannelHotHeader *hot = &b->hot;
   detail::RetainBacking(b);
@@ -1245,36 +1172,25 @@ bool WakerRegistration::active() const noexcept {
       ->is_registered();
 }
 
-umx_err Node::StartDispatcher(const DispatcherOptions &opts) noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  detail::NotifyHub *hub = detail::EnsureDefaultNotifyHub();
+umx_err StartDispatcher(const DispatcherOptions &opts) noexcept {
+  detail::NotifyHub *hub = detail::DefaultNotifyHub();
   if (!hub) return UMX_ERR_NO_MEM;
   return hub->StartDispatcher(&opts, /*wait_if_starting=*/true);
 }
 
-void Node::StopDispatcher() noexcept {
-  if (!valid()) return;
+void StopDispatcher() noexcept {
   detail::NotifyHub *hub = detail::DefaultNotifyHubIfReady();
   if (hub) {
     hub->StopDispatcher();
   }
 }
 
-umx_err Node::DrainDispatcher() noexcept {
-  if (!valid()) return err_ != UMX_OK ? err_ : UMX_ERR_INVALID;
-  detail::NotifyHub *hub = detail::EnsureDefaultNotifyHub();
-  if (!hub) return UMX_ERR_NO_MEM;
-  return hub->DrainExternal();
-}
-
-bool Node::dispatcher_running() const noexcept {
-  if (!valid()) return false;
+bool DispatcherRunning() noexcept {
   detail::NotifyHub *hub = detail::DefaultNotifyHubIfReady();
   return hub ? hub->running() : false;
 }
 
-NotifyStats Node::notify_stats() const noexcept {
-  if (!valid()) return NotifyStats{};
+NotifyStats GetNotifyStats() noexcept {
   detail::NotifyHub *hub = detail::DefaultNotifyHubIfReady();
   return hub ? hub->stats() : NotifyStats{};
 }

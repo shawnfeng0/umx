@@ -16,10 +16,6 @@
 
 namespace umx {
 
-// Forward declaration of pluggable Codec<T> trait (defined in <umx/topic.h>).
-template <typename T, typename Enable = void>
-struct Codec;
-
 namespace detail {
 
 template <typename...>
@@ -30,16 +26,6 @@ struct TraitsVoid {
 template <typename T>
 using RemoveCvRefT = typename std::remove_cv<
     typename std::remove_reference<T>::type>::type;
-
-/// True if `Codec<T>` has been specialized with `Encode`/`Decode`.
-template <typename T, typename = void>
-struct HasCodec : std::false_type {};
-
-template <typename T>
-struct HasCodec<
-    T, typename TraitsVoid<decltype(&Codec<RemoveCvRefT<T>>::Encode),
-                           decltype(&Codec<RemoveCvRefT<T>>::Decode)>::type>
-    : std::true_type {};
 
 }  // namespace detail
 
@@ -72,20 +58,9 @@ struct IsWireSafePod {
   static constexpr bool value = Eval();
 };
 
-/// Customization point true iff `T` is a wire-safe POD or has a `Codec<T>`.
-template <typename T, typename Enable = void>
-struct IsSerializable {
-  using U = detail::RemoveCvRefT<T>;
-  static constexpr bool value =
-      IsWireSafePod<U>::value || detail::HasCodec<U>::value;
-};
-
 #if __cplusplus >= 201703L
 template <typename T>
 inline constexpr bool kIsWireSafePod = IsWireSafePod<T>::value;
-
-template <typename T>
-inline constexpr bool kIsSerializable = IsSerializable<T>::value;
 #endif
 
 namespace detail {

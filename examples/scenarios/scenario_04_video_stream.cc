@@ -16,10 +16,6 @@
 #include <cstring>
 
 int main() {
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  if (!node) return 1;
-
   struct NalHeader {
     uint32_t frame_id;
     uint8_t is_keyframe;
@@ -29,9 +25,9 @@ int main() {
   umx::BytesTopicConfig cfg{64u * 1024u, UMX_BACKPRESSURE};
 
   umx::BytesTopic stream("/example/video/h264", cfg);
-  auto pub = node.Advertise(stream);
-  auto sub_rec = node.Subscribe(stream);
-  auto sub_live = node.Subscribe(stream);
+  auto pub = umx::Advertise(stream);
+  auto sub_rec = umx::Subscribe(stream);
+  auto sub_live = umx::Subscribe(stream);
   if (!pub || !sub_rec || !sub_live) return 1;
 
   auto publish_nal = [&](uint32_t frame_id, uint32_t len, uint8_t keyframe,
@@ -53,7 +49,7 @@ int main() {
   }
 
   // Late joiner attaches mid-GOP
-  auto sub_late = node.Subscribe(stream);
+  auto sub_late = umx::Subscribe(stream);
   if (!sub_late) return 3;
 
   // Verify rec & live receive identical zero-copy pointers

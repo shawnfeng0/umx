@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <umx/event_loop.h>
+#include <umx_loop/event_loop.h>
 #include <umx/node.h>
 #include <umx/topic.h>
 #include <umx/umx_c.h>
@@ -15,12 +15,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-namespace umx {
-namespace detail {
-void ResetDefaultNodeForTest() noexcept;
-}  // namespace detail
-}  // namespace umx
 
 namespace {
 
@@ -87,23 +81,18 @@ UMX_DEFINE_BYTES_TOPIC(ut_bytes_lossless, 2048, UMX_LOSSLESS);
 
 namespace {
 
-TEST(UnifiedTopicTest, MacroDefinitionsAndLazyInitPerNodeWithZeroWakeup) {
-  // Confirm zero eager invocation before any Node touches UMX_ID(ut_init_counter).
+TEST(UnifiedTopicTest, MacroDefinitionsAndLazyInitWithZeroWakeup) {
+  {
+  // Confirm zero eager invocation before any caller touches UMX_ID(ut_init_counter).
   const uint32_t base_calls = g_ut_init_calls.load(std::memory_order_acquire);
 
-  umx::NodeOptions opt_a{};
-  umx::NodeOptions opt_b{};
-  umx::Node node_a(opt_a);
-  umx::Node node_b(opt_b);
-  ASSERT_TRUE(node_a.valid() && node_b.valid());
-
-  // Lazy per-Node UMX_INIT invocation count & domain isolation
+  // Lazy process-global UMX_INIT invocation count
   ASSERT_EQ(g_ut_init_calls.load(std::memory_order_acquire), base_calls);
 
   // Attaching EventLoop::OnData / waker with History::kNone sees 0 spurious UMX_INIT events.
   {
     const umx::SubscribeOptions none_opts{false, umx::History::kNone};
-    auto sub_c = node_a.Subscribe(UMX_ID(ut_init_counter), none_opts);
+    auto sub_c = umx::Subscribe(UMX_ID(ut_init_counter), none_opts);
     ASSERT_TRUE(sub_c.valid());
     ASSERT_FALSE(sub_c.HasData());
     ASSERT_EQ(g_ut_init_calls.load(std::memory_order_acquire), base_calls + 1u);
@@ -137,22 +126,22 @@ TEST(UnifiedTopicTest, MacroDefinitionsAndLazyInitPerNodeWithZeroWakeup) {
   }
 
   uint32_t cnt_val = 0u;
-  ASSERT_EQ(node_a.Get(UMX_ID(ut_init_counter), &cnt_val), UMX_OK);
+  ASSERT_EQ(umx::Get(UMX_ID(ut_init_counter), &cnt_val), UMX_OK);
   ASSERT_EQ(cnt_val, base_calls + 100u);
   ASSERT_EQ(g_ut_init_calls.load(std::memory_order_acquire), base_calls + 1u);
 
   uint32_t cnt_val_b = 0u;
-  ASSERT_EQ(node_b.Get(UMX_ID(ut_init_counter), &cnt_val_b), UMX_OK);
+  ASSERT_EQ(umx::Get(UMX_ID(ut_init_counter), &cnt_val_b), UMX_OK);
   ASSERT_EQ(cnt_val_b, base_calls + 100u);
   ASSERT_EQ(g_ut_init_calls.load(std::memory_order_acquire), base_calls + 1u);
 
   // 3-arg UMX_DEFINE_TOPIC (no UMX_INIT) returns EMPTY before publish
   uint32_t empty_snap = 0u;
-  ASSERT_EQ(node_a.Get(UMX_ID(ut_snap_u32), &empty_snap), UMX_ERR_EMPTY);
+  ASSERT_EQ(umx::Get(UMX_ID(ut_snap_u32), &empty_snap), UMX_ERR_EMPTY);
 
   // 4-arg constant UMX_INIT & free-function DefaultNode umx::Get overload
   uint32_t init_u32 = 0u;
-  ASSERT_EQ(node_a.Get(UMX_ID(ut_u32_init_const), &init_u32), UMX_OK);
+  ASSERT_EQ(umx::Get(UMX_ID(ut_u32_init_const), &init_u32), UMX_OK);
   ASSERT_EQ(init_u32, 42u);
 
   UtPod def_pod{};
@@ -163,33 +152,33 @@ TEST(UnifiedTopicTest, MacroDefinitionsAndLazyInitPerNodeWithZeroWakeup) {
 
   // Value-returning lambda (4-arg) & pointer-mutating lambda (5-arg + UMX_BACKPRESSURE)
   UtPod lam_pod{};
-  ASSERT_EQ(node_a.Get(UMX_ID(ut_pod_init_val_lambda), &lam_pod), UMX_OK);
+  ASSERT_EQ(umx::Get(UMX_ID(ut_pod_init_val_lambda), &lam_pod), UMX_OK);
   ASSERT_EQ(lam_pod.seq, 11u);
   ASSERT_FLOAT_EQ(lam_pod.x, -2.0f);
 
   UtPod ptr_pod{};
-  ASSERT_EQ(node_a.Get(UMX_ID(ut_pod_init_ptr_lambda), &ptr_pod), UMX_OK);
+  ASSERT_EQ(umx::Get(UMX_ID(ut_pod_init_ptr_lambda), &ptr_pod), UMX_OK);
   ASSERT_EQ(ptr_pod.seq, 99u);
   ASSERT_FLOAT_EQ(ptr_pod.x, 4.0f);
   ASSERT_FLOAT_EQ(ptr_pod.y, -5.0f);
 
   // Bytes macro defaults to 8 B alignment & 3-arg flags work properly
   {
-    auto bp2 = node_a.Advertise(UMX_ID(ut_bytes_def));
-    auto bs2 = node_a.Subscribe(UMX_ID(ut_bytes_def));
+    auto bp2 = umx::Advertise(UMX_ID(ut_bytes_def));
+    auto bs2 = umx::Subscribe(UMX_ID(ut_bytes_def));
     ASSERT_TRUE(bp2.valid() && bs2.valid());
     ASSERT_EQ(bp2.Info().payload_align, 8u);
     ASSERT_EQ(bp2.Info().flags, 0u);
 
-    auto bp3 = node_a.Advertise(UMX_ID(ut_bytes_bp));
-    auto bs3 = node_a.Subscribe(
+    auto bp3 = umx::Advertise(UMX_ID(ut_bytes_bp));
+    auto bs3 = umx::Subscribe(
         UMX_ID(ut_bytes_bp), umx::SubscribeOptions{true, umx::History::kDefault});
     ASSERT_TRUE(bp3.valid() && bs3.valid());
     ASSERT_TRUE(bs3.has_backpressure());
     ASSERT_EQ(bp3.Info().flags, UMX_BACKPRESSURE);
 
-    auto bpl = node_a.Advertise(UMX_ID(ut_bytes_lossless));
-    auto bsl = node_a.Subscribe(UMX_ID(ut_bytes_lossless));
+    auto bpl = umx::Advertise(UMX_ID(ut_bytes_lossless));
+    auto bsl = umx::Subscribe(UMX_ID(ut_bytes_lossless));
     ASSERT_TRUE(bpl.valid() && bsl.valid());
     ASSERT_TRUE(bsl.has_backpressure());
     ASSERT_EQ(bpl.Info().flags, UMX_LOSSLESS);
@@ -198,8 +187,8 @@ TEST(UnifiedTopicTest, MacroDefinitionsAndLazyInitPerNodeWithZeroWakeup) {
   // BytesTopicConfig custom 32 B alignment
   {
     const umx::BytesTopicConfig c32{2048u, UMX_BACKPRESSURE, 32u};
-    auto pub32 = node_a.Advertise("/ut/bytes_align32", c32);
-    auto sub32 = node_a.Subscribe("/ut/bytes_align32", c32);
+    auto pub32 = umx::Advertise("/ut/bytes_align32", c32);
+    auto sub32 = umx::Subscribe("/ut/bytes_align32", c32);
     ASSERT_TRUE(pub32.valid() && sub32.valid());
     ASSERT_EQ(pub32.Info().payload_align, 32u);
     const char txt[] = "aligned32";
@@ -209,24 +198,23 @@ TEST(UnifiedTopicTest, MacroDefinitionsAndLazyInitPerNodeWithZeroWakeup) {
     ASSERT_EQ(reinterpret_cast<uintptr_t>(bv.data()) % 32u, 0u);
     ASSERT_EQ(std::memcmp(bv.data(), txt, sizeof(txt)), 0);
   }
-  umx::detail::ResetDefaultNodeForTest();
+  }
+  umx::Shutdown();
 }
 
 TEST(UnifiedTopicTest, SnapU32AndSnapPodConcurrencyAndBusyLoans) {
-  umx::NodeOptions opt{};
-  umx::Node node(opt);
-  ASSERT_TRUE(node.valid());
+  {
 
   // 1) SnapU32 (uint32_t, depth=1, flags=0)
   {
-    auto pub = node.Advertise(UMX_ID(ut_snap_u32));
-    auto sub = node.Subscribe(UMX_ID(ut_snap_u32));
+    auto pub = umx::Advertise(UMX_ID(ut_snap_u32));
+    auto sub = umx::Subscribe(UMX_ID(ut_snap_u32));
     ASSERT_TRUE(pub.valid() && sub.valid());
 
     uint32_t out = 0u;
-    ASSERT_EQ(node.Get(UMX_ID(ut_snap_u32), &out), UMX_ERR_EMPTY);
+    ASSERT_EQ(umx::Get(UMX_ID(ut_snap_u32), &out), UMX_ERR_EMPTY);
     ASSERT_EQ(pub.Publish(111u), UMX_OK);
-    ASSERT_EQ(node.Get(UMX_ID(ut_snap_u32), &out), UMX_OK);
+    ASSERT_EQ(umx::Get(UMX_ID(ut_snap_u32), &out), UMX_OK);
     ASSERT_EQ(out, 111u);
 
     {
@@ -246,7 +234,7 @@ TEST(UnifiedTopicTest, SnapU32AndSnapPodConcurrencyAndBusyLoans) {
     std::atomic<uint32_t> bad{0u};
 
     auto writer_fn = [&](uint32_t tag) {
-      auto wp = node.Advertise(UMX_ID(ut_snap_u32));
+      auto wp = umx::Advertise(UMX_ID(ut_snap_u32));
       ASSERT_TRUE(wp.valid());
       while (!start.load(std::memory_order_acquire)) umx::pal::ThreadYield();
       for (uint32_t i = 1u; i <= kIters; ++i) {
@@ -255,7 +243,7 @@ TEST(UnifiedTopicTest, SnapU32AndSnapPodConcurrencyAndBusyLoans) {
       }
     };
     auto reader_fn = [&]() {
-      auto rs = node.Subscribe(
+      auto rs = umx::Subscribe(
           UMX_ID(ut_snap_u32),
           umx::SubscribeOptions{false, umx::History::kNone});
       ASSERT_TRUE(rs.valid());
@@ -284,43 +272,37 @@ TEST(UnifiedTopicTest, SnapU32AndSnapPodConcurrencyAndBusyLoans) {
     r1.join();
     r2.join();
     ASSERT_EQ(bad.load(std::memory_order_acquire), 0u);
-    ASSERT_EQ(node.Get(UMX_ID(ut_snap_u32), &out), UMX_OK);
+    ASSERT_EQ(umx::Get(UMX_ID(ut_snap_u32), &out), UMX_OK);
     ASSERT_EQ(out & 0x00FFFFFFu, kIters);
   }
 
   // 2) SnapPod (multi-word POD, depth=1, flags=0): concurrent Loan UMX_ERR_BUSY + tear-free MT
   {
     const umx::Topic<UtMultiWordPod> kSnapPod("/ut/snap_pod", umx::TopicConfig{1u});
-    auto pub = node.Advertise(kSnapPod);
-    auto sub = node.Subscribe(kSnapPod);
+    auto pub = umx::Advertise(kSnapPod);
+    auto sub = umx::Subscribe(kSnapPod);
     ASSERT_TRUE(pub.valid() && sub.valid());
 
-    // Initial publish fills slot 0 -> active; 3 free slots remain in 4-slot desktop SnapPod!
+    // Dynamic host SnapChannel overflows beyond 4 inline slots cleanly.
     ASSERT_EQ(pub.Publish(UtMultiWordPod{1u, 2u, 3u, 1u ^ 0xA5A5A5A5u}), UMX_OK);
     UtMultiWordPod out{};
-    ASSERT_EQ(node.Get(kSnapPod, &out), UMX_OK);
+    ASSERT_EQ(umx::Get(kSnapPod, &out), UMX_OK);
     ASSERT_EQ(out.a, 1u);
 
     auto loan1 = pub.Loan();
     auto loan2 = pub.Loan();
     auto loan3 = pub.Loan();
-    ASSERT_TRUE(loan1.valid() && loan2.valid() && loan3.valid());
-
-    // All 4 slots occupied (1 active + 3 concurrent Loans) -> 4th Loan returns UMX_ERR_BUSY!
-    auto loan_busy = pub.Loan();
-    ASSERT_FALSE(loan_busy.valid());
-    ASSERT_EQ(loan_busy.error(), UMX_ERR_BUSY);
+    auto loan4_overflow = pub.Loan();
+    ASSERT_TRUE(loan1.valid() && loan2.valid() && loan3.valid() &&
+                loan4_overflow.valid());
 
     *loan1 = UtMultiWordPod{7u, 14u, 21u, 7u ^ 0xA5A5A5A5u};
     ASSERT_EQ(loan1.Send(), UMX_OK);
     loan2.Discard();
     loan3.Discard();
+    loan4_overflow.Discard();
 
-    auto loan4 = pub.Loan();
-    ASSERT_TRUE(loan4.valid());
-    loan4.Discard();
-
-    ASSERT_EQ(node.Get(kSnapPod, &out), UMX_OK);
+    ASSERT_EQ(umx::Get(kSnapPod, &out), UMX_OK);
     ASSERT_EQ(out.a, 7u);
     ASSERT_EQ(out.b, 14u);
     ASSERT_EQ(out.c, 21u);
@@ -332,7 +314,7 @@ TEST(UnifiedTopicTest, SnapU32AndSnapPodConcurrencyAndBusyLoans) {
     std::atomic<uint32_t> torn{0u};
 
     auto pod_writer = [&](uint32_t base) {
-      auto wp = node.Advertise(kSnapPod);
+      auto wp = umx::Advertise(kSnapPod);
       ASSERT_TRUE(wp.valid());
       while (!start.load(std::memory_order_acquire)) umx::pal::ThreadYield();
       for (uint32_t i = 1u; i <= kPodIters; ++i) {
@@ -346,7 +328,7 @@ TEST(UnifiedTopicTest, SnapU32AndSnapPodConcurrencyAndBusyLoans) {
       }
     };
     auto pod_reader = [&]() {
-      auto rs = node.Subscribe(kSnapPod);
+      auto rs = umx::Subscribe(kSnapPod);
       ASSERT_TRUE(rs.valid());
       while (!start.load(std::memory_order_acquire)) umx::pal::ThreadYield();
       UtMultiWordPod got{};
@@ -373,24 +355,49 @@ TEST(UnifiedTopicTest, SnapU32AndSnapPodConcurrencyAndBusyLoans) {
     pr2.join();
     ASSERT_EQ(torn.load(std::memory_order_acquire), 0u);
   }
+
+  // 2b) Static RegisterStatic SnapPod: inline slot exhaustion returns UMX_ERR_BUSY!
+  {
+    alignas(64) static uint8_t s_pod_buf[512];
+    const umx::Topic<UtMultiWordPod> kStaticSnapPod("/ut/static_snap_pod",
+                                                    umx::TopicConfig{1u});
+    const size_t req = umx::RequiredStaticBytes(kStaticSnapPod);
+    ASSERT_GT(req, 0u);
+    ASSERT_LE(req, sizeof(s_pod_buf));
+    ASSERT_EQ(umx::RegisterStatic(kStaticSnapPod, s_pod_buf, sizeof(s_pod_buf)),
+              UMX_OK);
+
+    auto spub = umx::Advertise(kStaticSnapPod);
+    ASSERT_TRUE(spub.valid());
+    ASSERT_EQ(spub.Publish(UtMultiWordPod{1u, 2u, 3u, 4u}), UMX_OK);
+
+    auto l1 = spub.Loan();
+    auto l2 = spub.Loan();
+    auto l3 = spub.Loan();
+    ASSERT_TRUE(l1.valid() && l2.valid() && l3.valid());
+    auto l_busy = spub.Loan();
+    ASSERT_FALSE(l_busy.valid());
+    ASSERT_EQ(l_busy.error(), UMX_ERR_BUSY);
+    l1.Discard();
+    l2.Discard();
+    l3.Discard();
+  }
+  }
+  umx::Shutdown();
 }
 
 TEST(UnifiedTopicTest, SnapObjSharedPtrEagerDropOverflowAndStaticBusy) {
-  umx::NodeOptions opt{};
-
   auto sp1 = std::make_shared<int>(101);
   auto sp2 = std::make_shared<int>(202);
   {
-    umx::Node node(opt);
-    ASSERT_TRUE(node.valid());
 
     // 1) Dynamic SnapObj: Get, eager shared_ptr drop on overwrite, dynamic overflow loans
     const umx::Topic<SharedHolder> kObj("/ut/snap_obj", umx::TopicConfig{1u});
     SharedHolder empty_get{};
-    ASSERT_EQ(node.Get(kObj, &empty_get), UMX_ERR_EMPTY);
+    ASSERT_EQ(umx::Get(kObj, &empty_get), UMX_ERR_EMPTY);
 
-    auto pub = node.Advertise(kObj);
-    auto sub = node.Subscribe(kObj);
+    auto pub = umx::Advertise(kObj);
+    auto sub = umx::Subscribe(kObj);
     ASSERT_TRUE(pub.valid() && sub.valid());
 
     ASSERT_EQ(pub.Publish(SharedHolder{sp1, 1u}), UMX_OK);
@@ -398,7 +405,7 @@ TEST(UnifiedTopicTest, SnapObjSharedPtrEagerDropOverflowAndStaticBusy) {
 
     {
       SharedHolder got{};
-      ASSERT_EQ(node.Get(kObj, &got), UMX_OK);
+      ASSERT_EQ(umx::Get(kObj, &got), UMX_OK);
       ASSERT_EQ(got.seq, 1u);
       ASSERT_EQ(*got.ptr, 101);
       ASSERT_EQ(sp1.use_count(), 3);
@@ -429,7 +436,7 @@ TEST(UnifiedTopicTest, SnapObjSharedPtrEagerDropOverflowAndStaticBusy) {
     std::atomic<uint32_t> bad{0u};
     auto shared_stress = std::make_shared<int>(777);
     std::thread reader([&]() {
-      auto rs = node.Subscribe(kObj);
+      auto rs = umx::Subscribe(kObj);
       ASSERT_TRUE(rs.valid());
       while (!stop.load(std::memory_order_acquire)) {
         SharedHolder h{};
@@ -448,25 +455,24 @@ TEST(UnifiedTopicTest, SnapObjSharedPtrEagerDropOverflowAndStaticBusy) {
     reader.join();
     ASSERT_EQ(bad.load(std::memory_order_acquire), 0u);
   }
-  // Node destroyed -> all internal slot objects destroyed cleanly!
+  umx::Shutdown();
+  // Shutdown released channel backing -> all internal slot objects destroyed cleanly!
   ASSERT_EQ(sp1.use_count(), 1);
   ASSERT_EQ(sp2.use_count(), 1);
 
   // 2) Static RegisterStatic SnapObj: inline slot exhaustion returns UMX_ERR_BUSY (no heap fallback!)
   {
-    umx::Node node(opt);
-    ASSERT_TRUE(node.valid());
 
     alignas(64) static uint8_t s_obj_buf[1024];
     const umx::Topic<SharedHolder> kStaticObj("/ut/static_snap_obj",
                                               umx::TopicConfig{1u});
-    const size_t req = umx::Node::RequiredStaticBytes(kStaticObj);
+    const size_t req = umx::RequiredStaticBytes(kStaticObj);
     ASSERT_GT(req, 0u);
     ASSERT_LE(req, sizeof(s_obj_buf));
-    ASSERT_EQ(node.RegisterStatic(kStaticObj, s_obj_buf, sizeof(s_obj_buf)),
+    ASSERT_EQ(umx::RegisterStatic(kStaticObj, s_obj_buf, sizeof(s_obj_buf)),
               UMX_OK);
 
-    auto spub = node.Advertise(kStaticObj);
+    auto spub = umx::Advertise(kStaticObj);
     ASSERT_TRUE(spub.valid());
 
     // 4 inline slots can be loaned concurrently; 5th loan & Publish must return UMX_ERR_BUSY!
@@ -491,32 +497,31 @@ TEST(UnifiedTopicTest, SnapObjSharedPtrEagerDropOverflowAndStaticBusy) {
     held.clear();
 
     SharedHolder got{};
-    ASSERT_EQ(node.Get(kStaticObj, &got), UMX_OK);
+    ASSERT_EQ(umx::Get(kStaticObj, &got), UMX_OK);
     ASSERT_EQ(got.seq, 99u);
     ASSERT_EQ(*got.ptr, 202);
   }
+  umx::Shutdown();
   ASSERT_EQ(sp1.use_count(), 1);
   ASSERT_EQ(sp2.use_count(), 1);
 }
 
 TEST(UnifiedTopicTest, SlotRingMpmcRingObjRingAndGetMatrix) {
-  umx::NodeOptions opt{};
-  umx::Node node(opt);
-  ASSERT_TRUE(node.valid());
+  {
 
   // 1) SlotRing (depth=4, flags=0, POD & Bytes): FIFO + TryRecvLatest + Get
   {
     const umx::Topic<UtPod> kSlot("/ut/slot_pod", umx::TopicConfig{4u});
-    auto pub = node.Advertise(kSlot);
-    auto sub = node.Subscribe(kSlot);
+    auto pub = umx::Advertise(kSlot);
+    auto sub = umx::Subscribe(kSlot);
     ASSERT_TRUE(pub.valid() && sub.valid());
 
     UtPod g{};
-    ASSERT_EQ(node.Get(kSlot, &g), UMX_ERR_EMPTY);
+    ASSERT_EQ(umx::Get(kSlot, &g), UMX_ERR_EMPTY);
     for (uint32_t i = 1u; i <= 5u; ++i) {
       ASSERT_EQ(pub.Publish(UtPod{i, 1.0f * i, 2.0f * i}), UMX_OK);
     }
-    ASSERT_EQ(node.Get(kSlot, &g), UMX_OK);
+    ASSERT_EQ(umx::Get(kSlot, &g), UMX_OK);
     ASSERT_EQ(g.seq, 5u);
 
     // Depth=4 retained 2,3,4,5; Get did not alter sub's cursor!
@@ -527,8 +532,8 @@ TEST(UnifiedTopicTest, SlotRingMpmcRingObjRingAndGetMatrix) {
 
     const umx::BytesTopic kSlotBytes("/ut/slot_bytes",
                                      umx::BytesTopicConfig{1024u, 0u});
-    auto bpub = node.Advertise(kSlotBytes);
-    auto bsub = node.Subscribe(kSlotBytes);
+    auto bpub = umx::Advertise(kSlotBytes);
+    auto bsub = umx::Subscribe(kSlotBytes);
     ASSERT_TRUE(bpub.valid() && bsub.valid());
     const uint32_t w0 = 0x1111u;
     const uint32_t w1 = 0x2222u;
@@ -545,8 +550,8 @@ TEST(UnifiedTopicTest, SlotRingMpmcRingObjRingAndGetMatrix) {
   {
     const umx::Topic<UtPod> kBp("/ut/mpmc_bp",
                                 umx::TopicConfig{4u, UMX_BACKPRESSURE});
-    auto pub = node.Advertise(kBp);
-    auto s_strict = node.Subscribe(
+    auto pub = umx::Advertise(kBp);
+    auto s_strict = umx::Subscribe(
         kBp, umx::SubscribeOptions{true, umx::History::kAll});
     ASSERT_TRUE(pub.valid() && s_strict.valid());
 
@@ -556,21 +561,21 @@ TEST(UnifiedTopicTest, SlotRingMpmcRingObjRingAndGetMatrix) {
     ASSERT_EQ(pub.Publish(UtPod{5u, 0.0f, 0.0f}), UMX_ERR_FULL);
 
     UtPod g{};
-    ASSERT_EQ(node.Get(kBp, &g), UMX_OK);
+    ASSERT_EQ(umx::Get(kBp, &g), UMX_OK);
     ASSERT_EQ(g.seq, 4u);
     ASSERT_EQ(s_strict.TryRecv(&g), UMX_OK);
     ASSERT_EQ(g.seq, 1u);
 
     const umx::Topic<UtPod> kLossless("/ut/mpmc_lossless",
                                       umx::TopicConfig{4u, UMX_LOSSLESS});
-    auto qpub = node.Advertise(kLossless);
+    auto qpub = umx::Advertise(kLossless);
     ASSERT_TRUE(qpub.valid());
-    ASSERT_EQ(node.Get(kLossless, &g), UMX_ERR_UNSUPPORTED);
+    ASSERT_EQ(umx::Get(kLossless, &g), UMX_ERR_UNSUPPORTED);
     for (uint32_t i = 10u; i < 14u; ++i) {
       ASSERT_EQ(qpub.Publish(UtPod{i, 0.0f, 0.0f}), UMX_OK);
     }
     ASSERT_EQ(qpub.Publish(UtPod{14u, 0.0f, 0.0f}), UMX_ERR_FULL);
-    auto qsub = node.Subscribe(kLossless);
+    auto qsub = umx::Subscribe(kLossless);
     ASSERT_TRUE(qsub.valid());
     ASSERT_EQ(qsub.TryRecv(&g), UMX_OK);
     ASSERT_EQ(g.seq, 10u);
@@ -581,28 +586,28 @@ TEST(UnifiedTopicTest, SlotRingMpmcRingObjRingAndGetMatrix) {
     auto sp = std::make_shared<int>(314);
     const umx::Topic<SharedHolder> kObjBp(
         "/ut/obj_ring_bp", umx::TopicConfig{4u, UMX_BACKPRESSURE});
-    auto opub = node.Advertise(kObjBp);
+    auto opub = umx::Advertise(kObjBp);
     ASSERT_TRUE(opub.valid());
     ASSERT_EQ(opub.Publish(SharedHolder{sp, 77u}), UMX_OK);
     SharedHolder ogot{};
-    ASSERT_EQ(node.Get(kObjBp, &ogot), UMX_OK);
+    ASSERT_EQ(umx::Get(kObjBp, &ogot), UMX_OK);
     ASSERT_EQ(ogot.seq, 77u);
     ASSERT_EQ(*ogot.ptr, 314);
 
     const umx::Topic<SharedHolder> kObjQ("/ut/obj_ring_q",
                                          umx::TopicConfig{4u, UMX_LOSSLESS});
-    auto oqpub = node.Advertise(kObjQ);
+    auto oqpub = umx::Advertise(kObjQ);
     ASSERT_TRUE(oqpub.valid());
-    ASSERT_EQ(node.Get(kObjQ, &ogot), UMX_ERR_UNSUPPORTED);
+    ASSERT_EQ(umx::Get(kObjQ, &ogot), UMX_ERR_UNSUPPORTED);
 
     // Move-only unique_ptr: 2nd concurrent sub returns UMX_ERR_BUSY
     const umx::Topic<std::unique_ptr<int>> kMoveTopic(
         "/ut/obj_move", umx::TopicConfig{4u, UMX_LOSSLESS});
-    auto mpub = node.Advertise(kMoveTopic);
-    auto msub1 = node.Subscribe(kMoveTopic);
+    auto mpub = umx::Advertise(kMoveTopic);
+    auto msub1 = umx::Subscribe(kMoveTopic);
     ASSERT_TRUE(mpub.valid() && msub1.valid());
 
-    auto msub2 = node.Subscribe(kMoveTopic);
+    auto msub2 = umx::Subscribe(kMoveTopic);
     ASSERT_FALSE(msub2.valid());
     ASSERT_EQ(msub2.error(), UMX_ERR_BUSY);
 
@@ -621,14 +626,14 @@ TEST(UnifiedTopicTest, SlotRingMpmcRingObjRingAndGetMatrix) {
     }
 
     msub1.Close();
-    auto msub3 = node.Subscribe(kMoveTopic);
+    auto msub3 = umx::Subscribe(kMoveTopic);
     ASSERT_TRUE(msub3.valid());
 
     // Non-default-constructible Emplace + EventLoop::OnData
     const umx::Topic<NoDefaultObj> kNoDef(
         "/ut/obj_nodefault", umx::TopicConfig{4u, UMX_BACKPRESSURE});
-    auto npub = node.Advertise(kNoDef);
-    auto nsub = node.Subscribe(kNoDef);
+    auto npub = umx::Advertise(kNoDef);
+    auto nsub = umx::Subscribe(kNoDef);
     ASSERT_TRUE(npub.valid() && nsub.valid());
     ASSERT_EQ(npub.Emplace(512, std::string("emplaced")), UMX_OK);
 
@@ -646,6 +651,8 @@ TEST(UnifiedTopicTest, SlotRingMpmcRingObjRingAndGetMatrix) {
     ASSERT_EQ(got_tag, "emplaced");
     ASSERT_TRUE(nd_loop.Remove(nd_h));
   }
+  }
+  umx::Shutdown();
 }
 
 TEST(UnifiedTopicTest, CompactHandleAndMetaFootprints) {
@@ -662,25 +669,23 @@ TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
                                         umx::TopicConfig{8u, UMX_BACKPRESSURE});
   const umx::Topic<UtPod> kManyStatic("/ut/scheme_x_many_static",
                                       umx::TopicConfig{4u, UMX_BACKPRESSURE});
-  const size_t need_bytes = umx::Node::RequiredStaticBytes(kStrictStatic);
-  const size_t many_bytes = umx::Node::RequiredStaticBytes(kManyStatic);
+  const size_t need_bytes = umx::RequiredStaticBytes(kStrictStatic);
+  const size_t many_bytes = umx::RequiredStaticBytes(kManyStatic);
   ASSERT_GT(need_bytes, 0u);
   ASSERT_GT(many_bytes, 0u);
   std::unique_ptr<uint8_t[]> static_arena(new uint8_t[need_bytes + 64u]{});
   std::unique_ptr<uint8_t[]> many_arena(new uint8_t[many_bytes + 64u]{});
+  {
 
-  umx::NodeOptions opts{};
-  umx::Node node(opts);
-  ASSERT_TRUE(node.valid());
 
   // 1. Move-construct and move-assign an active static MPMC Subscriber (strict
   //    backpressure and non-copyable move-only object).
-  ASSERT_EQ(node.RegisterStatic(kStrictStatic, static_arena.get(),
+  ASSERT_EQ(umx::RegisterStatic(kStrictStatic, static_arena.get(),
                                 need_bytes + 64u),
             UMX_OK);
 
-  auto pub = node.Advertise(kStrictStatic);
-  auto sub1 = node.Subscribe(kStrictStatic, umx::SubscribeOptions{true});
+  auto pub = umx::Advertise(kStrictStatic);
+  auto sub1 = umx::Subscribe(kStrictStatic, umx::SubscribeOptions{true});
   ASSERT_TRUE(pub.valid() && sub1.valid());
   ASSERT_TRUE(sub1.has_backpressure());
 
@@ -700,7 +705,7 @@ TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
   ASSERT_EQ(sub2.TryRecv(&got), UMX_OK);
   ASSERT_EQ(got.seq, 3u);
 
-  umx::Subscriber<UtPod> sub3 = node.Subscribe(kStrictStatic);
+  umx::Subscriber<UtPod> sub3 = umx::Subscribe(kStrictStatic);
   ASSERT_TRUE(sub3.valid());
   sub3 = std::move(sub2);
   ASSERT_FALSE(sub2.valid());
@@ -715,14 +720,14 @@ TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
   // until the moved-to subscriber actually closes.
   const umx::Topic<std::unique_ptr<int>> kMoveTopic(
       "/ut/scheme_x_moveonly", umx::TopicConfig{4u, UMX_LOSSLESS});
-  auto mpub = node.Advertise(kMoveTopic);
-  auto msub1 = node.Subscribe(kMoveTopic);
+  auto mpub = umx::Advertise(kMoveTopic);
+  auto msub1 = umx::Subscribe(kMoveTopic);
   ASSERT_TRUE(mpub.valid() && msub1.valid());
   umx::Subscriber<std::unique_ptr<int>> msub2(std::move(msub1));
   ASSERT_FALSE(msub1.valid());
   ASSERT_TRUE(msub2.valid());
 
-  auto msub_dup = node.Subscribe(kMoveTopic);
+  auto msub_dup = umx::Subscribe(kMoveTopic);
   ASSERT_FALSE(msub_dup.valid());
   ASSERT_EQ(msub_dup.error(), UMX_ERR_BUSY);
 
@@ -733,7 +738,7 @@ TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
   ASSERT_EQ(*obj_out, 99);
   msub2.Close();
 
-  auto msub3 = node.Subscribe(kMoveTopic);
+  auto msub3 = umx::Subscribe(kMoveTopic);
   ASSERT_TRUE(msub3.valid());
   msub3.Close();
   mpub.Close();
@@ -742,17 +747,17 @@ TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
   //    unlimited sequential churn with zero GroupSlot pool), while dynamic MPMC
   //    supports >10 concurrent subscribers cleanly.
   ASSERT_EQ(
-      node.RegisterStatic(kManyStatic, many_arena.get(), many_bytes + 64u),
+      umx::RegisterStatic(kManyStatic, many_arena.get(), many_bytes + 64u),
       UMX_OK);
-  auto many_pub = node.Advertise(kManyStatic);
+  auto many_pub = umx::Advertise(kManyStatic);
   ASSERT_TRUE(many_pub.valid());
   std::vector<umx::Subscriber<UtPod>> ssubs;
   ssubs.reserve(4u);
   for (size_t i = 0u; i < 4u; ++i) {
-    ssubs.push_back(node.Subscribe(kManyStatic));
+    ssubs.push_back(umx::Subscribe(kManyStatic));
     ASSERT_TRUE(ssubs.back().valid());
   }
-  auto fifth_static = node.Subscribe(kManyStatic);
+  auto fifth_static = umx::Subscribe(kManyStatic);
   ASSERT_FALSE(fifth_static.valid());
   ASSERT_EQ(fifth_static.error(), UMX_ERR_BUSY);
 
@@ -764,7 +769,7 @@ TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
   }
   ssubs.clear();
   for (uint32_t round = 0u; round < 12u; ++round) {
-    auto seq_sub = node.Subscribe(kManyStatic);
+    auto seq_sub = umx::Subscribe(kManyStatic);
     ASSERT_TRUE(seq_sub.valid());
     ASSERT_EQ(many_pub.Publish(UtPod{100u + round, 0.0f, 0.0f}), UMX_OK);
     UtPod p{};
@@ -776,12 +781,12 @@ TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
 
   const umx::Topic<UtPod> kManyDyn("/ut/scheme_x_many_dyn",
                                    umx::TopicConfig{4u, UMX_BACKPRESSURE});
-  auto dpub = node.Advertise(kManyDyn);
+  auto dpub = umx::Advertise(kManyDyn);
   ASSERT_TRUE(dpub.valid());
   std::vector<umx::Subscriber<UtPod>> dsubs;
   dsubs.reserve(12u);
   for (size_t i = 0u; i < 12u; ++i) {
-    dsubs.push_back(node.Subscribe(kManyDyn));
+    dsubs.push_back(umx::Subscribe(kManyDyn));
     ASSERT_TRUE(dsubs.back().valid());
   }
   ASSERT_EQ(dpub.Publish(UtPod{77u, 3.0f, 4.0f}), UMX_OK);
@@ -796,8 +801,8 @@ TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
   // 3. Concurrent publisher eviction while relocating intrusive MPMC Subscriber.
   const umx::Topic<UtPod> kEvictRace("/ut/scheme_x_evict_race",
                                      umx::TopicConfig{4u, UMX_BACKPRESSURE});
-  auto epub = node.Advertise(kEvictRace);
-  auto esub = node.Subscribe(kEvictRace);
+  auto epub = umx::Advertise(kEvictRace);
+  auto esub = umx::Subscribe(kEvictRace);
   ASSERT_TRUE(epub.valid() && esub.valid());
   std::atomic<bool> stop_prod{false};
   std::atomic<uint32_t> published{0u};
@@ -840,6 +845,8 @@ TEST(UnifiedTopicTest, SchemeXMpmcSubscriberMoveAndManyStaticSubs) {
   ASSERT_GT(published.load(std::memory_order_acquire), 0u);
   for (auto &s : slots) s.Close();
   epub.Close();
+  }
+  umx::Shutdown();
 }
 
 }  // namespace

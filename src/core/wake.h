@@ -34,9 +34,6 @@ struct WaitChannelItem {
 WaitChannelItem MakeWaitChannelItem(const SubscriberBase &sub) noexcept;
 WaitChannelItem MakeWaitChannelItem(const WaitItem &item) noexcept;
 ChannelHotHeader *GetHotHeader(const WaitItem &item) noexcept;
-void RetainChannelBacking(ChannelBacking *b) noexcept;
-ChannelBacking *RetainChannelBackingForWaitItem(const WaitItem &item) noexcept;
-void ReleaseChannelBacking(ChannelBacking *b) noexcept;
 
 /// Notification fast-path: zero atomic RMWs when no watchers or DirectSlot exist.
 void NotifyChannel(ChannelHotHeader *hot) noexcept;

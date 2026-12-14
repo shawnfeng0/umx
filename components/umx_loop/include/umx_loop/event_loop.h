@@ -16,6 +16,7 @@
 
 #include <umx/node.h>
 #include <umx/types.h>
+#include <umx/waker.h>
 #include <umx_pal/pal.h>
 
 namespace umx {
@@ -325,6 +326,16 @@ class EventLoop {
   struct WatcherEntry;
   struct TimerEntry;
 
+  using RegisterWakerFn = umx_err (*)(WakerRegistration &, void *,
+                                      const umx_waker_t &) noexcept;
+
+  template <typename Sub>
+  static umx_err RegisterSubWaker(WakerRegistration &reg, void *sub_ptr,
+                                  const umx_waker_t &waker) noexcept {
+    return reg.Register(*static_cast<Sub *>(sub_ptr), waker,
+                        /*wake_on_add=*/true);
+  }
+
   template <typename Sub, typename DispatchT, typename Fn>
   EventHandle WatchSubImpl(Sub &sub, Fn &&on_data, uint64_t deadline_ns,
                            detail::Callback<void()> &&on_timeout,
@@ -332,12 +343,12 @@ class EventLoop {
     if (!sub.valid()) return EventHandle{};
     detail::Callback<int()> dispatch(
         DispatchT{&sub, std::forward<Fn>(on_data), latest_only});
-    return AddWatcher(WaitItem(sub), std::move(dispatch), deadline_ns,
-                      std::move(on_timeout));
+    return AddWatcher(&RegisterSubWaker<Sub>, &sub, std::move(dispatch),
+                      deadline_ns, std::move(on_timeout));
   }
 
   void SignalWakeup() noexcept;
-  EventHandle AddWatcher(const WaitItem &item,
+  EventHandle AddWatcher(RegisterWakerFn reg_fn, void *sub_ptr,
                          detail::Callback<int()> &&dispatch,
                          uint64_t deadline_ns,
                          detail::Callback<void()> &&on_timeout) noexcept;

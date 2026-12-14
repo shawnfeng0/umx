@@ -35,6 +35,10 @@
 
 namespace {
 
+struct ScopedShutdown {
+  ~ScopedShutdown() noexcept { umx::Shutdown(); }
+};
+
 
 // ============================================================================
 // Scenario 1 (REQ-SCENARIO-01): In-Process Log Collection
@@ -51,9 +55,7 @@ struct LogRecord {
 UMX_ASSERT_WIRE_POD(LogRecord, 92);
 
 TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
+  ScopedShutdown shutdown_guard;
 
   // --------------------------------------------------------------------------
   // Part A: SlotRing (overwrite oldest, publishers never block)
@@ -66,8 +68,8 @@ TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
     constexpr uint32_t kLogsPerProducer = 60u;
 
     umx::Topic<LogRecord> log_topic("/sys/log/overwrite", cfg);
-    auto console_sub = node.Subscribe(log_topic, sopts);
-    auto file_sub = node.Subscribe(log_topic, sopts);
+    auto console_sub = umx::Subscribe(log_topic, sopts);
+    auto file_sub = umx::Subscribe(log_topic, sopts);
     ASSERT_TRUE(console_sub.valid() && file_sub.valid());
 
     std::atomic<bool> start{false};
@@ -118,7 +120,7 @@ TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
     std::vector<std::thread> producers;
     for (uint32_t p = 0u; p < kProducers; ++p) {
       producers.emplace_back([&, p] {
-        auto pub = node.Advertise(log_topic);
+        auto pub = umx::Advertise(log_topic);
         ASSERT_TRUE(pub.valid());
         while (!start.load(std::memory_order_acquire)) umx::pal::ThreadYield();
         for (uint32_t i = 0u; i < kLogsPerProducer; ++i) {
@@ -157,8 +159,8 @@ TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
   {
     umx::Topic<LogRecord> queue_topic("/sys/log/bounded_queue",
                                       umx::TopicConfig{8u, UMX_LOSSLESS});
-    auto console_sub = node.Subscribe(queue_topic);
-    auto file_sub = node.Subscribe(queue_topic);
+    auto console_sub = umx::Subscribe(queue_topic);
+    auto file_sub = umx::Subscribe(queue_topic);
     ASSERT_TRUE(console_sub.valid() && file_sub.valid());
 
     constexpr uint32_t kProducers = 2u;
@@ -171,7 +173,7 @@ TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
     std::vector<std::thread> producers;
     for (uint32_t p = 0u; p < kProducers; ++p) {
       producers.emplace_back([&, p] {
-        auto pub = node.Advertise(queue_topic);
+        auto pub = umx::Advertise(queue_topic);
         ASSERT_TRUE(pub.valid());
         while (!start.load(std::memory_order_acquire)) umx::pal::ThreadYield();
         for (uint32_t i = 0u; i < kAttemptsPerProducer; ++i) {
@@ -213,7 +215,7 @@ TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
     ASSERT_EQ(file_sub.dropped_count(), 0u);
 
     // Phase 3: Once drained, publisher immediately accepts new logs again.
-    auto pub = node.Advertise(queue_topic);
+    auto pub = umx::Advertise(queue_topic);
     LogRecord fresh{9u, 999u, 1u, {}, "OK", "resumed"};
     ASSERT_EQ(pub.Publish(fresh), UMX_OK);
     ASSERT_EQ(console_sub.TryRecv(&rec), UMX_OK);
@@ -241,16 +243,14 @@ struct ImuSample {
 UMX_ASSERT_WIRE_POD(ImuSample, 16);
 
 TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
+  ScopedShutdown shutdown_guard;
 
   // 1) Critical command queue (UMX_LOSSLESS):
   //    Commands published BEFORE any consumer attaches must not be overwritten!
   {
     umx::Topic<ControlCmd> cmd_topic("/ctrl/cmd",
                                      umx::TopicConfig{4u, UMX_LOSSLESS});
-    auto cmd_pub = node.Advertise(cmd_topic);
+    auto cmd_pub = umx::Advertise(cmd_topic);
     ASSERT_TRUE(cmd_pub.valid());
 
     for (uint32_t i = 1u; i <= 4u; ++i) {
@@ -259,7 +259,7 @@ TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
     // Queue is full and nobody has consumed seq 1 yet -> MUST reject!
     ASSERT_EQ(cmd_pub.Publish(ControlCmd{5u, 105u, 1.0f}), UMX_ERR_FULL);
 
-    auto cmd_sub = node.Subscribe(cmd_topic);
+    auto cmd_sub = umx::Subscribe(cmd_topic);
     ASSERT_TRUE(cmd_sub.valid());
     ASSERT_TRUE(cmd_sub.has_backpressure());
 
@@ -279,8 +279,8 @@ TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
   // 2) High-rate sensor topic: SlotRing + TryRecvLatest, never blocks.
   {
     umx::Topic<ImuSample> imu_topic("/sensor/imu", umx::TopicConfig{4u});
-    auto imu_pub = node.Advertise(imu_topic);
-    auto imu_sub = node.Subscribe(imu_topic);
+    auto imu_pub = umx::Advertise(imu_topic);
+    auto imu_sub = umx::Subscribe(imu_topic);
     ASSERT_TRUE(imu_pub.valid() && imu_sub.valid());
 
     for (uint32_t i = 1u; i <= 100u; ++i) {
@@ -296,21 +296,21 @@ TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
   {
     umx::Topic<ControlCmd> bus_topic("/bus/orders",
                                      umx::TopicConfig{8u, UMX_BACKPRESSURE});
-    auto pub = node.Advertise(bus_topic);
+    auto pub = umx::Advertise(bus_topic);
     ASSERT_TRUE(pub.valid());
 
     // Subscriber A & C: backpressured audit logs (must receive ALL 120 msgs, 0 drops)
     umx::SubscribeOptions bp_opts{};
     bp_opts.backpressure = true;
     bp_opts.history = umx::History::kAll;
-    auto audit_sub = node.Subscribe(bus_topic, bp_opts);
-    auto strict_mirror = node.Subscribe(bus_topic, bp_opts);
+    auto audit_sub = umx::Subscribe(bus_topic, bp_opts);
+    auto strict_mirror = umx::Subscribe(bus_topic, bp_opts);
 
     // Subscriber B: stalled overwrite debug dashboard (never reads during burst!)
     umx::SubscribeOptions debug_opts{};
     debug_opts.backpressure = false;
     debug_opts.history = umx::History::kAll;
-    auto stalled_debug = node.Subscribe(bus_topic, debug_opts);
+    auto stalled_debug = umx::Subscribe(bus_topic, debug_opts);
 
     ASSERT_TRUE(audit_sub.valid() && strict_mirror.valid() &&
                 stalled_debug.valid());
@@ -393,9 +393,7 @@ static uint32_t ComputeAudioChecksum(uint32_t frame_id, const int16_t *pcm,
 }
 
 TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
+  ScopedShutdown shutdown_guard;
 
   constexpr size_t kSamplesPerFrame = 320u;  // 20ms @ 16kHz mono
   constexpr uint32_t kFrameBytes =
@@ -407,7 +405,7 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
   const umx::SubscribeOptions sub_none{false, umx::History::kNone};
 
   umx::BytesTopic mic_topic("/audio/mic/pcm", cfg);
-  auto mic_pub = node.Advertise(mic_topic);
+  auto mic_pub = umx::Advertise(mic_topic);
   ASSERT_TRUE(mic_pub.valid());
 
   // 5 independent consumers on the SAME MIC topic:
@@ -416,11 +414,11 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
   // 3. Translate (slow high-latency ASR/MT)
   // 4. Call (ultra-low-latency VoIP, TryRecvLatest)
   // 5. Debug (randomly stalls, closes & re-subscribes)
-  auto sub_denoise = node.Subscribe(mic_topic, sub_none);
-  auto sub_record = node.Subscribe(mic_topic, sub_none);
-  auto sub_translate = node.Subscribe(mic_topic, sub_none);
-  auto sub_call = node.Subscribe(mic_topic, sub_none);
-  auto sub_debug = node.Subscribe(mic_topic, sub_none);
+  auto sub_denoise = umx::Subscribe(mic_topic, sub_none);
+  auto sub_record = umx::Subscribe(mic_topic, sub_none);
+  auto sub_translate = umx::Subscribe(mic_topic, sub_none);
+  auto sub_call = umx::Subscribe(mic_topic, sub_none);
+  auto sub_debug = umx::Subscribe(mic_topic, sub_none);
 
   ASSERT_TRUE(sub_denoise.valid() && sub_record.valid() &&
               sub_translate.valid() && sub_call.valid() && sub_debug.valid());
@@ -558,7 +556,7 @@ TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
           umx::SubscribeOptions ropts{};
           ropts.backpressure = false;
           ropts.history = umx::History::kLatest;
-          sub_debug = node.Subscribe(mic_topic, ropts);
+          sub_debug = umx::Subscribe(mic_topic, ropts);
           restarted = true;
         }
       } else {
@@ -640,9 +638,7 @@ static uint32_t SimpleVideoHash(const uint8_t *p, uint32_t len) {
 }
 
 TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkAndResync) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
+  ScopedShutdown shutdown_guard;
 
   // Arena = 64 KB, max_loan = 24 KB.
   // With fixed-size 24 KB slots, 64 KB could hold at most 2 frames!
@@ -652,9 +648,9 @@ TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkAndResync) {
   const umx::SubscribeOptions sub_none{false, umx::History::kNone};
 
   umx::BytesTopic video_topic("/video/cam0/h264", cfg);
-  auto pub = node.Advertise(video_topic);
-  auto sub_rec = node.Subscribe(video_topic, sub_none);
-  auto sub_rtsp = node.Subscribe(video_topic, sub_none);
+  auto pub = umx::Advertise(video_topic);
+  auto sub_rec = umx::Subscribe(video_topic, sub_none);
+  auto sub_rtsp = umx::Subscribe(video_topic, sub_none);
   ASSERT_TRUE(pub.valid() && sub_rec.valid() && sub_rtsp.valid());
 
   auto emit_frame = [&](uint32_t frame_no, uint32_t body_len, uint64_t pts_ns,
@@ -681,7 +677,7 @@ TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkAndResync) {
   }
 
   // Late joiner attaches mid-stream (right before frame 13 P-frame, then GOP 2 IDR)
-  auto sub_late = node.Subscribe(video_topic, sub_none);
+  auto sub_late = umx::Subscribe(video_topic, sub_none);
   ASSERT_TRUE(sub_late.valid());
 
   // Both rec and rtsp must read ALL 13 GOP-1 frames with 0 drops and IDENTICAL

@@ -12,7 +12,7 @@
 
 #include <gtest/gtest.h>
 
-#include <umx/event_loop.h>
+#include <umx_loop/event_loop.h>
 #include <umx/node.h>
 #include <umx/topic.h>
 #include <umx_pal/pal.h>
@@ -167,17 +167,14 @@ TEST(UmxWqTest, MultiThreadInFlightRescheduleAndCancelAndWait) {
 }
 
 TEST(UmxWqTest, SharedWorkQueueDrainsMultipleUmxSubscriptionsOffPublisherStack) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node);
-
+  {
   umx::Topic<FastPod> t_imu("/wq/imu", umx::TopicConfig{32u});
   umx::BytesTopic t_bytes("/wq/bytes",
                           umx::BytesTopicConfig{32u * 1024u});
-  auto pub_imu = node.Advertise(t_imu);
-  auto sub_imu = node.Subscribe(t_imu);
-  auto pub_bytes = node.Advertise(t_bytes);
-  auto sub_bytes = node.Subscribe(t_bytes);
+  auto pub_imu = umx::Advertise(t_imu);
+  auto sub_imu = umx::Subscribe(t_imu);
+  auto pub_bytes = umx::Advertise(t_bytes);
+  auto sub_bytes = umx::Subscribe(t_bytes);
   ASSERT_TRUE(pub_imu && sub_imu && pub_bytes && sub_bytes);
 
   umx::wq::WorkQueue shared_wq;
@@ -246,20 +243,20 @@ TEST(UmxWqTest, SharedWorkQueueDrainsMultipleUmxSubscriptionsOffPublisherStack) 
   imu_wi.CancelAndWait();
   bytes_wi.CancelAndWait();
   shared_wq.Stop();
+  }
+  umx::Shutdown();
 }
 
 TEST(UmxWqTest, TieredEventLoopsAndTargetedMultiEventLoopWakeup) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node);
+  {
 
   const auto cfg = umx::TopicConfig{256u};
   umx::Topic<FastPod> t_fast("/tier/fast", cfg);
   umx::Topic<FastPod> t_slow("/tier/slow", cfg);
-  auto pub_fast = node.Advertise(t_fast);
-  auto pub_slow = node.Advertise(t_slow);
-  auto sub_fast = node.Subscribe(t_fast);
-  auto sub_slow = node.Subscribe(t_slow);
+  auto pub_fast = umx::Advertise(t_fast);
+  auto pub_slow = umx::Advertise(t_slow);
+  auto sub_fast = umx::Subscribe(t_fast);
+  auto sub_slow = umx::Subscribe(t_slow);
   ASSERT_TRUE(pub_fast && pub_slow && sub_fast && sub_slow);
 
   // High-priority EventLoop on a dedicated pal::Thread with name + priority!
@@ -326,12 +323,12 @@ TEST(UmxWqTest, TieredEventLoopsAndTargetedMultiEventLoopWakeup) {
 
   loop_hi.Stop();
   th_hi.Join();
+  }
+  umx::Shutdown();
 }
 
 TEST(UmxWqTest, AutoWakerDrivesWorkQueueForTypedNonTrivialAndBytesWithoutManualNotify) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
+  {
 
   const umx::Topic<std::shared_ptr<const int>> kObjTopic(
       "/wq/auto/obj", umx::TopicConfig{8u, UMX_BACKPRESSURE});
@@ -340,10 +337,10 @@ TEST(UmxWqTest, AutoWakerDrivesWorkQueueForTypedNonTrivialAndBytesWithoutManualN
 
   const umx::SubscribeOptions bp_opts{/*backpressure=*/true,
                                       umx::History::kAll};
-  auto obj_pub = node.Advertise(kObjTopic);
-  auto obj_sub = node.Subscribe(kObjTopic, bp_opts);
-  auto bytes_pub = node.Advertise(kBytesTopic);
-  auto bytes_sub = node.Subscribe(kBytesTopic, bp_opts);
+  auto obj_pub = umx::Advertise(kObjTopic);
+  auto obj_sub = umx::Subscribe(kObjTopic, bp_opts);
+  auto bytes_pub = umx::Advertise(kBytesTopic);
+  auto bytes_sub = umx::Subscribe(kBytesTopic, bp_opts);
   ASSERT_TRUE(obj_pub.valid() && obj_sub.valid() && bytes_pub.valid() &&
               bytes_sub.valid());
 
@@ -430,6 +427,8 @@ TEST(UmxWqTest, AutoWakerDrivesWorkQueueForTypedNonTrivialAndBytesWithoutManualN
   ASSERT_FALSE(obj_wi.waker_attached());
   ASSERT_FALSE(bytes_wi.waker_attached());
   wq.Stop();
+  }
+  umx::Shutdown();
 }
 
 TEST(UmxWqTest, CancelAndWaitTerminatesSelfReschedulingPeriodicItemAndConcurrentSchedulers) {

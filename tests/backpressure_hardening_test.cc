@@ -14,6 +14,10 @@
 
 namespace {
 
+struct ScopedShutdown {
+  ~ScopedShutdown() noexcept { umx::Shutdown(); }
+};
+
 struct KafkaMsg {
   uint32_t seq_val;
   uint32_t payload;
@@ -59,19 +63,17 @@ TEST(UmxV02Step2Test, PalCondVarHugeDeadlineDoesNotOverflow) {
 // ============================================================================
 
 TEST(UmxV02Step2Test, StreamSameTopicMixedBackpressureAndOverwrite) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-  ASSERT_TRUE(node.valid());
+  ScopedShutdown shutdown_guard;
 
   const umx::TopicConfig cfg{4u, UMX_BACKPRESSURE};
-  auto pub = node.Advertise<KafkaMsg>("/mixed/events", cfg);
+  auto pub = umx::Advertise<KafkaMsg>("/mixed/events", cfg);
   ASSERT_TRUE(pub.valid());
 
   // Sub 1: best-effort overwrite (stalls forever — must NEVER stall publisher!)
   umx::SubscribeOptions be_opts{};
   be_opts.backpressure = false;
   be_opts.history = umx::History::kNone;
-  auto sub_be = node.Subscribe<KafkaMsg>("/mixed/events", cfg, be_opts);
+  auto sub_be = umx::Subscribe<KafkaMsg>("/mixed/events", cfg, be_opts);
   ASSERT_TRUE(sub_be.valid());
   ASSERT_FALSE(sub_be.has_backpressure());
 
@@ -79,14 +81,14 @@ TEST(UmxV02Step2Test, StreamSameTopicMixedBackpressureAndOverwrite) {
   umx::SubscribeOptions bp_opts{};
   bp_opts.backpressure = true;
   bp_opts.history = umx::History::kNone;
-  auto sub_bp = node.Subscribe<KafkaMsg>("/mixed/events", cfg, bp_opts);
+  auto sub_bp = umx::Subscribe<KafkaMsg>("/mixed/events", cfg, bp_opts);
   ASSERT_TRUE(sub_bp.valid());
   ASSERT_TRUE(sub_bp.has_backpressure());
 
   // Invalid History enum value is rejected with UMX_ERR_INVALID.
   umx::SubscribeOptions bad_opts{};
   bad_opts.history = static_cast<umx::History>(99);
-  auto bad_sub = node.Subscribe<KafkaMsg>("/mixed/events", cfg, bad_opts);
+  auto bad_sub = umx::Subscribe<KafkaMsg>("/mixed/events", cfg, bad_opts);
   ASSERT_FALSE(bad_sub.valid());
   ASSERT_EQ(bad_sub.error(), UMX_ERR_INVALID);
 
@@ -122,25 +124,23 @@ TEST(UmxV02Step2Test, StreamSameTopicMixedBackpressureAndOverwrite) {
 }
 
 TEST(UmxV02Step2Test, StreamBackpressureHandlerWithLossyDebugMonitor) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-
+  ScopedShutdown shutdown_guard;
   const umx::TopicConfig cfg{4u, UMX_BACKPRESSURE};
-  auto pub = node.Advertise<KafkaMsg>("/cmd/arm", cfg);
+  auto pub = umx::Advertise<KafkaMsg>("/cmd/arm", cfg);
   ASSERT_TRUE(pub.valid());
 
   // Handler attaches with backpressure; debug monitor attaches without backpressure.
   umx::SubscribeOptions bp_opts{};
   bp_opts.backpressure = true;
   bp_opts.history = umx::History::kAll;
-  auto handler = node.Subscribe<KafkaMsg>("/cmd/arm", cfg, bp_opts);
+  auto handler = umx::Subscribe<KafkaMsg>("/cmd/arm", cfg, bp_opts);
   ASSERT_TRUE(handler.valid());
   ASSERT_TRUE(handler.has_backpressure());
 
   umx::SubscribeOptions dbg_opts{};
   dbg_opts.backpressure = false;
   dbg_opts.history = umx::History::kAll;
-  auto dbg = node.Subscribe<KafkaMsg>("/cmd/arm", cfg, dbg_opts);
+  auto dbg = umx::Subscribe<KafkaMsg>("/cmd/arm", cfg, dbg_opts);
   ASSERT_TRUE(dbg.valid());
   ASSERT_FALSE(dbg.has_backpressure());
 
@@ -175,23 +175,21 @@ TEST(UmxV02Step2Test, StreamBackpressureHandlerWithLossyDebugMonitor) {
 }
 
 TEST(UmxV02Step2Test, BytesStreamSameTopicMixedBackpressureAndOverwrite) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-
+  ScopedShutdown shutdown_guard;
   // 512B arena with 64B alignment -> 4 x 128B frames (64B header + 64B aligned payload)
   const umx::BytesTopicConfig cfg{512u, UMX_BACKPRESSURE, 64u};
-  auto pub = node.Advertise("/mixed/zc", cfg);
+  auto pub = umx::Advertise("/mixed/zc", cfg);
   ASSERT_TRUE(pub.valid());
 
   umx::SubscribeOptions be_opts{};
   be_opts.backpressure = false;
   be_opts.history = umx::History::kNone;
-  auto sub_be = node.Subscribe("/mixed/zc", cfg, be_opts);
+  auto sub_be = umx::Subscribe("/mixed/zc", cfg, be_opts);
 
   umx::SubscribeOptions bp_opts{};
   bp_opts.backpressure = true;
   bp_opts.history = umx::History::kNone;
-  auto sub_bp = node.Subscribe("/mixed/zc", cfg, bp_opts);
+  auto sub_bp = umx::Subscribe("/mixed/zc", cfg, bp_opts);
   ASSERT_TRUE(sub_be.valid() && sub_bp.valid());
 
   for (uint32_t i = 0; i < 4u; ++i) {
@@ -234,12 +232,10 @@ TEST(UmxV02Step2Test, BytesStreamSameTopicMixedBackpressureAndOverwrite) {
 // ============================================================================
 
 TEST(UmxV02Step2Test, QueueZeroSubscriberRetentionFixedAndBytes) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-
+  ScopedShutdown shutdown_guard;
   // --- Fixed-Size Topic<T> (UMX_LOSSLESS) ---
   const umx::TopicConfig qcfg{4u, UMX_LOSSLESS};
-  auto pub = node.Advertise<KafkaMsg>("/retain/inline", qcfg);
+  auto pub = umx::Advertise<KafkaMsg>("/retain/inline", qcfg);
   ASSERT_TRUE(pub.valid());
 
   // 0 subscribers yet: 4 messages buffered, 5th returns UMX_ERR_FULL.
@@ -249,7 +245,7 @@ TEST(UmxV02Step2Test, QueueZeroSubscriberRetentionFixedAndBytes) {
   ASSERT_EQ(pub.Publish(KafkaMsg{4u, 4u}), UMX_ERR_FULL);
 
   // Late subscriber attaches (default History::kAll on UMX_LOSSLESS) -> starts at 0!
-  auto sub = node.Subscribe<KafkaMsg>("/retain/inline", qcfg);
+  auto sub = umx::Subscribe<KafkaMsg>("/retain/inline", qcfg);
   ASSERT_TRUE(sub.valid());
   ASSERT_TRUE(sub.has_backpressure());
   KafkaMsg m{};
@@ -272,7 +268,7 @@ TEST(UmxV02Step2Test, QueueZeroSubscriberRetentionFixedAndBytes) {
 
   // --- Variable-Length BytesTopic (UMX_LOSSLESS) ---
   const umx::BytesTopicConfig bqcfg{512u, UMX_LOSSLESS, 64u};
-  auto bpub = node.Advertise("/retain/zc", bqcfg);
+  auto bpub = umx::Advertise("/retain/zc", bqcfg);
   ASSERT_TRUE(bpub.valid());
   for (uint32_t i = 0; i < 4u; ++i) {
     ASSERT_EQ(bpub.Publish(&i, sizeof(i)), UMX_OK);
@@ -280,7 +276,7 @@ TEST(UmxV02Step2Test, QueueZeroSubscriberRetentionFixedAndBytes) {
   uint32_t v4 = 4u;
   ASSERT_EQ(bpub.Publish(&v4, sizeof(v4)), UMX_ERR_FULL);
 
-  auto bsub = node.Subscribe("/retain/zc", bqcfg);
+  auto bsub = umx::Subscribe("/retain/zc", bqcfg);
   ASSERT_TRUE(bsub.valid());
   ASSERT_TRUE(bsub.has_backpressure());
   for (uint32_t i = 0; i < 4u; ++i) {
@@ -297,15 +293,13 @@ TEST(UmxV02Step2Test, QueueZeroSubscriberRetentionFixedAndBytes) {
 }
 
 TEST(UmxV02Step2Test, InitialHistoryAllLatestAndNone) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-
+  ScopedShutdown shutdown_guard;
   for (int m = 0; m < 2; ++m) {
     const uint32_t flags = (m == 0) ? 0u : UMX_BACKPRESSURE;
     const std::string path = (m == 0) ? "/hist/bc" : "/hist/stream";
     const umx::TopicConfig cfg{4u, flags};
 
-    auto pub = node.Advertise<KafkaMsg>(path.c_str(), cfg);
+    auto pub = umx::Advertise<KafkaMsg>(path.c_str(), cfg);
     for (uint32_t i = 0; i < 6u; ++i) {
       ASSERT_EQ(pub.Publish(KafkaMsg{i, i}), UMX_OK);
     }
@@ -313,15 +307,15 @@ TEST(UmxV02Step2Test, InitialHistoryAllLatestAndNone) {
     // Attach all three history modes against the same populated ring snapshot.
     umx::SubscribeOptions o_all{};
     o_all.history = umx::History::kAll;
-    auto s_all = node.Subscribe<KafkaMsg>(path.c_str(), cfg, o_all);
+    auto s_all = umx::Subscribe<KafkaMsg>(path.c_str(), cfg, o_all);
 
     umx::SubscribeOptions o_lat{};
     o_lat.history = umx::History::kLatest;
-    auto s_lat = node.Subscribe<KafkaMsg>(path.c_str(), cfg, o_lat);
+    auto s_lat = umx::Subscribe<KafkaMsg>(path.c_str(), cfg, o_lat);
 
     umx::SubscribeOptions o_none{};
     o_none.history = umx::History::kNone;
-    auto s_none = node.Subscribe<KafkaMsg>(path.c_str(), cfg, o_none);
+    auto s_none = umx::Subscribe<KafkaMsg>(path.c_str(), cfg, o_none);
 
     // History::kAll (queue_depth=4 -> seq 2,3,4,5)
     for (uint32_t expected = 2u; expected < 6u; ++expected) {
@@ -351,11 +345,9 @@ TEST(UmxV02Step2Test, InitialHistoryAllLatestAndNone) {
 // ============================================================================
 
 TEST(UmxV02Step2Test, StreamConsumerGroupsCompetingAndIndependentBroadcast) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-
+  ScopedShutdown shutdown_guard;
   const umx::TopicConfig cfg{32u, UMX_BACKPRESSURE};
-  auto pub = node.Advertise<KafkaMsg>("/kafka/orders", cfg);
+  auto pub = umx::Advertise<KafkaMsg>("/kafka/orders", cfg);
   ASSERT_TRUE(pub.valid());
 
   // Independent backpressured subscribers: each receives full stream losslessly.
@@ -363,18 +355,18 @@ TEST(UmxV02Step2Test, StreamConsumerGroupsCompetingAndIndependentBroadcast) {
   bp_opts.backpressure = true;
   bp_opts.history = umx::History::kNone;
 
-  auto w1 = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, bp_opts);
-  auto w2 = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, bp_opts);
-  auto w3 = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, bp_opts);
+  auto w1 = umx::Subscribe<KafkaMsg>("/kafka/orders", cfg, bp_opts);
+  auto w2 = umx::Subscribe<KafkaMsg>("/kafka/orders", cfg, bp_opts);
+  auto w3 = umx::Subscribe<KafkaMsg>("/kafka/orders", cfg, bp_opts);
   ASSERT_TRUE(w1.valid() && w2.valid() && w3.valid());
   ASSERT_TRUE(w1.has_backpressure() && w2.has_backpressure() &&
               w3.has_backpressure());
 
   // Backpressured subscribe on !UMX_BACKPRESSURE SlotRing must fail with UMX_ERR_MODE_MISMATCH.
   const umx::TopicConfig slot_cfg{8u};
-  auto s_pub = node.Advertise<KafkaMsg>("/kafka/slot_only", slot_cfg);
+  auto s_pub = umx::Advertise<KafkaMsg>("/kafka/slot_only", slot_cfg);
   ASSERT_TRUE(s_pub.valid());
-  auto bad_sub = node.Subscribe<KafkaMsg>("/kafka/slot_only", slot_cfg, bp_opts);
+  auto bad_sub = umx::Subscribe<KafkaMsg>("/kafka/slot_only", slot_cfg, bp_opts);
   ASSERT_FALSE(bad_sub.valid());
   ASSERT_EQ(bad_sub.error(), UMX_ERR_MODE_MISMATCH);
 
@@ -382,7 +374,7 @@ TEST(UmxV02Step2Test, StreamConsumerGroupsCompetingAndIndependentBroadcast) {
   umx::SubscribeOptions obs_opts{};
   obs_opts.backpressure = false;
   obs_opts.history = umx::History::kNone;
-  auto obs = node.Subscribe<KafkaMsg>("/kafka/orders", cfg, obs_opts);
+  auto obs = umx::Subscribe<KafkaMsg>("/kafka/orders", cfg, obs_opts);
   ASSERT_TRUE(obs.valid());
   ASSERT_FALSE(obs.has_backpressure());
 
@@ -438,20 +430,18 @@ TEST(UmxV02Step2Test, StreamConsumerGroupsCompetingAndIndependentBroadcast) {
 }
 
 TEST(UmxV02Step2Test, BytesStreamConsumerGroupCompetingWorkers) {
-  umx::NodeOptions nopts{};
-  umx::Node node(nopts);
-
+  ScopedShutdown shutdown_guard;
   const umx::BytesTopicConfig cfg{16384u, UMX_BACKPRESSURE, 64u};
-  auto pub = node.Advertise("/kafka/blobs", cfg);
+  auto pub = umx::Advertise("/kafka/blobs", cfg);
   ASSERT_TRUE(pub.valid());
 
   umx::SubscribeOptions bp_opts{};
   bp_opts.backpressure = true;
   bp_opts.history = umx::History::kNone;
 
-  auto w1 = node.Subscribe("/kafka/blobs", cfg, bp_opts);
-  auto w2 = node.Subscribe("/kafka/blobs", cfg, bp_opts);
-  auto w3 = node.Subscribe("/kafka/blobs", cfg, bp_opts);
+  auto w1 = umx::Subscribe("/kafka/blobs", cfg, bp_opts);
+  auto w2 = umx::Subscribe("/kafka/blobs", cfg, bp_opts);
+  auto w3 = umx::Subscribe("/kafka/blobs", cfg, bp_opts);
   ASSERT_TRUE(w1.valid() && w2.valid() && w3.valid());
 
   constexpr uint32_t kTotal = 800u;

@@ -1,7 +1,10 @@
 /**
- * @file engine_snap_obj.cc
- * Lock-free non-trivial copyable object snapshot engine (umx_engine_snap_obj_ops).
+ * @file engine_snap.cc
+ * Unified lock-free snapshot engine (umx_engine_snap_ops) for multi-word PODs
+ * and copyable non-trivial C++ objects (zero staging hacks, 64B M3 header).
  */
+
+#include <string.h>
 
 #include <algorithm>
 #include <atomic>
@@ -14,7 +17,7 @@ namespace umx {
 namespace detail {
 namespace {
 
-struct SnapObjChannel {
+struct SnapChannel {
   static constexpr uint32_t kInlineSlots = UMX_SINGLE_CORE_MCU ? 3u : 4u;
 #if !UMX_SINGLE_CORE_MCU
   static constexpr uint32_t kOverflowCount = 60u;
@@ -26,32 +29,32 @@ struct SnapObjChannel {
   static constexpr uint32_t kHasObj = 0x20000000u;
   static constexpr uint32_t kRefMask = 0x1FFFFFFFu;
 
-  struct ObjSlotCtrl {
+  struct SlotCtrl {
     std::atomic<uint32_t> state{0u};
   };
 
   ChannelBacking base{};
   std::atomic<uint32_t> active_idx{kSnapNoActive};
-  ObjSlotCtrl inline_ctrl[kInlineSlots]{};
+  SlotCtrl inline_ctrl[kInlineSlots]{};
   const ObjectTypeOps *ops{nullptr};
   uint32_t payload_size{0u};
-  uint32_t payload_align{1u};
   uint32_t slot_stride{0u};
   uint8_t *inline_slots_base{nullptr};
 #if !UMX_SINGLE_CORE_MCU
-  std::atomic<void *> overflow_blocks[kOverflowCount]{};
+  uint32_t payload_align{1u};
   uint32_t overflow_payload_off{0u};
+  std::atomic<void *> *overflow_blocks{nullptr};
 #endif
 
-  ObjSlotCtrl *CtrlAt(uint32_t idx) const noexcept {
+  SlotCtrl *CtrlAt(uint32_t idx) const noexcept {
     if (idx < kInlineSlots) {
-      return const_cast<ObjSlotCtrl *>(&inline_ctrl[idx]);
+      return const_cast<SlotCtrl *>(&inline_ctrl[idx]);
     }
 #if !UMX_SINGLE_CORE_MCU
     const uint32_t ov = idx - kInlineSlots;
-    if (ov < kOverflowCount) {
+    if (overflow_blocks && ov < kOverflowCount) {
       void *blk = overflow_blocks[ov].load(std::memory_order_acquire);
-      return static_cast<ObjSlotCtrl *>(blk);
+      return static_cast<SlotCtrl *>(blk);
     }
 #endif
     return nullptr;
@@ -63,7 +66,7 @@ struct SnapObjChannel {
     }
 #if !UMX_SINGLE_CORE_MCU
     const uint32_t ov = idx - kInlineSlots;
-    if (ov < kOverflowCount) {
+    if (overflow_blocks && ov < kOverflowCount) {
       void *blk = overflow_blocks[ov].load(std::memory_order_acquire);
       return blk ? static_cast<uint8_t *>(blk) + overflow_payload_off : nullptr;
     }
@@ -72,23 +75,28 @@ struct SnapObjChannel {
   }
 
   bool AcquireWriteSlot(uint32_t *out_idx) noexcept {
+    const bool allow_overflow =
+#if !UMX_SINGLE_CORE_MCU
+        (!base.is_static() && overflow_blocks != nullptr);
+#else
+        false;
+#endif
     const uint32_t max_scan =
-        (base.is_static() || kOverflowCount == 0u)
-            ? kInlineSlots
-            : (kInlineSlots + kOverflowCount);
+        allow_overflow ? (kInlineSlots + kOverflowCount) : kInlineSlots;
     for (uint32_t i = 0u; i < max_scan; ++i) {
       if (i == active_idx.load(std::memory_order_acquire)) continue;
-      ObjSlotCtrl *ctrl = CtrlAt(i);
+      SlotCtrl *ctrl = CtrlAt(i);
       if (!ctrl) {
 #if !UMX_SINGLE_CORE_MCU
-        if (!base.is_static() && i >= kInlineSlots) {
+        if (allow_overflow && i >= kInlineSlots) {
           const uint32_t ov = i - kInlineSlots;
           const size_t blk_align =
-              std::max<size_t>(alignof(ObjSlotCtrl), payload_align);
+              std::max<size_t>(alignof(SlotCtrl), payload_align);
           const size_t blk_size = overflow_payload_off + slot_stride;
           void *blk = pal::AllocAligned(blk_size, blk_align);
           if (!blk) return false;
-          auto *ov_ctrl = ::new (blk) ObjSlotCtrl();
+          ::memset(blk, 0, blk_size);
+          auto *ov_ctrl = ::new (blk) SlotCtrl();
           ov_ctrl->state.store(kWriting, std::memory_order_relaxed);
           void *expected = nullptr;
           if (overflow_blocks[ov].compare_exchange_strong(
@@ -124,7 +132,7 @@ struct SnapObjChannel {
   }
 
   void ReleaseSlotState(uint32_t idx, bool clear_active) noexcept {
-    ObjSlotCtrl *ctrl = CtrlAt(idx);
+    SlotCtrl *ctrl = CtrlAt(idx);
     if (!ctrl) return;
     uint32_t cur = ctrl->state.load(std::memory_order_acquire);
     for (;;) {
@@ -134,11 +142,11 @@ struct SnapObjChannel {
         next = (next & ~kRefMask) | (refs > 0u ? (refs - 1u) : 0u);
       }
       if ((next & (kActive | kWriting | kRefMask)) == 0u &&
-          (next & kHasObj) != 0u) {
+          (next & kHasObj) != 0u && ops && ops->destroy) {
         if (ctrl->state.compare_exchange_weak(cur, next | kWriting,
                                               std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
-          if (ops && ops->destroy) ops->destroy(PayloadAt(idx));
+          ops->destroy(PayloadAt(idx));
           ctrl->state.store(0u, std::memory_order_release);
           return;
         }
@@ -151,7 +159,7 @@ struct SnapObjChannel {
   }
 
   void PublishSlot(uint32_t idx, bool notify) noexcept {
-    ObjSlotCtrl *ctrl = CtrlAt(idx);
+    SlotCtrl *ctrl = CtrlAt(idx);
     ctrl->state.store(kActive | kHasObj, std::memory_order_release);
     const uint32_t prev = active_idx.exchange(idx, std::memory_order_acq_rel);
     if (prev != kSnapNoActive && prev != idx) {
@@ -167,7 +175,7 @@ struct SnapObjChannel {
     for (uint32_t spin = 0u;; ++spin) {
       const uint32_t idx = active_idx.load(std::memory_order_acquire);
       if (idx == kSnapNoActive) return false;
-      ObjSlotCtrl *ctrl = CtrlAt(idx);
+      SlotCtrl *ctrl = CtrlAt(idx);
       if (!ctrl) continue;
       uint32_t s = ctrl->state.load(std::memory_order_acquire);
       while ((s & (kActive | kHasObj)) == (kActive | kHasObj) &&
@@ -190,7 +198,7 @@ struct SnapObjChannel {
   }
 
   void DiscardSlot(uint32_t idx, bool constructed) noexcept {
-    ObjSlotCtrl *ctrl = CtrlAt(idx);
+    SlotCtrl *ctrl = CtrlAt(idx);
     if (!ctrl) return;
     if (constructed && ops && ops->destroy) {
       ops->destroy(PayloadAt(idx));
@@ -198,7 +206,7 @@ struct SnapObjChannel {
     ctrl->state.store(0u, std::memory_order_release);
   }
 
-  ~SnapObjChannel() noexcept {
+  ~SnapChannel() noexcept {
     for (uint32_t i = 0u; i < kInlineSlots; ++i) {
       if ((inline_ctrl[i].state.load(std::memory_order_acquire) & kHasObj) !=
               0u &&
@@ -207,65 +215,90 @@ struct SnapObjChannel {
       }
     }
 #if !UMX_SINGLE_CORE_MCU
-    for (uint32_t ov = 0u; ov < kOverflowCount; ++ov) {
-      void *blk = overflow_blocks[ov].load(std::memory_order_acquire);
-      if (blk) {
-        auto *ctrl = static_cast<ObjSlotCtrl *>(blk);
-        if ((ctrl->state.load(std::memory_order_acquire) & kHasObj) != 0u &&
-            ops && ops->destroy) {
-          ops->destroy(static_cast<uint8_t *>(blk) + overflow_payload_off);
+    if (overflow_blocks) {
+      for (uint32_t ov = 0u; ov < kOverflowCount; ++ov) {
+        void *blk = overflow_blocks[ov].load(std::memory_order_acquire);
+        if (blk) {
+          auto *ctrl = static_cast<SlotCtrl *>(blk);
+          if ((ctrl->state.load(std::memory_order_acquire) & kHasObj) != 0u &&
+              ops && ops->destroy) {
+            ops->destroy(static_cast<uint8_t *>(blk) + overflow_payload_off);
+          }
+          pal::FreeAligned(blk);
         }
-        pal::FreeAligned(blk);
       }
     }
 #endif
   }
 };
 
-bool ComputeSnapObjLayout(const RawChannelConfig &cfg, bool /*is_static*/,
-                          EngineLayoutInfo *out) noexcept {
+#if UMX_SINGLE_CORE_MCU
+static_assert(sizeof(SnapChannel) == 64u,
+              "SnapChannel M3 header must stay 64 B (112 B for 16B POD)");
+#endif
+
+bool ComputeSnapLayout(const RawChannelConfig &cfg, bool is_static,
+                       EngineLayoutInfo *out) noexcept {
   const uint32_t slot_align = cfg.payload_align;
   out->param1 =
       static_cast<uint32_t>(AlignUpSize(cfg.payload_size, slot_align));
   out->block_align =
-      std::max(alignof(SnapObjChannel), static_cast<size_t>(slot_align));
-  out->data_off = AlignUpSize(sizeof(SnapObjChannel), slot_align);
-  out->total_bytes = out->data_off +
-                     static_cast<size_t>(SnapObjChannel::kInlineSlots) *
-                         out->param1;
-  out->max_user_bytes = cfg.payload_size;
+      std::max(alignof(SnapChannel), static_cast<size_t>(slot_align));
+  out->data_off = AlignUpSize(sizeof(SnapChannel), slot_align);
+  size_t cur = out->data_off +
+               static_cast<size_t>(SnapChannel::kInlineSlots) * out->param1;
+  out->aux_size = 0u;
 #if !UMX_SINGLE_CORE_MCU
   out->param2 = static_cast<uint32_t>(
-      AlignUpSize(sizeof(SnapObjChannel::ObjSlotCtrl), slot_align));
+      AlignUpSize(sizeof(SnapChannel::SlotCtrl), slot_align));
+  if (!is_static) {
+    out->block_align =
+        std::max(out->block_align, alignof(std::atomic<void *>));
+    cur = AlignUpSize(cur, alignof(std::atomic<void *>));
+    out->aux_size = cur;
+    cur += static_cast<size_t>(SnapChannel::kOverflowCount) *
+           sizeof(std::atomic<void *>);
+  }
+#else
+  (void)is_static;
 #endif
+  out->total_bytes = cur;
+  out->max_user_bytes = cfg.payload_size;
   return true;
 }
 
-ChannelBacking *ConstructSnapObj(void *base_mem, const RawChannelConfig &cfg,
-                                 const EngineLayoutInfo &plan,
-                                 const umx_topic_meta_t * /*meta_ptr*/,
-                                 bool /*is_lossless*/,
-                                 umx_err * /*out_err*/) noexcept {
+ChannelBacking *ConstructSnap(void *base_mem, const RawChannelConfig &cfg,
+                              const EngineLayoutInfo &plan,
+                              const umx_topic_meta_t * /*meta_ptr*/,
+                              bool /*is_lossless*/,
+                              umx_err * /*out_err*/) noexcept {
   auto *raw_bytes = static_cast<uint8_t *>(base_mem);
-  auto *s = ::new (base_mem) SnapObjChannel();
+  auto *s = ::new (base_mem) SnapChannel();
   s->ops = cfg.object_ops;
   s->payload_size = cfg.payload_size;
-  s->payload_align = cfg.payload_align;
   s->slot_stride = plan.param1;
   s->inline_slots_base = raw_bytes + plan.data_off;
 #if !UMX_SINGLE_CORE_MCU
+  s->payload_align = cfg.payload_align;
   s->overflow_payload_off = plan.param2;
+  if (plan.aux_size != 0u) {
+    s->overflow_blocks =
+        reinterpret_cast<std::atomic<void *> *>(raw_bytes + plan.aux_size);
+    for (uint32_t ov = 0u; ov < SnapChannel::kOverflowCount; ++ov) {
+      ::new (&s->overflow_blocks[ov]) std::atomic<void *>(nullptr);
+    }
+  }
 #endif
   return &s->base;
 }
 
-void DestroySnapObj(ChannelBacking *b) noexcept {
-  reinterpret_cast<SnapObjChannel *>(b)->~SnapObjChannel();
+void DestroySnap(ChannelBacking *b) noexcept {
+  reinterpret_cast<SnapChannel *>(b)->~SnapChannel();
 }
 
-bool SeedSnapObj(ChannelBacking *b, umx_init_fn_t init_fn,
-                 const RawChannelConfig & /*cfg*/) noexcept {
-  auto *s = reinterpret_cast<SnapObjChannel *>(b);
+bool SeedSnap(ChannelBacking *b, umx_init_fn_t init_fn,
+              const RawChannelConfig & /*cfg*/) noexcept {
+  auto *s = reinterpret_cast<SnapChannel *>(b);
   uint32_t idx = 0u;
   if (!s->AcquireWriteSlot(&idx)) return false;
   init_fn(s->PayloadAt(idx));
@@ -273,21 +306,26 @@ bool SeedSnapObj(ChannelBacking *b, umx_init_fn_t init_fn,
   return true;
 }
 
-umx_err GetSnapObjTopic(ChannelBacking *b, void *out_buf) noexcept {
-  auto *s = reinterpret_cast<SnapObjChannel *>(b);
+umx_err GetSnapTopic(ChannelBacking *b, void *out_buf) noexcept {
+  auto *s = reinterpret_cast<SnapChannel *>(b);
   if (b->hot.published_count.load(std::memory_order_acquire) == 0u) {
     return UMX_ERR_EMPTY;
   }
-  if (!s->ops || !s->ops->copy_assign) return UMX_ERR_UNSUPPORTED;
+  if (s->ops && !s->ops->copy_assign) return UMX_ERR_UNSUPPORTED;
   uint32_t idx = 0u;
   if (!s->AcquireReadPin(&idx)) return UMX_ERR_EMPTY;
-  s->ops->copy_assign(out_buf, s->PayloadAt(idx));
+  void *src = s->PayloadAt(idx);
+  if (s->ops) {
+    s->ops->copy_assign(out_buf, src);
+  } else {
+    ::memcpy(out_buf, src, s->payload_size);
+  }
   s->UnpinSlot(idx);
   return UMX_OK;
 }
 
-umx_err LoanSnapObj(ChannelBacking *b, LoanBase *out) noexcept {
-  auto *s = reinterpret_cast<SnapObjChannel *>(b);
+umx_err LoanSnap(ChannelBacking *b, LoanBase *out) noexcept {
+  auto *s = reinterpret_cast<SnapChannel *>(b);
   uint32_t idx = 0u;
   if (!s->AcquireWriteSlot(&idx)) return UMX_ERR_BUSY;
   RetainBacking(b);
@@ -295,27 +333,38 @@ umx_err LoanSnapObj(ChannelBacking *b, LoanBase *out) noexcept {
   EngineAccess::LoanUserPtr(*out) = s->PayloadAt(idx);
   EngineAccess::LoanCapacity(*out) = s->payload_size;
   EngineAccess::LoanSlotIdx(*out) = idx;
-  EngineAccess::LoanKind(*out) = EngineAccess::kLoanSnapObj;
+  EngineAccess::LoanKind(*out) = EngineAccess::kLoanSnap;
+  EngineAccess::LoanUsesSbo(*out) = false;
   EngineAccess::LoanConstructed(*out) = false;
   EngineAccess::LoanErr(*out) = UMX_OK;
   return UMX_OK;
 }
 
-umx_err SendSnapObjLoan(ChannelBacking *b, LoanBase *loan,
-                        uint32_t /*var_len*/) noexcept {
+umx_err SendSnapLoan(ChannelBacking *b, LoanBase *loan,
+                     uint32_t /*var_len*/) noexcept {
   EngineAccess::LoanConstructed(*loan) = false;
-  reinterpret_cast<SnapObjChannel *>(b)->PublishSlot(
+  reinterpret_cast<SnapChannel *>(b)->PublishSlot(
       EngineAccess::LoanSlotIdx(*loan), /*notify=*/true);
   return UMX_OK;
 }
 
-void DiscardSnapObjLoan(ChannelBacking *b, LoanBase *loan) noexcept {
-  reinterpret_cast<SnapObjChannel *>(b)->DiscardSlot(
+void DiscardSnapLoan(ChannelBacking *b, LoanBase *loan) noexcept {
+  reinterpret_cast<SnapChannel *>(b)->DiscardSlot(
       EngineAccess::LoanSlotIdx(*loan), EngineAccess::LoanConstructed(*loan));
 }
 
-umx_err PublishSnapObj(ChannelBacking *b, void *src, bool is_move) noexcept {
-  auto *s = reinterpret_cast<SnapObjChannel *>(b);
+umx_err PublishSnapFixed(ChannelBacking *b, const void *data,
+                         size_t size) noexcept {
+  auto *s = reinterpret_cast<SnapChannel *>(b);
+  uint32_t idx = 0u;
+  if (!s->AcquireWriteSlot(&idx)) return UMX_ERR_BUSY;
+  ::memcpy(s->PayloadAt(idx), data, size);
+  s->PublishSlot(idx, /*notify=*/true);
+  return UMX_OK;
+}
+
+umx_err PublishSnapObject(ChannelBacking *b, void *src, bool is_move) noexcept {
+  auto *s = reinterpret_cast<SnapChannel *>(b);
   if (!s->ops) return UMX_ERR_UNSUPPORTED;
   if (is_move ? !s->ops->move_construct : !s->ops->copy_construct) {
     return UMX_ERR_UNSUPPORTED;
@@ -331,54 +380,72 @@ umx_err PublishSnapObj(ChannelBacking *b, void *src, bool is_move) noexcept {
   return UMX_OK;
 }
 
-umx_err TryRecvSnapObj(SubscriberBase *sub, void *dst, SampleMeta *meta_out,
-                       bool /*latest_only*/, bool construct) noexcept {
+umx_err TryRecvSnapImpl(SubscriberBase *sub, void *dst, SampleMeta *meta_out,
+                        bool is_object, bool construct) noexcept {
   ChannelBacking *b = EngineAccess::SubBacking(*sub);
-  auto *s = reinterpret_cast<SnapObjChannel *>(b);
+  auto *s = reinterpret_cast<SnapChannel *>(b);
   const uint32_t pub1 =
       b->hot.published_count.load(std::memory_order_acquire);
   if (pub1 == 0u || pub1 == EngineAccess::SubNextSeq(*sub)) {
     return UMX_ERR_EMPTY;
   }
   const auto copy_fn =
-      construct ? (s->ops ? s->ops->copy_construct : nullptr)
-                : (s->ops ? s->ops->copy_assign : nullptr);
-  if (!copy_fn) return UMX_ERR_UNSUPPORTED;
+      (is_object && s->ops)
+          ? (construct ? s->ops->copy_construct : s->ops->copy_assign)
+          : nullptr;
+  if (is_object && !copy_fn) return UMX_ERR_UNSUPPORTED;
+
   uint32_t idx = 0u;
   if (!s->AcquireReadPin(&idx)) return UMX_ERR_EMPTY;
-  copy_fn(dst, s->PayloadAt(idx));
+  void *src = s->PayloadAt(idx);
+  if (is_object) {
+    copy_fn(dst, src);
+  } else {
+    ::memcpy(dst, src, s->payload_size);
+  }
   s->UnpinSlot(idx);
   RecordSnapConsume(pub1, sub);
   if (meta_out) meta_out->payload_len = s->payload_size;
   return UMX_OK;
 }
 
+umx_err TryRecvSnapFixed(SubscriberBase *sub, void *out, size_t /*size*/,
+                         SampleMeta *meta_out,
+                         bool /*latest_only*/) noexcept {
+  return TryRecvSnapImpl(sub, out, meta_out, false, false);
+}
+
+umx_err TryRecvSnapObject(SubscriberBase *sub, void *dst, SampleMeta *meta_out,
+                          bool /*latest_only*/, bool construct) noexcept {
+  return TryRecvSnapImpl(sub, dst, meta_out, true, construct);
+}
+
 }  // namespace
 }  // namespace detail
 }  // namespace umx
 
-extern "C" const struct umx_engine_ops_s umx_engine_snap_obj_ops = {
-    umx::detail::EngineKind::kSnapObj,
-    &umx::detail::ComputeSnapObjLayout,
-    &umx::detail::ConstructSnapObj,
-    &umx::detail::DestroySnapObj,
-    &umx::detail::SeedSnapObj,
+extern "C" const struct umx_engine_ops_s umx_engine_snap_ops = {
+    umx::detail::EngineKind::kSnap,
+    &umx::detail::ComputeSnapLayout,
+    &umx::detail::ConstructSnap,
+    &umx::detail::DestroySnap,
+    &umx::detail::SeedSnap,
     &umx::detail::AttachSnapSub,
     nullptr,
     nullptr,
     &umx::detail::SnapHasData,
     nullptr,
-    &umx::detail::GetSnapObjTopic,
+    &umx::detail::GetSnapTopic,
+    &umx::detail::LoanSnap,
+    &umx::detail::LoanSnap,
     nullptr,
-    &umx::detail::LoanSnapObj,
+    &umx::detail::SendSnapLoan,
+    &umx::detail::DiscardSnapLoan,
+    &umx::detail::PublishSnapFixed,
+    &umx::detail::PublishSnapObject,
     nullptr,
-    &umx::detail::SendSnapObjLoan,
-    &umx::detail::DiscardSnapObjLoan,
-    nullptr,
-    &umx::detail::PublishSnapObj,
-    nullptr,
-    nullptr,
-    &umx::detail::TryRecvSnapObj,
+    &umx::detail::TryRecvSnapFixed,
+    &umx::detail::TryRecvSnapObject,
     nullptr,
     nullptr,
 };

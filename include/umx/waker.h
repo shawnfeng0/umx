@@ -43,12 +43,6 @@
 extern "C" {
 #endif
 
-typedef enum {
-  UMX_DISPATCHER_LAZY = 0,          /**< Auto-start dispatcher thread on first wait/waker */
-  UMX_DISPATCHER_EXPLICIT_ONLY = 1, /**< Return UMX_ERR_STATE unless StartDispatcher() called */
-  UMX_DISPATCHER_EXTERNAL = 2,      /**< Never spawn dispatcher thread; user calls DrainDispatcher() */
-} umx_dispatcher_mode_t;
-
 typedef struct {
   size_t stack_bytes;   /**< 0 => UMX_DISPATCHER_STACK_BYTES_DEFAULT */
   void *stack_buf;      /**< Optional static stack buffer (zero-heap mode) */
@@ -90,12 +84,9 @@ static inline umx_waker_t umx_waker_callback(umx_ready_fn fn, void *ctx,
 }  // extern "C"
 
 namespace umx {
-
-enum class DispatcherMode : uint8_t {
-  kLazy = UMX_DISPATCHER_LAZY,
-  kExplicitOnly = UMX_DISPATCHER_EXPLICIT_ONLY,
-  kExternal = UMX_DISPATCHER_EXTERNAL,
-};
+namespace pal {
+class WakeEvent;
+}  // namespace pal
 
 struct DispatcherOptions {
   size_t stack_bytes{0u};
@@ -113,6 +104,17 @@ struct NotifyStats {
 inline umx_waker_t MakeCallbackWaker(umx_ready_fn fn, void *ctx,
                                      void *sub_token = nullptr) noexcept {
   return umx_waker_callback(fn, ctx, sub_token);
+}
+
+inline umx_waker_t MakeWakeEventWaker(pal::WakeEvent *ev,
+                                      void *sub_token = nullptr) noexcept {
+  umx_waker_t w{};
+  w.priv_on_ready_ = nullptr;
+  w.priv_ctx_ = ev;
+  w.priv_sub_token_ = sub_token;
+  w.priv_extra_ = 0u;
+  w.priv_kind_ = 1u;
+  return w;
 }
 
 }  // namespace umx

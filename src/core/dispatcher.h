@@ -112,19 +112,8 @@ class NotifyHub {
   NotifyHub(const NotifyHub &) = delete;
   NotifyHub &operator=(const NotifyHub &) = delete;
 
-  umx_err Configure(const DispatcherOptions &opts, DispatcherMode mode,
-                    uint32_t event_ring_cap = 0u) noexcept;
-
-  DispatcherMode mode() const noexcept { return mode_; }
-  const DispatcherOptions &default_opts() const noexcept {
-    return default_opts_;
-  }
   bool running() const noexcept {
     return state_.load(std::memory_order_acquire) == kRunning;
-  }
-  bool NeedLazyRetry() const noexcept {
-    return mode_ == DispatcherMode::kLazy &&
-           state_.load(std::memory_order_acquire) == kNone;
   }
 
   umx_err StartDispatcher(const DispatcherOptions *override_opts,
@@ -132,7 +121,6 @@ class NotifyHub {
   void StopDispatcher() noexcept;
   void Shutdown() noexcept;
   void ResetForReuse() noexcept;
-  umx_err DrainExternal() noexcept;
 
   umx_err RegisterWatcher(ChannelHotHeader *hot, WatcherNode *node,
                           const umx_waker_t &waker, bool wake_on_add) noexcept;
@@ -195,7 +183,6 @@ class NotifyHub {
   void UnlinkWatcher(TopicNotifySlot *slot, WatcherNode *node) noexcept;
   void ReleaseWatcherRef(TopicNotifySlot *slot) noexcept;
   void UnlinkAndReleaseRef(TopicNotifySlot *slot, WatcherNode *n) noexcept;
-
   void PushPendingAddLocked(WatcherNode *node) noexcept;
   WatcherNode *PopPendingAddLocked() noexcept;
   bool RemovePendingAddLocked(WatcherNode *target) noexcept;
@@ -233,7 +220,6 @@ class NotifyHub {
   std::atomic<uint32_t> stop_requested_{0u};
   std::atomic<uint32_t> disp_tid_lo_{0u};
   std::atomic<uint32_t> disp_tid_hi_{0u};
-  std::atomic<uint32_t> external_draining_{0u};
   std::atomic<uint32_t> rescan_all_count_{0u};
   std::atomic<uint32_t> dispatched_events_{0u};
 
@@ -243,15 +229,11 @@ class NotifyHub {
 
   pal::Thread thread_{};
   WatcherNode *cur_iter_next_{nullptr};
-
-  DispatcherMode mode_{DispatcherMode::kLazy};
-  DispatcherOptions default_opts_{};
 };
 
 /// Single process-wide NotifyHub accessors.
 NotifyHub *DefaultNotifyHub() noexcept;
 NotifyHub *DefaultNotifyHubIfReady() noexcept;
-NotifyHub *EnsureDefaultNotifyHub() noexcept;
 void ResetDefaultNotifyHub() noexcept;
 
 /// Publish-side / ISR-safe notification hook operating on ChannelHotHeader.
@@ -270,17 +252,6 @@ enum WakerAdapterKind : uint8_t {
   kWakerZephyrSem = 6u,
   kWakerZephyrPoll = 7u,
 };
-
-inline umx_waker_t MakeDirectWakeEventWaker(pal::WakeEvent *ev,
-                                            void *sub_token = nullptr) noexcept {
-  umx_waker_t w{};
-  w.priv_on_ready_ = nullptr;
-  w.priv_ctx_ = ev;
-  w.priv_sub_token_ = sub_token;
-  w.priv_extra_ = 0u;
-  w.priv_kind_ = kWakerWakeEvent;
-  return w;
-}
 
 /// Test-only fault injection for dispatcher thread start failures (Plan A).
 void SetDispatcherStartFailCountForTest(uint32_t fail_count) noexcept;
