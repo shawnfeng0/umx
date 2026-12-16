@@ -4,99 +4,132 @@
 
 English | [中文](README_CN.md)
 
-**UMX** is a lightweight, zero-codegen, lock-free messaging framework for **embedded RTOS** and **robotics** systems. Built on [`zeroring`](https://github.com/ShawnFeng0/zeroring), UMX unifies **typed POD & non-trivial C++ objects (`umx::Topic<T>`)**, **variable-length zero-copy blobs (`BytesTopic`)**, **ISR-safe coalescing notification (`WakeEvent` / `NotifyHub` / `Waker`)**, **pure C11 ABI (`<umx/umx_c.h>`)**, and **zero-heap shared work queues (`umx_wq`)** using **32-bit lock-free atomics only**.
-
-> **v0.1.0** is a clean-slate in-process / RTOS release evolved from the ideas of [uORB](https://github.com/ShawnFeng0/uorb), keeping zero API compatibility with uORB. Multi-process SHM & `umx-cli` (archived at `archive/v0.2.1-shm`), `umx_link`, dynamic group watching, and aggregate STL reflection codecs are deferred to incremental v2 extensions after v0.1.0.
+**UMX** is a self-contained, zero-codegen, zero-heap C11 core and C++17 zero-vtable messaging library for **Linux**, **macOS**, **Zephyr**, and **Apache NuttX**. It supports POD states, overwrite streams, lossless queues (with zero-subscriber boot retention), competing worker pools, non-trivial/move-only C++ objects, and variable-length zero-copy byte frames in **`2,644` core lines** and **`7,760–7,860 B` ARM Cortex-M3 Flash (`.text + .data`)**.
 
 ## Key Highlights
 
-- **Zero code generation & cross-language macro contracts**:
-  - Publish wire-safe C/C++ `struct`s directly (with compile-time GCC/Clang-normalized `TypeHash<T>()` and `UMX_ASSERT_WIRE_POD`) or non-trivial C++ objects (`std::shared_ptr`, `std::string`, move-only `std::unique_ptr`) through the **same** lock-free `Topic<T>` API.
-  - Shared C11/C++17 contracts via `UMX_DECLARE_TOPIC` / `UMX_DEFINE_TOPIC(name, T, depth [, UMX_BACKPRESSURE|UMX_LOSSLESS] [, UMX_INIT(...)])` and `UMX_DEFINE_BYTES_TOPIC(name, bytes [, flags])`, with lazy per-`Node` `UMX_INIT(...)` and `umx::Get()` / `umx_topic_get()`.
-- **Six split zero-boilerplate internal engines (dead-code stripped via `--gc-sections`)**:
-  - `node.cc` dispatches strictly through compact `const umx_engine_ops_s*` vtables (`umx_engine_{snap_u32,snap_pod,snap_obj,slot_fixed,slot_bytes,mpmc_ring}_ops`) + lazy `g_notify_ops`: polling-only binaries omit unused engines, `NotifyHub`, `Wake`, `EventLoop`, and C ABI entirely.
-  - `SnapU32` (`depth=1`, POD `<= 4 B`, single-instruction wait-free 32-bit atomic; **40 B** on Cortex-M3),
-  - `SnapPod` (`depth=1`, multi-word POD, lock-free slot swapping),
-  - `SnapObj` (`depth=1`, copyable non-trivial C++ objects with atomic refcounts),
-  - `SlotFixed` & `SlotBytes` (`flags == 0`, fixed POD and zero-copy multi-slot variable-length broadcast rings via `zeroring::detail::SlotPubSubRingCore`),
-  - `MpmcRing` (`UMX_BACKPRESSURE` / `UMX_LOSSLESS` POD & Bytes rings and queued/move-only C++ objects via `zeroring::detail::MpmcRingCore` + `ObjectTypeOps` with Scheme X embedded intrusive `GroupSlot` — zero per-channel reader pool).
-- **ISR-safe notification, `Waker`, `WaitAny`, and zero-thread `EventLoop`**:
-  - Zero-RMW publish fast path when no watchers are registered (`notify_flags == 0`).
-  - `umx::pal::WakeEvent::Signal()` is lock-free and safe from threads, POSIX signals, and ARM Cortex-M NVIC ISRs.
-  - `WakerRegistration` supports both vetted direct zero-thread adapters (`<umx/waker_posix.h>` Linux `eventfd` / POSIX `sem_t`; `<umx/waker_rtos.h>` Keil RTX5 / Zephyr) and `MakeCallbackWaker` dispatched via `NotifyHub` (`DispatcherMode::{kLazy, kExplicitOnly, kExternal}`), plus multi-channel `umx::WaitAny(items, ...)`.
-  - Three-in-one zero-thread `EventLoop` (`OnData`, `OnDataWithDeadline`, phase-aligned `AddPeriodic`) and explicit `AsyncDispatcher`.
-- **Clean public header boundary & embedded discipline**:
-  - Core headers (`node.h`, `topic.h`, `topic_macros.h`, `waker.h`, `umx_c.h`) compile with `-Iinclude` alone — zero `<umx_pal/pal.h>`, zero `<zeroring/...>`, zero OS/POSIX header leakage.
-  - `-fno-exceptions -fno-rtti`, zero STL containers in library code, `0 __atomic_*_8`, and `0 __cxa_guard_*` on ARM Cortex-M3.
-- **Extensible serialization hook & companion RTOS work queue**:
-  - Pluggable `umx::Codec<T>` hook (`PublishEncoded` / `TryRecvDecoded`) plus `RawSubscriber` / `ListTopics` / `Encoding` / `TopicInfo` metadata retained cleanly for zero-break v2 extensions.
-  - `umx::wq::WorkQueue` (`components/umx_wq/`): zero-heap priority work queue with `TypedSubWorkItem` / `BytesSubWorkItem` (`auto_attach` via `WakerRegistration`).
+- **Self-Contained Zero-Heap C11 Core (`<= 3,000` LOC / `<= 25 KiB` Flash)**:
+  - Zero external ring or platform libraries; standard POSIX primitives (`<pthread.h>`, `<time.h>`, `<unistd.h>`) live strictly in private `src/umx_os_posix.h`.
+  - Pure C11 targets compile and run with **zero `libstdc++`/`libc++` dependencies** (`-std=c11 -Wall -Wextra -Wshadow -Werror`).
+  - Zero heap allocations, zero core background threads, and no fixed limits on concurrent publishers, subscribers, or waiters.
+- **Unified Macros & Type-Safe C++17 Handles (`-fno-exceptions -fno-rtti`)**:
+  - Cross-language topic definitions in [`<umx/umx.h>`](include/umx/umx.h): `UMX_DECLARE_TOPIC` / `UMX_DEFINE_TOPIC(name, T, depth [, mode] [, UMX_INIT(...)])`, `UMX_DECLARE_BYTES` / `UMX_DEFINE_BYTES(name, bytes [, mode])`, and stack/struct-local `UMX_TOPIC_STORAGE` / `UMX_BYTES_STORAGE`.
+  - Stack-friendly C++17 RAII wrappers in [`<umx/topic.hpp>`](include/umx/topic.hpp): `umx::Topic<T, Depth, Mode>`, `umx::BytesTopic<Cap, Mode>`, `Publisher`, `Subscriber`, `Loan`, `BytesLoan`, `View`, `BytesView`, `Advertise`, `Subscribe`, and `StateGet`.
+- **Five Clear Execution Modes Across POD, Non-POD & Bytes**:
+  - **`depth == 1` (`STATE_PP` / `STATE_OBJ`)**: Wait-free/optimistic reads (`umx_state_get` / `StateGet`); `STATE_PP` (`8 B` M3 metadata) returns `UMX_ERR_BUSY` only on multi-writer collision (readers never block writers) and supports compile-time `UMX_INIT(...)`; `STATE_OBJ` supports copyable C++ types in 3 static slots.
+  - **`UMX_OVERWRITE` (`depth > 1` or `Bytes`)**: Slow readers never block writers; evictor advances lagging cursors cleanly without `pin` and reports exact `DroppedBytes()`.
+  - **`UMX_LOSSLESS`**: Retains early messages when `0` subscribers exist (`g0`), rejects new writes with `UMX_ERR_FULL` without copying payload when full, advances `g0` on `1 -> 0` subscriber detach, and supports zero-copy `Loan(max)` with tail shrink (`Send(actual)`), `Cancel`, and `BytesView`.
+  - **`UMX_COMPETING`**: Lock-free CAS consumption across multiple worker threads (supports move-only types such as `std::unique_ptr`) with single-waiter wakeup relay for thread pools.
+- **Standalone Multi-Topic Waiting (`umx_poll`)**:
+  - [`components/umx_poll/`](components/umx_poll/include/umx_poll/poll.h) implements reusable `umx_waitset_t` and `umx_wait_any` solely on UMX's four public waker hooks (`umx_attach_waker`, `umx_detach_waker`, `umx_rearm_waker`, `umx_sub_has_data`).
 
 ## Quick Start
 
-### 1. Unified Topic, `UMX_INIT`, `Get`, Zero-Copy `Loan()`, and `EventLoop` (C++17)
+### 1. C++17 State, Queue, Zero-Copy Bytes & Thread Pool ([`topic.hpp`](include/umx/topic.hpp))
 
 ```cpp
-#include <umx/event_loop.h>
-#include <umx/node.h>
-#include <umx/topic_macros.h>
-#include <umx_pal/pal.h>
+#include <umx/topic.hpp>
 
-struct ImuSample {
-  static constexpr uint32_t kSchemaVersion = 1u;
-  uint32_t seq;
-  float gyro[3];
+struct SensorCfg {
+  uint32_t rate_hz;
+  float    scale;
 };
-UMX_ASSERT_WIRE_POD(ImuSample, 16);
 
-UMX_DEFINE_TOPIC(imu_data, ImuSample, 8u);
-UMX_DEFINE_TOPIC(sys_mode, uint32_t, 1u, UMX_INIT(100u));
+UMX_DEFINE_TOPIC(sensor_cfg, SensorCfg, 1, UMX_INIT({200u, 0.01f}));
+UMX_DEFINE_TOPIC(imu_stream, uint32_t, 4, UMX_OVERWRITE);
 
 int main() {
-  uint32_t mode = 0u;
-  (void)umx::Get(UMX_ID(sys_mode), &mode);  // 100u (lazy init per Node)
+  SensorCfg cfg{};
+  (void)umx::StateGet(UMX_ID(sensor_cfg), &cfg);  // 200 Hz from UMX_INIT
 
-  auto pub = umx::Advertise(UMX_ID(imu_data));
-  auto sub = umx::Subscribe(UMX_ID(imu_data));
+  auto pub = umx::Advertise(UMX_ID(imu_stream));
+  auto sub = umx::Subscribe(UMX_ID(imu_stream), umx::Start::kOldest);
 
-  umx::EventLoop loop;
-  loop.OnDataWithDeadline(
-      sub, 100ULL * umx::pal::kNsPerMs,
-      [](const ImuSample &s) { (void)s; /* handle data */ },
-      []() { /* watchdog timeout */ });
-  loop.AddPeriodic(10ULL * umx::pal::kNsPerMs, [&]() {
-    if (auto loan = pub.Loan()) {
-      loan->seq++;
-      (void)loan.Send();
-    }
-  });
-  (void)loop.RunOnce(200ULL * umx::pal::kNsPerMs);
+  for (uint32_t i = 1u; i <= 8u; ++i) {
+    (void)pub.Publish(i);
+  }
+
+  uint32_t seq = 0u;
+  while (sub.TryRecv(&seq) == umx::Err::kOk) {
+    /* sub.DroppedBytes() tracks overwritten ring bytes */
+  }
   return 0;
 }
 ```
 
-### 2. Pure C11 ABI (`<umx/umx_c.h>`)
+### 2. Pure C11 with Local Storage & `umx_wait_any` ([`umx.h`](include/umx/umx.h), [`poll.h`](components/umx_poll/include/umx_poll/poll.h))
 
-See [examples/c_api_demo.c](examples/c_api_demo.c), [examples/unified_topics_demo.cc](examples/unified_topics_demo.cc), [examples/zero_copy_bytes.cc](examples/zero_copy_bytes.cc), and [examples/multiplex_and_callbacks_demo.cc](examples/multiplex_and_callbacks_demo.cc).
+```c
+#include <umx/umx.h>
+#include <umx_poll/poll.h>
+
+typedef struct { uint32_t id; int32_t val; } c_sample_t;
+
+int main(void) {
+  UMX_TOPIC_STORAGE(c_sample_t, 1) st_storage;
+  UMX_TOPIC_STORAGE(c_sample_t, 4) q_storage;
+  const umx_topic_t *t_st = UMX_TOPIC_INIT(&st_storage, UMX_OVERWRITE);
+  const umx_topic_t *t_q  = UMX_TOPIC_INIT(&q_storage, UMX_LOSSLESS);
+
+  umx_pub_t pub = UMX_PUB_INIT;
+  umx_sub_t sub = UMX_SUB_INIT;
+  umx_waitset_t ws = UMX_WAITSET_INIT;
+
+  umx_open_pub(t_q, &pub);
+  umx_open_sub(t_q, UMX_START_OLDEST, &sub);
+  umx_waitset_init(&ws);
+
+  c_sample_t s = { 1u, 42 };
+  umx_publish(&pub, &s, sizeof(s));
+
+  umx_poll_item_t items[1] = { UMX_POLL_ITEM(&sub) };
+  size_t ready = 0u;
+  if (umx_wait_any(&ws, items, 1u, UMX_MS(50), &ready) == UMX_OK && items[0].ready) {
+    (void)umx_try_recv(&sub, &s, sizeof(s), NULL);
+  }
+
+  (void)t_st;
+  umx_waitset_destroy(&ws);
+  umx_close_sub(&sub);
+  umx_close_pub(&pub);
+  return 0;
+}
+```
+
+## End-to-End Examples
+
+| # | Scenario | Source |
+|---|---|---|
+| 1 | POD `STATE_PP` + `UMX_INIT` & `UMX_OVERWRITE` `DroppedBytes` | [examples/01_sensor_overwrite.cc](examples/01_sensor_overwrite.cc) |
+| 2 | `UMX_LOSSLESS` 0-subscriber boot retention & drop-new `kFull` | [examples/02_boot_log_storage.cc](examples/02_boot_log_storage.cc) |
+| 3 | `UMX_LOSSLESS` ordered command delivery & `1 -> 0` `g0` handoff | [examples/03_lossless_command_queue.cc](examples/03_lossless_command_queue.cc) |
+| 4 | Member-embedded `umx::Topic<Task, 32, umx::Mode::kCompeting>` thread pool | [examples/04_thread_pool.cc](examples/04_thread_pool.cc) |
+| 5 | `BytesView` frame parser dispatching to downstream state + worker pool | [examples/05_parse_dispatch_pool.cc](examples/05_parse_dispatch_pool.cc) |
+| 6 | External callback worker thread with `umx_attach_waker` + `umx_rearm_waker` | [examples/06_external_callback_thread.cc](examples/06_external_callback_thread.cc) |
+| 7 | Zero-copy `BytesLoan` shrink-on-send, `Cancel`, and `BytesView` | [examples/07_zero_copy_bytes_stream.cc](examples/07_zero_copy_bytes_stream.cc) |
+| 8 | Pure `-std=c11` local `UMX_TOPIC_STORAGE`, idempotent cleanup & `umx_wait_any` | [examples/08_pure_c11_and_wait_any.c](examples/08_pure_c11_and_wait_any.c) |
+| 9 | Cortex-M3 POSIX RTOS 8/8 smoke suite (Zephyr v3.7.0 + Apache NuttX) | [tests/rtos/umx_rtos_smoke.cc](tests/rtos/umx_rtos_smoke.cc) |
 
 ## Build, Test & Install
 
-### Host Build & Tests (Linux / macOS)
+### Host Build, Tests & Core Gates (Linux / macOS)
 
 ```bash
+# 1. Core LOC (<= 3,000), header hygiene & Cortex-M3 Flash/symbol gates
+timeout 60 bash scripts/check_core_gates.sh
+
+# 2. Build library, all 13 tests/examples, and benchmark
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DUMX_BUILD_TESTS=ON -DUMX_BUILD_EXAMPLES=ON
-cmake --build build -j
+cmake --build build --parallel
 timeout 60 ctest --test-dir build --output-on-failure
 
-# Run examples & latency benchmark
-timeout 30 ./build/example_unified_topics_demo
-timeout 30 ./build/example_multiplex_and_callbacks_demo
-timeout 30 ./build/example_c_api_demo
+# 3. Verify pure C11 linkage and run microbenchmark
+! ldd build/umx_c_test | grep -Eq 'libstdc\+\+|libc\+\+'
 timeout 30 ./build/umx_bench
 ```
 
-### Downstream CMake Consumption (`find_package(umx)`)
+### Downstream CMake Consumption (`find_package(umx CONFIG REQUIRED)`)
 
 ```bash
 cmake --install build --prefix /opt/umx
@@ -104,32 +137,35 @@ cmake --install build --prefix /opt/umx
 
 ```cmake
 find_package(umx CONFIG REQUIRED)
-target_link_libraries(my_app PRIVATE umx::umx)  # optionally umx::umx_wq
+target_link_libraries(my_app PRIVATE umx::umx umx::umx_poll)
 ```
 
-### ARM Cortex-M3 RTOS QEMU Verification (Zephyr, Apache NuttX, Keil RTX5)
+### ARM Cortex-M3 RTOS QEMU Verification (Zephyr & Apache NuttX)
 
 ```bash
-timeout 180 bash tests/rtos/run_rtos_qemu.sh   # Zephyr v3.7.0 + Apache NuttX
-timeout 120 bash tests/rtos/run_rtx5_qemu.sh   # Native Keil RTX5 PAL + NVIC ISR + UMX smoke
+timeout 180 bash tests/rtos/run_rtos_qemu.sh
 ```
 
-## Verified Performance & Cortex-M3 Footprints (v0.1.0)
+## Measured Performance & Cortex-M3 Footprints
 
 | Metric | Measured Result | Environment |
 |---|---:|---|
-| `SlotRing` (`depth=16`, 32B `Publish + TryRecv`, P50 / P99) | **0.106 µs / 0.111 µs** | Linux x86_64, Release |
-| `MpmcRing` (`UMX_BACKPRESSURE`, 32B `Publish + TryRecv`, P50 / P99) | **0.250 µs / 0.353 µs** | Linux x86_64, Release |
-| Cortex-M3 handle & channel footprints | `meta=24B pub=8B sub=40B snap_u32=40B snap_pod=116B slot4=285B` | `arm-none-eabi-g++` |
-| Zephyr v3.7.0 Cortex-M3 full 14/14 smoke ELF | **79,820 B (78.0 KiB) Flash / 38,936 B RAM** | QEMU `qemu_cortex_m3` |
-| Apache NuttX Cortex-M3 full 14/14 smoke ELF | **137,953 B text / 27,736 B RAM** (`0 __atomic_*_8`, `0 __cxa_guard_*`) | QEMU `lm3s6965evb` |
-| Apache NuttX Cortex-M3 minimal polling-only (`SnapU32` + `SlotFixed`, `--gc-sections`) | **81,173 B text / 16,260 B RAM** (`0 NotifyHub / Mpmc / EventLoop`) | `arm-none-eabi-ld` |
-| Keil RTX5 Cortex-M3 PAL (6/6 incl. NVIC ISR) + UMX (14/14, `-Os`) | **82,920 B text / 104,384 B RAM** (`0 __atomic_*_8`, `0 __cxa_guard_*`) | QEMU `mps2-an385` |
+| Core source line count (`umx.h`, `topic.hpp`, `src/umx_*`) | **2,644 lines** (`<= 3,000`) | `scripts/check_core_gates.sh` |
+| `STATE_PP` (`32 B` `Publish` / `StateGet`) | **29.2 ns / 9.2 ns per op** | Linux x86_64, GCC Release |
+| `STATE_OBJ` (`Emplace` / `StateGet`) | **58.9 ns / 31.4 ns per op** | Linux x86_64, GCC Release |
+| Queue roundtrip (`OVERWRITE` / `LOSSLESS` / `COMPETING`) | **175.2 / 156.7 / 149.7 ns/op** | Linux x86_64, GCC Release |
+| Zero-copy `BytesLoan(64) -> Send(32) -> BytesView` roundtrip | **180.6 ns/op** | Linux x86_64, GCC Release |
+| Armed `Recv` wakeup roundtrip (`1,000` msgs) | **3.63 µs/msg** | Linux x86_64, GCC Release |
+| x86_64 `MinSizeRel` archive `.text` (`libumx.a` / `libumx_poll.a`) | **13,801 B / 1,945 B** | `size` |
+| Cortex-M3 struct sizes (`topic/pp/obj/q/ovw/pub/sub`) | **32 / 8 / 20 / 24 / 28 / 4 / 24 B** | `arm-none-eabi-gcc -Os` |
+| Zephyr v3.7.0 C11 core `.text + .data` (full ELF) | **7,760 B** (**34,488 B** Flash / **27,544 B** RAM) | QEMU `qemu_cortex_m3` |
+| Apache NuttX C11 core `.text + .data` (full ELF) | **7,860 B** (**95,433 B** text / **812 B** data / **15,624 B** bss) | QEMU `lm3s6965evb` |
 
 ## Documentation
 
+- Self-Contained Redesign Specification (CN): [docs/designs/self_contained_core_redesign.md](docs/designs/self_contained_core_redesign.md)
+- Layered Architecture Overview: [ARCHITECTURE.md](ARCHITECTURE.md)
+- Engineering Invariants & RTOS Verification Rules: [AGENT.md](AGENT.md)
 - Requirements & Backlog (CN): [docs/requirements.md](docs/requirements.md)
-- Architecture & Design Baseline (CN): [docs/umx_design.md](docs/umx_design.md)
-- Component Architecture Overview: [ARCHITECTURE.md](ARCHITECTURE.md)
-- Engineering Invariants & RTOS Rules: [AGENT.md](AGENT.md)
+- Design Evolution Notes (CN): [docs/umx_design.md](docs/umx_design.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)

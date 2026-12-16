@@ -1,8 +1,8 @@
 # UMX 架构设计文档（Design Baseline & Evolution Notes · v0.1+）
 
 > [!NOTE]
-> 本文档第 1–8 章完整保留了 UMX 从早期架构推演至双后端/跨进程演进的设计理念、反压语义推导与未来多进程 SHM 约束。
-> **已落地的 v0.1.0 代码现状权威基线**（6 个分裂内联引擎、`NotifyHub`/`Waker` 通知架构、C++17 核心、`Topic<T>` / `UMX_BACKPRESSURE` / `UMX_LOSSLESS` / `UMX_INIT` 统一契约、SHM 归档以及已精简移除的 `umx_ev` / `Region` / `easy.h`）请以 [ARCHITECTURE.md](../ARCHITECTURE.md) 与 [docs/requirements.md](requirements.md) 为准。
+> 本文档第 1–8.5 节完整保留了 UMX 从早期架构推演、跨进程演进到 v0.1.0（基线 `57913d3`）的设计推导与历史记录。
+> **当前已落地的自包含 C11/C++17 内核重构权威设计与现状**，请以 [docs/designs/self_contained_core_redesign.md](designs/self_contained_core_redesign.md)、[ARCHITECTURE.md](../ARCHITECTURE.md) 与本文档新增的第 **8.6** 节为准。
 
 > **UMX（µ Message eXchange）** 是面向嵌入式、RTOS 与机器人系统的轻量级通信框架，统一覆盖 **线程内（InProc / RTOS）** 与 **跨进程（SHM 归档预留）** 的 Pub/Sub、事件驱动调度。
 >
@@ -361,3 +361,39 @@ Subscriber ──(侵入式 pending_add_ / 栈 RemoveCmd + ack)─────�
 - 单话题阻塞等待跳过 Dispatcher 的直达快路径；
 - Dispatcher 空闲超时自动销毁回收线程；
 - 多线程竞争抢占同一事件环的完整协作式调度器（v1 已先通过 `DispatcherMode::kExternal` + `DrainDispatcher()` 提供外部驱动接口）。
+
+---
+
+### 8.6 【已落地】自包含 C11/C++17 内核重构（基线 `57913d3` 迁移）
+
+> 状态：**已完成全量重构并经 Gate 1–6 全平台验收**；详细并发不变式、状态机、字节布局与门禁规约见 [docs/designs/self_contained_core_redesign.md](designs/self_contained_core_redesign.md)。
+
+#### 8.6.1 重构动因与定位收敛
+
+在基线 `57913d3` 上，UMX 上层包装（`8,328` 行）与传递包含的 `zeroring` 头文件（`7,009` 行）合计超过 `15,300` 行，Cortex-M3 `-Os` `.text` 达 `39,623 B`，且内部耦合了 `NotifyHub` 后台分发线程、`components/umx_pal`、`components/umx_loop`、`components/umx_wq` 及堆句柄分配。为将核心可维护体量压降至 `<= 3,000` 行（目标 `~2,500`）且 Cortex-M3 核心体积压降至 `<= 25 KiB`，自包含内核执行以下聚焦收敛：
+
+1. **纯 C11 自包含核心 + C++17 零虚表封装**：移除 `zeroring` 依赖，核心收敛为 8 个文件（`include/umx/{umx.h,topic.hpp}` + `src/umx_{internal.h,os_posix.h,stripes.c,state.c,queue.c,api.c}`），物理总行 **2,644** 行；C11 核心（`src/umx_*.c`）直接支持纯 `-std=c11` 链接与零 `libstdc++`/`libc++` 依赖部署。
+2. **直连标准 POSIX 与零核心后台线程**：标准 POSIX 原语（`<pthread.h>`、`<time.h>`、`<unistd.h>`）隔离至私有 `src/umx_os_posix.h` 与外部 `components/umx_poll/src/poll.c`，公共头文件保持 zero-OS-leakage，同一套实现覆盖 Linux、macOS、Zephyr 与 Apache NuttX；核心限定于线程上下文，移除 `NotifyHub` 后台线程、`umx_pal`、`umx_loop`、`umx_wq` 与 Keil RTX5。
+3. **数据面两引擎 + 四模式统一**：`depth == 1` 由 `umx_state.c`（`STATE_PP` 2 槽与 `STATE_OBJ` 3 槽）实现，读写不互锁写；`depth > 1` 与变长 `Bytes` 由 `umx_queue.c` 统一 4 B 帧头非 2 的幂字节环（BipBuffer 不跨尾 `SKIP`、`UMX_OVERWRITE` 慢读不 `pin` + 精确 `dropped_bytes`、`UMX_LOSSLESS` 0 订阅 `g0` 开机保留与 `1 -> 0` 推送、`UMX_COMPETING` 工作线程池 CAS、非覆盖 `Loan` 尾部收缩与 `BytesView`）承载。
+4. **外置多路等待插件 `components/umx_poll`**：基于核心 4 个公开唤醒钩子（`umx_attach_waker` / `umx_detach_waker` / `umx_rearm_waker` / `umx_sub_has_data`）与全局条带 PI 互斥锁 `ARMED` 边沿唤醒，无核心修改地实现 `umx_waitset_t` 与 `umx_wait_any`。
+
+#### 8.6.2 基线 `57913d3` 与重构后实测指标对比
+
+| 维度 | 基线 `57913d3` | 自包含重构后（实测） |
+|---|---:|---:|
+| 核心代码体量 | `8,328`（UMX）+ `7,009`（`zeroring`）= `15,337` 行 | **2,644 行**（`-82.8%`，硬上限 `3,000`） |
+| Cortex-M3 `-Os` 核心 Flash（`.text + .data`） | `39,623 B`（`.text`） | **7,760 B**（Zephyr）/ **7,860 B**（NuttX） |
+| Cortex-M3 完整 Zephyr ELF 占用 | `73,504 B` Flash / `38,752 B` RAM | **34,488 B** Flash / **27,544 B** RAM |
+| 核心堆分配与隐式线程 | 存在 C 句柄/动态溢出堆与 `NotifyHub` 线程 | **0 堆分配**（`-Wl,--wrap=*`）& **0 核心线程** |
+| 话题元数据结构体积（Cortex-M3） | `ChannelBacking` `32 B` + `MpmcRingCore` `168 B` | `umx_topic_t` `32 B` + `STATE_PP 8 B` / `Queue 24–28 B` |
+
+#### 8.6.3 API 与模块迁移映射
+
+| 基线 `57913d3` 组件/接口 | 自包含重构后去向与替代 |
+|---|---|
+| `zeroring` + `src/core/engine_*.cc` | 移除；由 `src/umx_state.c` 与 `src/umx_queue.c` 独立自包含实现 |
+| `components/umx_pal` / Keil RTX5 | 移除；POSIX 原语收敛于私有 `src/umx_os_posix.h`（覆盖 Linux/macOS/Zephyr/NuttX） |
+| `NotifyHub` / `components/umx_loop` / `components/umx_wq` | 移除；同步等待由 `umx_wait` + `components/umx_poll`（`umx_wait_any`）承担，回调调度见 `examples/06` |
+| `<umx/node.h>` / `<umx/topic.h>` / `<umx/topic_macros.h>` / `<umx/umx_c.h>` | 统一收口为纯 C11 [`<umx/umx.h>`](../include/umx/umx.h) 与 C++17 [`<umx/topic.hpp>`](../include/umx/topic.hpp) |
+| `umx::Node` + `umx::Topic` / `BytesTopic` / `UMX_DEFINE_BYTES_TOPIC` | 去掉全局 `Node`/`ProcessRegistry`；直接使用 `umx::Topic<T, Depth, Mode>` / `umx::BytesTopic<Cap, Mode>` 与 `UMX_DEFINE_TOPIC` / `UMX_DEFINE_BYTES` / `UMX_TOPIC_STORAGE` |
+

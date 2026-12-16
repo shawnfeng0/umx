@@ -1,0 +1,285 @@
+#include <umx/topic.hpp>
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+struct PpSample {
+  uint32_t seq;
+  float    gain;
+  uint32_t chk;
+};
+
+UMX_DEFINE_TOPIC(se_pp_init_topic, PpSample, 1, UMX_INIT({42u, 3.5f, 42u ^ 0xA5A5u}));
+UMX_DEFINE_TOPIC(se_pp_empty_topic, PpSample, 1);
+
+struct TrackedNonPod {
+  static std::atomic<int> live;
+  static std::atomic<int> ctors;
+  static std::atomic<int> dtors;
+
+  static std::mutex              gate_mtx;
+  static std::condition_variable gate_cv;
+  static std::atomic<int>        paused_readers;
+  static std::atomic<bool>       release_readers;
+  static std::atomic<uint64_t>   stall_id;
+
+  uint64_t    id = 0u;
+  std::string label;
+
+  TrackedNonPod() noexcept : id(0u) {
+    live.fetch_add(1, std::memory_order_relaxed);
+    ctors.fetch_add(1, std::memory_order_relaxed);
+  }
+  TrackedNonPod(uint64_t i, std::string l) noexcept : id(i), label(std::move(l)) {
+    live.fetch_add(1, std::memory_order_relaxed);
+    ctors.fetch_add(1, std::memory_order_relaxed);
+  }
+  TrackedNonPod(const TrackedNonPod &o) noexcept : id(o.id), label(o.label) {
+    live.fetch_add(1, std::memory_order_relaxed);
+    ctors.fetch_add(1, std::memory_order_relaxed);
+  }
+  TrackedNonPod(TrackedNonPod &&o) noexcept : id(o.id), label(std::move(o.label)) {
+    live.fetch_add(1, std::memory_order_relaxed);
+    ctors.fetch_add(1, std::memory_order_relaxed);
+  }
+  TrackedNonPod &operator=(const TrackedNonPod &o) noexcept {
+    if (this != &o) {
+      if (o.id == stall_id.load(std::memory_order_acquire) && o.id != 0u) {
+        std::unique_lock<std::mutex> lk(gate_mtx);
+        paused_readers.fetch_add(1, std::memory_order_acq_rel);
+        gate_cv.notify_all();
+        gate_cv.wait(lk, []() { return release_readers.load(std::memory_order_acquire); });
+      }
+      id    = o.id;
+      label = o.label;
+    }
+    return *this;
+  }
+  TrackedNonPod &operator=(TrackedNonPod &&o) noexcept {
+    if (this != &o) {
+      id    = o.id;
+      label = std::move(o.label);
+    }
+    return *this;
+  }
+  ~TrackedNonPod() noexcept {
+    live.fetch_sub(1, std::memory_order_relaxed);
+    dtors.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  static void ResetCounters() {
+    live.store(0, std::memory_order_relaxed);
+    ctors.store(0, std::memory_order_relaxed);
+    dtors.store(0, std::memory_order_relaxed);
+    paused_readers.store(0, std::memory_order_relaxed);
+    release_readers.store(false, std::memory_order_relaxed);
+    stall_id.store(0u, std::memory_order_relaxed);
+  }
+};
+
+std::atomic<int>        TrackedNonPod::live{0};
+std::atomic<int>        TrackedNonPod::ctors{0};
+std::atomic<int>        TrackedNonPod::dtors{0};
+std::mutex              TrackedNonPod::gate_mtx;
+std::condition_variable TrackedNonPod::gate_cv;
+std::atomic<int>        TrackedNonPod::paused_readers{0};
+std::atomic<bool>       TrackedNonPod::release_readers{false};
+std::atomic<uint64_t>   TrackedNonPod::stall_id{0u};
+
+TEST(StateEngineTest, StatePpInitStartModesSizeAndEdgeErrors) {
+  PpSample s{};
+  ASSERT_EQ(umx_state_get(UMX_ID(se_pp_init_topic), &s, sizeof(s)), UMX_OK);
+  ASSERT_EQ(s.seq, 42u);
+  ASSERT_FLOAT_EQ(s.gain, 3.5f);
+
+  umx_sub_t sub_old = UMX_SUB_INIT;
+  umx_sub_t sub_tail = UMX_SUB_INIT;
+  ASSERT_EQ(umx_open_sub(UMX_ID(se_pp_init_topic), UMX_START_OLDEST, &sub_old), UMX_OK);
+  ASSERT_EQ(umx_open_sub(UMX_ID(se_pp_init_topic), UMX_START_TAIL, &sub_tail), UMX_OK);
+
+  /* START_TAIL misses initial value; START_OLDEST sees it once and not twice */
+  uint32_t out_len = 0u;
+  PpSample tmp{};
+  ASSERT_EQ(umx_try_recv(&sub_tail, &tmp, sizeof(tmp), &out_len), UMX_ERR_EMPTY);
+
+  /* Undersized buffer returns UMX_ERR_SIZE without advancing cons_pos */
+  uint8_t tiny[2] = {};
+  uint32_t need = 0u;
+  ASSERT_EQ(umx_try_recv(&sub_old, tiny, sizeof(tiny), &need), UMX_ERR_SIZE);
+  ASSERT_EQ(need, sizeof(PpSample));
+  ASSERT_TRUE(umx_sub_has_data(&sub_old));
+
+  ASSERT_EQ(umx_try_recv(&sub_old, &tmp, sizeof(tmp), &out_len), UMX_OK);
+  ASSERT_EQ(tmp.seq, 42u);
+  ASSERT_EQ(umx_try_recv(&sub_old, &tmp, sizeof(tmp), &out_len), UMX_ERR_EMPTY);
+
+  /* State rejects Loan, View, invalid Start, and wrong publish size */
+  umx_pub_t pub = UMX_PUB_INIT;
+  ASSERT_EQ(umx_open_pub(UMX_ID(se_pp_init_topic), &pub), UMX_OK);
+  umx_loan_t loan = UMX_LOAN_INIT;
+  ASSERT_EQ(umx_loan(&pub, sizeof(PpSample), &loan), UMX_ERR_INVALID);
+  umx_view_t view = UMX_VIEW_INIT;
+  ASSERT_EQ(umx_try_recv_view(&sub_old, &view), UMX_ERR_INVALID);
+  umx_sub_t bad_sub = UMX_SUB_INIT;
+  ASSERT_EQ(umx_open_sub(UMX_ID(se_pp_init_topic), static_cast<umx_start_t>(99), &bad_sub), UMX_ERR_INVALID);
+  ASSERT_EQ(umx_publish(&pub, &tmp, 1u), UMX_ERR_SIZE);
+
+  PpSample nxt{43u, 1.25f, 43u ^ 0xA5A5u};
+  ASSERT_EQ(umx_publish(&pub, &nxt, sizeof(nxt)), UMX_OK);
+  ASSERT_EQ(umx_try_recv(&sub_tail, &tmp, sizeof(tmp), nullptr), UMX_OK);
+  ASSERT_EQ(tmp.seq, 43u);
+  ASSERT_EQ(umx_try_recv(&sub_old, &tmp, sizeof(tmp), nullptr), UMX_OK);
+  ASSERT_EQ(tmp.seq, 43u);
+
+  PpSample restore{42u, 3.5f, 42u ^ 0xA5A5u};
+  ASSERT_EQ(umx_publish(&pub, &restore, sizeof(restore)), UMX_OK);
+  ASSERT_EQ(umx_close_sub(&sub_old), UMX_OK);
+  ASSERT_EQ(umx_close_sub(&sub_tail), UMX_OK);
+  ASSERT_EQ(umx_close_pub(&pub), UMX_OK);
+}
+
+TEST(StateEngineTest, StatePpMultiWriterBusyNeverReturnsBusyToReaders) {
+  auto *ram = static_cast<umx_state_pp_ram_t *>(UMX_ID(se_pp_empty_topic).ptr->ram);
+  umx_pub_t p1 = UMX_PUB_INIT, p2 = UMX_PUB_INIT;
+  umx_sub_t r1 = UMX_SUB_INIT, r2 = UMX_SUB_INIT;
+  ASSERT_EQ(umx_open_pub(UMX_ID(se_pp_empty_topic), &p1), UMX_OK);
+  ASSERT_EQ(umx_open_pub(UMX_ID(se_pp_empty_topic), &p2), UMX_OK);
+  ASSERT_EQ(umx_open_sub(UMX_ID(se_pp_empty_topic), UMX_START_OLDEST, &r1), UMX_OK);
+  ASSERT_EQ(umx_open_sub(UMX_ID(se_pp_empty_topic), UMX_START_OLDEST, &r2), UMX_OK);
+
+  PpSample seed{10u, 2.0f, 10u ^ 0x5555u};
+  ASSERT_EQ(umx_publish(&p1, &seed, sizeof(seed)), UMX_OK);
+
+  /* White-box hold WRITING bit: second writer returns BUSY while reader succeeds cleanly */
+  uint32_t prev = ram->ctrl.fetch_or(UMX_PP_WRITING_BIT, std::memory_order_acq_rel);
+  ASSERT_EQ(umx_publish(&p2, &seed, sizeof(seed)), UMX_ERR_BUSY);
+  PpSample rd{};
+  ASSERT_EQ(umx_try_recv(&r1, &rd, sizeof(rd), nullptr), UMX_OK);
+  ASSERT_EQ(rd.seq, 10u);
+  ram->ctrl.store(prev, std::memory_order_release);
+
+  /* Concurrent 2-writer + 2-reader stress */
+  std::atomic<bool> stop{false};
+  auto writer = [&](umx_pub_t *p, uint32_t base) {
+    for (uint32_t i = 1u; i <= 1000u; ++i) {
+      uint32_t val = base + i;
+      PpSample msg{val, static_cast<float>(i), val ^ 0x5555u};
+      umx_err_t rc = umx_publish(p, &msg, sizeof(msg));
+      ASSERT_TRUE(rc == UMX_OK || rc == UMX_ERR_BUSY);
+    }
+  };
+  auto reader = [&](umx_sub_t *r) {
+    while (!stop.load(std::memory_order_acquire)) {
+      PpSample out{};
+      umx_err_t rc = umx_try_recv(r, &out, sizeof(out), nullptr);
+      ASSERT_TRUE(rc == UMX_OK || rc == UMX_ERR_EMPTY);
+      if (rc == UMX_OK) {
+        ASSERT_EQ(out.chk, out.seq ^ 0x5555u);
+      }
+      umx_err_t grc = umx_state_get(UMX_ID(se_pp_empty_topic), &out, sizeof(out));
+      ASSERT_TRUE(grc == UMX_OK || grc == UMX_ERR_EMPTY);
+      if (grc == UMX_OK) {
+        ASSERT_EQ(out.chk, out.seq ^ 0x5555u);
+      }
+    }
+  };
+
+  std::thread t_r1(reader, &r1), t_r2(reader, &r2);
+  std::thread t_w1(writer, &p1, 10000u), t_w2(writer, &p2, 20000u);
+  t_w1.join();
+  t_w2.join();
+  stop.store(true, std::memory_order_release);
+  t_r1.join();
+  t_r2.join();
+
+  ASSERT_EQ(umx_close_sub(&r1), UMX_OK);
+  ASSERT_EQ(umx_close_sub(&r2), UMX_OK);
+  ASSERT_EQ(umx_close_pub(&p1), UMX_OK);
+  ASSERT_EQ(umx_close_pub(&p2), UMX_OK);
+}
+
+TEST(StateEngineTest, StateObjThreeSlotSaturationNonBlockingAndCtorDtorBalance) {
+  TrackedNonPod::ResetCounters();
+  {
+    umx::Topic<TrackedNonPod, 1> topic;
+    auto pub = umx::Advertise(topic);
+    auto sub1 = umx::Subscribe(topic);
+    auto sub2 = umx::Subscribe(topic);
+    auto sub_tail = umx::Subscribe(topic, umx::Start::kTail);
+
+    /* Raw C11 POD-only APIs must reject UMX_FLAG_NON_POD topic */
+    TrackedNonPod raw_tmp;
+    ASSERT_EQ(umx_publish(pub.native_handle(), &raw_tmp, sizeof(raw_tmp)), UMX_ERR_INVALID);
+    ASSERT_EQ(umx_state_get(topic.raw(), &raw_tmp, sizeof(raw_tmp)), UMX_ERR_INVALID);
+    ASSERT_EQ(umx_try_recv(const_cast<umx_sub_t *>(sub1.native_handle()), &raw_tmp, sizeof(raw_tmp), nullptr),
+              UMX_ERR_INVALID);
+
+    TrackedNonPod out_tail;
+    ASSERT_EQ(sub_tail.TryRecv(&out_tail), umx::Err::kEmpty);
+
+    /* Publish v=1 -> slot 0; pause sub1 inside slow copy assignment holding slot 0 */
+    ASSERT_EQ(pub.Emplace(1u, "one"), umx::Err::kOk);
+    TrackedNonPod::stall_id.store(1u, std::memory_order_release);
+    TrackedNonPod out1;
+    std::thread reader1([&]() {
+      ASSERT_EQ(sub1.TryRecv(&out1), umx::Err::kOk);
+    });
+    {
+      std::unique_lock<std::mutex> lk(TrackedNonPod::gate_mtx);
+      TrackedNonPod::gate_cv.wait(lk, []() {
+        return TrackedNonPod::paused_readers.load(std::memory_order_acquire) >= 1;
+      });
+    }
+
+    /* Single slow reader (slot 0) NEVER blocks publisher -> goes to slot 1 */
+    ASSERT_EQ(pub.Emplace(2u, "two"), umx::Err::kOk);
+
+    /* Pause sub2 inside copy of slot 1 -> now slot 0 & slot 1 are referenced */
+    TrackedNonPod::stall_id.store(2u, std::memory_order_release);
+    TrackedNonPod out2;
+    std::thread reader2([&]() {
+      ASSERT_EQ(sub2.TryRecv(&out2), umx::Err::kOk);
+    });
+    {
+      std::unique_lock<std::mutex> lk(TrackedNonPod::gate_mtx);
+      TrackedNonPod::gate_cv.wait(lk, []() {
+        return TrackedNonPod::paused_readers.load(std::memory_order_acquire) >= 2;
+      });
+    }
+
+    /* Publish v=3 -> goes to free slot 2 (now active=2, refs[0]>0, refs[1]>0) */
+    ASSERT_EQ(pub.Emplace(3u, "three"), umx::Err::kOk);
+
+    /* Fourth publish finds slot 0 & slot 1 referenced and slot 2 active -> immediate BUSY */
+    ASSERT_EQ(pub.Emplace(4u, "four"), umx::Err::kBusy);
+
+    /* Release both slow readers -> slots reclaim immediately and v=4 succeeds */
+    {
+      std::lock_guard<std::mutex> lk(TrackedNonPod::gate_mtx);
+      TrackedNonPod::release_readers.store(true, std::memory_order_release);
+    }
+    TrackedNonPod::gate_cv.notify_all();
+    reader1.join();
+    reader2.join();
+    ASSERT_EQ(out1.id, 1u);
+    ASSERT_EQ(out2.id, 2u);
+
+    ASSERT_EQ(pub.Emplace(4u, "four"), umx::Err::kOk);
+    TrackedNonPod latest;
+    ASSERT_EQ(umx::StateGet(topic, &latest), umx::Err::kOk);
+    ASSERT_EQ(latest.id, 4u);
+    ASSERT_EQ(latest.label, "four");
+  }
+  ASSERT_EQ(TrackedNonPod::ctors.load(), TrackedNonPod::dtors.load());
+  ASSERT_EQ(TrackedNonPod::live.load(), 0);
+}
+
+}  // namespace

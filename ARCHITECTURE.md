@@ -1,60 +1,72 @@
-# UMX Architecture (v0.1.0)
+# UMX Architecture
 
-This document summarizes the layered architecture of **UMX (µ Message eXchange) v0.1.0**. For full design history, v1 unified API rationale, and future dual-backend SHM constraints, see [docs/umx_design.md](docs/umx_design.md).
+This document describes the self-contained C11/C++17 architecture of **UMX (µ Message eXchange)**. For full concurrency protocols, state diagrams, memory layouts, and redesign rationale, see [docs/designs/self_contained_core_redesign.md](docs/designs/self_contained_core_redesign.md).
 
 ## Four-Layer Architecture
 
 ```text
 +----------------------------------------------------------------------+
-| L3+  Companion Modules (opt-in)                                      |
-|      - components/umx_wq/    (zero-heap priority WorkQueue +         |
-|                               SubWorkItem with WakerRegistration)    |
+| L3   Applications & End-to-End Examples                              |
+|      - examples/01..07 (C++17), examples/08_pure_c11_and_wait_any.c |
+|      - tests/rtos/umx_rtos_smoke.cc (Zephyr & Apache NuttX Cortex-M3)|
 +----------------------------------------------------------------------+
-| L3   Unified Topic API & Pure C11 ABI                                |
-|      - include/umx/{types,type_traits,topic,topic_macros,waker,      |
-|                     waker_posix,waker_rtos,node,event_loop,          |
-|                     umx_c}.h                                         |
-|      - src/core/{types,node,event_loop}.cc                           |
-|      - src/api/umx_c.cc                                              |
-|      Node · DefaultNode · Topic<T> / TopicGroup<T> · BytesTopic      |
-|      Publisher/Subscriber/Loan · Get · WaitItem/WaitAny · EventLoop  |
+| L2   C++17 Zero-Vtable Wrapper & External WaitAny Plugin             |
+|      - include/umx/topic.hpp          (Topic, BytesTopic, Publisher, |
+|                                        Subscriber, Loan, View)       |
+|      - components/umx_poll/           (umx::umx_poll: umx_waitset_t, |
+|                                        umx_wait_any over 4 C hooks)  |
 +----------------------------------------------------------------------+
-| L2   Six Split Channel Engines & Lazy NotifyHub (internal src/core/)   |
-|      - src/core/{channel_backing,channel_header,notify_ring,           |
-|                  dispatcher,wake,engine_slot_common}.h               |
-|      - Six independent EngineOps TUs (`umx_engine_*_ops` in `g_engines`):|
-|        1. SnapU32   (src/core/engine_snap_u32.cc, 40B M3 total)      |
-|        2. SnapPod   (src/core/engine_snap_pod.cc, lock-free slot swap)|
-|        3. SnapObj   (src/core/engine_snap_obj.cc, atomic ref slots)  |
-|        4. SlotFixed (src/core/engine_slot_fixed.cc, fixed POD ring)  |
-|        5. SlotBytes (src/core/engine_slot_bytes.cc, var-len Bytes)   |
-|        6. MpmcRing  (src/core/engine_mpmc_ring.cc, POD/Bytes/Object   |
-|                      + Scheme X embedded intrusive `GroupSlot`)      |
-|      - Lazy `g_notify_ops` + `NotifyHub`: DirectSlot +               |
-|        `MpscEventRing` (`UMX_NOTIFY_EVENT_RING_CAP`) +               |
-|        intrusive `pending_add_` / stack `RemoveCmd` + Worker Dispatcher|
+| L1   Self-Contained Pure C11 Core                                    |
+|      - include/umx/umx.h              (19 public C11 APIs, 7 errors, |
+|                                        C11/C++17 contract macros)    |
+|      - src/umx_internal.h             (private layout & invariants)  |
+|      - src/umx_api.c                  (param checks & C++ bridge ops)|
+|      - src/umx_state.c                (depth==1 STATE_PP & STATE_OBJ)|
+|      - src/umx_queue.c                (depth>1 / Bytes ring engine)  |
+|      - src/umx_stripes.c              (striped PI mutexes & wakers)  |
 +----------------------------------------------------------------------+
-| L1   Platform Abstraction Layer (umx_pal)                            |
-|      - components/umx_pal/include/umx_pal/{pal,pal_types_*}.h        |
-|      - components/umx_pal/src/{pal_posix,pal_rtx5}.cc                |
-|      - Mutex · CondVar · Thread · Clock Hook · Allocator Hook ·        |
-|        WakeEvent (thread / POSIX signal / NVIC ISR coalescing wake)  |
+| L0   Private Standard POSIX OS Glue (Never Exposed in Public Headers)|
+|      - src/umx_os_posix.h             (<pthread.h>, <time.h>,        |
+|                                        <unistd.h>, monotonic condvar,|
+|                                        Linux/macOS/Zephyr/NuttX)     |
 +----------------------------------------------------------------------+
 ```
 
-## Public Header Encapsulation Boundary
+## Public Header Isolation & CMake Targets
 
-- **Pure core headers (`-Iinclude` only)**: `types.h`, `type_traits.h`, `topic.h`, `topic_macros.h`, `waker.h`, `node.h`, and `umx_c.h` do not expose `<umx_pal/pal.h>`, `<zeroring/...>`, POSIX headers, or internal `src/core/` headers (`channel_backing.h`, `channel_header.h`, `notify_ring.h`, `dispatcher.h`, `wake.h`). `types.h` forward-declares `umx_engine_*_ops` so C11/C++17 macros reference only exact needed engine vtables cleanly.
-- **Opaque storage isolation**:
-  - `umx::WakerRegistration` (`include/umx/node.h`) embeds opaque byte storage `storage_` sized to `WatcherNode` and verified via `static_assert` in `src/core/dispatcher.cc`.
-  - `umx::detail::SubscriberBase` (`include/umx/node.h`) overlays `SlotPubSubSubscriberCore` with Scheme X `GroupSlot` (`kMpmcGroupSlotBytes` verified via `static_assert` in `src/core/engine_mpmc_ring.cc`) inside an opaque union (`sizeof(Subscriber) == 40 B` on Cortex-M3 / `64 B` on 64-bit).
-  - `umx_waker_t` (`include/umx/waker.h`) keeps internal dispatch fields private (`priv_*`).
-- **CMake link isolation**: `umx` links `PUBLIC umx_pal` and `PRIVATE $<BUILD_INTERFACE:zeroring::zeroring>`, and installs exported targets under namespace `umx::` (`find_package(umx CONFIG REQUIRED)`). Polling-only targets linking against `libumx.a` with `--gc-sections` strip unused `EngineOps` TUs, `NotifyHub`, `g_default_hub`, `WaitChannelBell`, `EventLoop`, and C ABI helpers.
+- **Pure Public Surface**: `<umx/umx.h>`, `<umx/topic.hpp>`, and `<umx_poll/poll.h>` never `#include <pthread.h>`, `<time.h>`, `<unistd.h>`, or external ring headers.
+- **No Hidden Runtime Dependencies**: Core C11 translation units (`src/umx_*.c`) build with `-std=c11 -Wall -Wextra -Wshadow -Werror`, allocate **zero heap memory**, spawn **zero background threads**, and execute pure C11 applications without linking `libstdc++` or `libc++`.
+- **CMake Targets & Packaging**:
+  - `umx` (alias `umx::umx`): Pure C11 static core (`src/umx_{stripes,state,queue,api}.c`) exposing `include/` and linking `Threads::Threads`.
+  - `umx_poll` (alias `umx::umx_poll`): External multi-topic `WaitAny` static library (`components/umx_poll/src/poll.c`) built purely over `umx`'s public waker hooks.
+  - Exported package installs strictly `include/umx/umx.h`, `include/umx/topic.hpp`, and `include/umx_poll/poll.h` via `find_package(umx CONFIG REQUIRED)`.
 
-## Module Breakdown
+## Storage Engines & Cortex-M3 Footprints
 
-- **`umx_pal`**: Zero-virtual-function abstraction providing `Mutex`, `CondVar`, `Thread`, `MonotonicTimeNs` (`SetClockHook`), `AllocAligned` (`SetAllocator`), `ThreadYield` / `SpinBackoffStep`, and ISR/signal-safe coalescing `WakeEvent`. Ships both `pal_posix.cc` (Linux / macOS / Zephyr / NuttX) and native Keil RTX5 `pal_rtx5.cc` (`-DUMX_PAL_RTX5=1`).
-- **`NotifyHub` & Lazy `g_notify_ops`**: `node.cc` never includes `dispatcher.h`/`wake.h`; registering `Waker` or entering wait lazily installs `g_notify_ops`. `NotifyHub` uses configurable B1 parameters (`UMX_NOTIFY_INLINE_SLOTS = 4` MCU / `16` desktop, safe at `0`; `UMX_NOTIFY_EVENT_RING_CAP = 16` MCU / `256` desktop), packed `TopicNotifySlot` (`28 B` M3 / `40 B` x64), intrusive `pending_add_` / stack `RemoveCmd` control queues (eliminating `CtrlRing`), A2 singleton `"default"` hub `ResetForReuse()` guarded against desktop `atexit` ordering, `DirectSlot` zero-thread ISR forwarding, and ownership-split `WatcherNode` flags (`owner_flags`/`ctrl_flags`/`disp_flags`).
-- **Data Plane Engines (`src/core/engine_*.cc` + `zeroring`)**: Single contiguous backing allocation (`ChannelBacking` base = 36 B on Cortex-M3 / 48 B on 64-bit) routed via `g_engines[6]` without pulling `<zeroring/...>` into `node.cc`. Scheme X embeds MPMC `GroupSlot` inside `SubscriberBase` (moved via `MpmcRingCore::relocate_subscriber`), shrinking `inline_groups` to `[1]` (`g0` only) and removing static/dynamic `GroupSlot` pool limits (static MPMC retains `HazardPinTable::kInlinePinSlots = 4` concurrent pin cap).
-- **`EventLoop` & `AsyncDispatcher`**: Zero-thread scheduler uniting `OnData`, `OnDataWithDeadline`, and phase-aligned `AddPeriodic` over `WaitAnyChannel` + direct `WakeEvent`. Synchronous `Remove()` waits for active callbacks and waits before releasing watcher memory.
-- **`umx_wq`**: Priority-tiered zero-heap `WorkQueue` whose `TypedSubWorkItem` / `BytesSubWorkItem` can auto-attach `WakerRegistration` (`auto_attach = true`).
+All channels share a read-only `umx_topic_t` descriptor (`32 B` on Cortex-M3) paired with compact mutable RAM control blocks and static payload buffers (total core C11 `.text + .data` = `7,760 B` on Zephyr / `7,860 B` on Apache NuttX):
+
+| Mode / Depth | Internal Engine (`src/`) | Cortex-M3 Control RAM | Supported Types & Operations |
+|---|---|---:|---|
+| `depth == 1`, POD | `STATE_PP` (`umx_state.c`) | `8 B` + `2x` slots | `UMX_INIT`, non-blocking `Publish` (`BUSY` on write-write collision only), 4 B atomic optimistic copy read / `StateGet` |
+| `depth == 1`, non-POD | `STATE_OBJ` (`umx_state.c`) | `20 B` + `3x` slots | Copyable C++ objects (`slot_refs[3]`), non-blocking `Emplace` / `Publish` / `StateGet`, zero heap |
+| `depth > 1` or `Bytes`, `UMX_OVERWRITE` | `Queue` (`umx_queue.c`) | `28 B` + non-Po2 ring | POD & `Bytes`; writers evict old frames without `pin`, advancing slow readers & tracking `dropped_bytes`; `Loan`/`View` disabled |
+| `depth > 1` or `Bytes`, `UMX_LOSSLESS` | `Queue` (`umx_queue.c`) | `24 B` + non-Po2 ring | POD, copyable non-POD, `Bytes`; `g0` retains boot messages at 0 subs; full rejects new (`UMX_ERR_FULL`); `1->0` advances `g0`; `Loan` shrink/cancel & `View` (`pin \| 1`) |
+| `depth > 1` or `Bytes`, `UMX_COMPETING` | `Queue` (`umx_queue.c`) | `24 B` + non-Po2 ring | POD, move-only non-POD (`std::unique_ptr`), `Bytes`; CAS on shared `g0` distributes each frame to 1 worker; competing waiter wakeup relay |
+
+On Cortex-M3: `umx_topic_t = 32 B`, `umx_pub_t = 4 B`, `umx_sub_t = 24 B`.
+
+## Module Responsibilities & Synchronization Design
+
+- **`src/umx_os_posix.h`**: Encapsulates feature macros (`_POSIX_C_SOURCE`), `pthread_once` lazy init, `PTHREAD_PRIO_INHERIT` attributes (Linux when enabled), monotonic `condattr` / `pthread_cond_timedwait_relative_np` (macOS), `EINTR` handling, and `umx_wait_event_t`.
+- **`src/umx_stripes.c`**: Global bucket of striped PI mutexes keyed by topic address (single-stripe lock order prevents deadlocks). Manages intrusive subscriber list (`subs_head`) and caller-stack waiter list (`waiters_head`) with `UMX_WAITERS_ARMED_BIT` (`0x1`) `seq_cst` edge detection, zero-RMW fast publish path when unarmed, zero-UAF synchronous stack waiter detach, and competing relay wakeups.
+- **`src/umx_state.c`**: Lock-free read/write paths for `depth == 1` topics using `umx_seqlock_copy()` word-atomic payload loops under `STATE_PP` (eliminating TSan tore-read false positives) and atomic refcounted slot acquisition under `STATE_OBJ`.
+- **`src/umx_queue.c`**: Unified 4-byte-header non-power-of-two ring buffer using BipBuffer-style tail `SKIP` frames for contiguous loans/views. Single-phase reclaim on `write_pos`/`release_pos` advances `g0` and `evict_pos` deterministically without per-thread hazard tables.
+- **`src/umx_api.c`**: Validates inputs (`NULL` checks, `elem_size` bounds, `Loan`/`View` restrictions, idempotent `UMX_*_INIT` cleanup), implements the 19 public C11 functions, and exposes placement-ctor/copy/dtor internal bridges for `<umx/topic.hpp>`.
+- **`components/umx_poll/`**: Implements `umx_waitset_t` and `umx_wait_any` entirely on top of `umx_attach_waker`, `umx_detach_waker`, `umx_rearm_waker`, and `umx_sub_has_data`, checking readiness before sleep, rotating cursors across ready channels, and avoiding waits on `timeout_ms == 0`.
+
+## Migration Summary from Baseline `57913d3`
+
+To shrink core complexity (`8,328` UMX + `7,009` `zeroring` lines -> `2,644` self-contained LOC) and reduce Cortex-M3 Flash (`39,623 B` -> `7,760–7,860 B`):
+- Removed external `zeroring` dependency and split vtable engines.
+- Removed `components/umx_pal`, `components/umx_loop`, `components/umx_wq`, `NotifyHub` background dispatcher thread, global `ProcessRegistry`, and Keil RTX5 support in favor of direct POSIX isolation (`src/umx_os_posix.h`) covering Linux, macOS, Zephyr, and Apache NuttX.
+- Unified C11 declarations into `<umx/umx.h>` and C++17 RAII handles into `<umx/topic.hpp>`, replacing the legacy `include/umx/*` and `src/api/umx_c.cc` layers.

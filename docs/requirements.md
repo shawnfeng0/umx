@@ -1,7 +1,7 @@
 # UMX 需求规格与追踪总表（Requirements Backlog）
 
-> 本文档集中记录 **UMX（µ Message eXchange）** 的产品需求、用户 API 使用需求、底层核心需求、验证标准与分期排期，作为持续补充与变更需求的统一入口。
-> 架构细节与内存布局设计请配合参阅 [docs/umx_design.md](umx_design.md) 与 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+> 本文档集中记录 **UMX（µ Message eXchange）** 的产品需求、用户 API 使用需求、底层核心需求、验证标准与分期排期。
+> 自包含 C11/C++17 内核重构的现行权威设计与契约请以 [docs/designs/self_contained_core_redesign.md](designs/self_contained_core_redesign.md) 与 [ARCHITECTURE.md](../ARCHITECTURE.md) 为准。
 
 ## 状态与编号约定
 
@@ -14,13 +14,13 @@
 
 | 编号 | 状态 | 目标版本 | 需求描述与验收标准 |
 | :--- | :---: | :---: | :--- |
-| **REQ-NFR-01** | `[x]` | v0.1 | **编译与零依赖**：核心库 `libumx.a` 兼容 C++14/C++17 + 纯 C11 稳定 ABI（零宏反射等 C++17 特性按 `#if __cplusplus >= 201703L` 自动启用，项目默认 C++17），`-fno-exceptions -fno-rtti -Wall -Wextra` 零警告；核心库零 STL 动态容器、零 `<chrono>`/`<iostream>`/`printf`、零第三方运行时依赖（POSIX 仅链接 `pthread`）。 |
-| **REQ-NFR-02** | `[x]` | v0.1 | **零隐式后台线程**：`umx_pal`、`Node`、`EventLoop`、`WorkQueue` 不创建隐式线程；线程仅在 `NotifyHub::Dispatcher`（`kLazy` 注册回调 / `kExplicitOnly::StartDispatcher()`）或用户显式启动 `AsyncDispatcher::Start()` / `WorkQueue::Start()` 时按需创建。 |
-| **REQ-NFR-03** | `[x]` | v0.1 | **跨平台 PAL 隔离**：L2/L3 零 OS 头文件；`umx_pal` 覆盖 `pal_posix.cc`（Linux / macOS / Zephyr `CONFIG_POSIX_API` / Apache NuttX）与原生 Keil RTX5 `pal_rtx5.cc`；保留纯原生 FreeRTOS 后端替换边界。 |
-| **REQ-NFR-04** | `[x]` | v0.1 | **32-bit 原生无锁原子**：共享环与唤醒状态严禁 `std::atomic<uint64_t>`，全部限定在 32-bit 原子指令，确保无 64 位原子指令的 ARMv7-M（Cortex-M3）/ RISC-V MCU 原生无锁运行。 |
-| **REQ-NFR-05** | `[x]` | v0.1 | **体积与性能红线**：Cortex-M3 极简通道（`meta=24B / pub=8B / sub=20B / snap_u32=40B`）、热路径 0 堆分配；进程内小消息 `Publish+TryRecv` `< 1 µs`（实测 SlotRing P50 `0.106 µs`、MpmcRing `0.252 µs`）。 |
-| **REQ-NFR-06** | `[~]` | 双后端扩展（归档） | **零信任 SHM 安全**：读端对 SHM 头与描述符做 O(1) 边界校验并返回 `UMX_ERR_CORRUPTED`。跨进程 SHM 后端已归档至 `archive/v0.2.1-shm`，将在 v0.1.0 之后双后端恢复期重新接入。 |
-| **REQ-NFR-07** | `[x]` | v0.1 | **四平台持续回归**：Linux（ASan+UBSan + TSan + Release/MinSizeRel）与 QEMU ARM Cortex-M3（Zephyr + Apache NuttX + Keil RTX5）全量验证，CI 覆盖 macOS 编译/单测矩阵。 |
+| **REQ-NFR-01** | `[x]` | 自包含重构 | **编译与零依赖**：纯 C11 核心（`src/umx_*.c`，`-std=c11 -Wall -Wextra -Wshadow -Werror`）与 C++17 零虚表头文件封装（`<umx/topic.hpp>`，`-fno-exceptions -fno-rtti`）；纯 C11 目标不依赖 `libstdc++`/`libc++`；核心总行数 `2,644 <= 3,000` 行；零第三方队列或平台库依赖（仅链接系统 `Threads::Threads`）。 |
+| **REQ-NFR-02** | `[x]` | 自包含重构 | **零核心后台线程与无硬上限**：核心与外部 `components/umx_poll` 插件均不创建任何后台线程；并发发布者、订阅者与等待者数量无固定上限；全部 API 限定线程上下文执行（不再包含 ISR 自旋或关中断路径）。 |
+| **REQ-NFR-03** | `[x]` | 自包含重构 | **公共头隔离与直连 POSIX**：`<umx/umx.h>`、`<umx/topic.hpp>` 与 `<umx_poll/poll.h>` 零 `<pthread.h>`/`<time.h>`/`zeroring` 泄漏；标准 POSIX 原语隔离于私有 `src/umx_os_posix.h` 与 `components/umx_poll/src/poll.c`，直接覆盖 Linux、macOS、Zephyr（`CONFIG_POSIX_API`）与 Apache NuttX；原独立 `umx_pal`/`umx_loop`/`umx_wq` 及 Keil RTX5 已移除。 |
+| **REQ-NFR-04** | `[x]` | 自包含重构 | **32-bit 原生无锁原子与节段洁净**：Cortex-M3 严格限定 32-bit 原子指令，`0 __atomic_*_8`、`0 __cxa_guard_*`、`0 *atexit`、`0 .init_array`、`0 .rodata*` 类型名泄漏。 |
+| **REQ-NFR-05** | `[x]` | 自包含重构 | **体积、静态 RAM 与性能红线**：核心与 `umx_poll` 全程零堆分配（Linux `-Wl,--wrap=*` 验证）；Cortex-M3 `-Os` 核心 `.text + .data` 实测 `7,760 B`（Zephyr）/ `7,860 B`（NuttX）`<= 25,600 B`；单话题控制元数据 `8 B`（`STATE_PP`）/`20 B`（`STATE_OBJ`）/`24–28 B`（队列）；主机 GCC Release `STATE_PP pub/get = 29.2/9.2 ns`、`BYTES_LOAN_VIEW = 180.6 ns`。 |
+| **REQ-NFR-06** | `[~]` | 双后端扩展（归档） | **零信任 SHM 安全**：跨进程 SHM 后端已归档至 `archive/v0.2.1-shm`，自包含进程内内核不涵盖跨进程 SHM。 |
+| **REQ-NFR-07** | `[x]` | 自包含重构 | **四平台持续回归与 6 项门禁**：覆盖 Gate 1 核心体量/M3 门禁、Linux/macOS（GCC+Clang Release/Debug）、Clang ASan+UBSan、Clang TSan 重复压测、MinSizeRel `find_package(umx)` 消费端验收，以及 QEMU ARM Cortex-M3（Zephyr v3.7.0 + Apache NuttX 8/8 冒烟）。 |
 
 ---
 
@@ -136,30 +136,32 @@
 
 | 编号 | 状态 | 目标版本 | 需求描述 |
 | :--- | :---: | :---: | :--- |
-| **REQ-CORE-01** | `[~]` | v0.1（精简移除） / SHM 归档 | 原独立 `MemoryRegion`（`StaticRegion` / `HeapRegion`）随 v0.1.0 精简从现行代码库移除（历史保留在 git 提交历史中），进程内静态缓冲统一通过 `Node::RegisterStatic` 绑定；无 Daemon `ShmRegion`（`flock` / `fallocate`）已归档至 `archive/v0.2.1-shm`，将在双后端期统一恢复。 |
-| **REQ-CORE-02** | `[~]` | v0.1（进程内） / SHM 归档 | 进程内已统一收敛为六大独立分体 `EngineOps` 引擎（`SnapU32` / `SnapPod` / `SnapObj` / `SlotFixed` / `SlotBytes` / `MpmcRing`，Scheme X 侵入式 `GroupSlot` 零读者池），配合惰性 `g_notify_ops` 实现 `--gc-sections` 零开销裁切；原跨进程 `InlineRing`（`writer_pid` `ESRCH` `SIGKILL` 恢复）已归档至 `archive/v0.2.1-shm`。 |
-| **REQ-CORE-03** | `[~]` | v0.1（进程内） / SHM 归档 | 进程内变长/零拷贝已收敛至 `BytesTopic`（`SlotRingChannel` / `MpmcRingChannel`）与 `BytesView`；原跨进程 SHM `ZeroCopyRing` + `HeldTable` 已归档至 `archive/v0.2.1-shm`。 |
-| **REQ-CORE-04** | `[x]` | v0.1 | `NotifyHub` + ISR 安全 `WakeEvent` + `Waker` + `WaitAny`（0 RMW 无等待者快路径、`DirectSlot`、`MpscEventRing`、Linux `eventfd`/`sem_t`、Keil RTX5/Zephyr 适配器、RTOS 零堆唤醒、`EINTR` -> `UMX_ERR_CANCELED`；SHM `futex_waitv`/`os_sync` 归档在 `archive/v0.2.1-shm`）。 |
-| **REQ-CORE-05** | `[~]` | 远期（暂缓） | **大载荷租约零拷贝无阻塞广播通道（`kZeroCopy` 策略，暂不支持）**：面向 720p/1080p/4K 原始图像、大音频块等大尺寸载荷，后续统一基于 `zeroring::ZeroCopyBroadcast` + `ChunkPool`（引用计数池化租约 + 自动跳过慢读者钉住块）实现 1 写 N 读真零拷贝；当前进程内/RTOS 极致瘦身阶段暂不支持该策略（中小变长数据统一由 `SlotPubSubRing` 跨多槽变长与 `MpmcRing` 变长帧承载，详见 `REQ-FUTURE-08`）。 |
-| **REQ-CORE-06** | `[x]` | v0.1 | **进程内非平凡对象通道（`SnapObj` / 复用 `MpmcRingChannel`）**：同构融入 `umx::Topic<T>`，支撑 `std::shared_ptr`、回调、容器及仅移动 `std::unique_ptr`，支持 `UMX_INIT`、placement-new 构造与析构生命周期管理。 |
-| **REQ-CORE-07** | `[x]` | v0.1 | **底层工程加固（吸收 `zeroring` 最新实践）**：单核 MCU `PauseOrYield()` / `SpinBackoffStep()` 防优先级反转；`CondVar::WaitUntilNs` 24 小时切片防 32-bit `time_t` 溢出；`MpmcRingCore` ISR 64 步有界回收；ARM 交叉构建通过 `0 __atomic_*_8`、`0 __cxa_guard_*` 与 `.rodata` 零泄漏门禁。 |
-| **REQ-CORE-08** | `[x]` | v0.1 | **RTOS 多调度器定向唤醒（消除全局 `AnyWakeHub` 惊群）**：基于每通道 `NotifyHotHeader` + `DirectSlot` + 域级 `NotifyHub` 实现精准定向唤醒，避免无关通道误唤醒低优先级线程。 |
+| **REQ-CORE-01** | `[x]` | 自包含重构 | 静态零堆分配模型收敛为跨语言声明宏（`UMX_DEFINE_TOPIC` / `UMX_DEFINE_BYTES`、`UMX_TOPIC_STORAGE` / `UMX_BYTES_STORAGE`）及 C++17 `umx::Topic` / `umx::BytesTopic`；跨进程 SHM 后端归档于 `archive/v0.2.1-shm`。 |
+| **REQ-CORE-02** | `[x]` | 自包含重构 | 数据面统一收敛为 `STATE_PP`（POD `depth == 1` 双槽 Ping-Pong + `umx_seqlock_copy`）、`STATE_OBJ`（非 POD 3 槽 + `slot_refs[3]`）与统一 4 B 帧头非 2 的幂字节环（`UMX_OVERWRITE` / `UMX_LOSSLESS` / `UMX_COMPETING`）；移除 `zeroring` 与旧 `EngineOps` 分体表，核心物理行 `2,644`。 |
+| **REQ-CORE-03** | `[x]` | 自包含重构 | 变长/零拷贝统一收口至 `UMX_DEFINE_BYTES` / `BytesTopic` + `umx_loan`（`Send` 尾部收缩 / `Cancel` `SKIP`）与单槽直读 `BytesView`；BipBuffer 不跨环尾 `SKIP` 保障单段连续指针。 |
+| **REQ-CORE-04** | `[x]` | 自包含重构 | 以全局条带 PI 互斥锁 + `waiters_head` `ARMED` 位 `seq_cst` 边沿唤醒 + 退栈同步摘链（`0 UAF`）+ `umx_wait` 替代原 `NotifyHub` / `WakeEvent` / `EventLoop` / `DirectSlot`；多路等待抽离至外部插件 `components/umx_poll`（`umx_waitset_t` / `umx_wait_any`）；全部运行边界收敛至线程上下文（移除 ISR 场景及 Keil RTX5）。 |
+| **REQ-CORE-05** | `[~]` | 远期（暂缓） | **大载荷多读者同时钉住广播通道（暂缓）**：当前 `UMX_OVERWRITE` 禁止 `Loan`/`View` 与 `pin` 以保证写者永不被慢读者阻塞；`UMX_LOSSLESS` 已支持 `Loan`/`BytesView`（每订阅者最多 1 个活动视图）。 |
+| **REQ-CORE-06** | `[x]` | 自包含重构 | **进程内非平凡对象通道（`STATE_OBJ` 与队列内非 POD）**：同构支持 `UMX_DEFINE_TOPIC` 宏与 `umx::Topic<T, Depth, Mode>`，覆盖可拷贝对象（`STATE_OBJ`、`UMX_LOSSLESS`）及仅移动对象 `std::unique_ptr`（`UMX_COMPETING`），含 `NonPodDtorGuard` 与 `Topic::~Topic` 退出清扫。 |
+| **REQ-CORE-07** | `[x]` | 自包含重构 | **底层加固与 Cortex-M3 门禁**：私有 `src/umx_os_posix.h` 封装 `PTHREAD_PRIO_INHERIT`、24 小时条件变量分片及 `EINTR` 重试；`scripts/check_core_gates.sh` 自动化强制校验 `<= 3,000` 行、`<= 25,600 B`（Zephyr `7,760 B` / NuttX `7,860 B`）、`0 __atomic_*_8`、`0 __cxa_guard_*`、`0 .init_array` 与 `0 .rodata*` 泄露。 |
+| **REQ-CORE-08** | `[~]` | 已由独立插件替代 | 原全局 `AnyWakeHub` 与 `NotifyHub` 调度架构已随自包含重构移除；每话题独立挂载 `waiters_head` 定向唤醒与 `umx_wait` / `umx_wait_any` 单线程直接等待，彻底消除跨话题惊群。 |
 
 ---
 
 ## 四、必测端到端业务场景与示例需求（`REQ-SCENARIO`，每次修改必须全量通过）
 
-> **强制回归要求**：以下 5 类典型业务场景必须**同时**具备：
-> 1. **自动化回归测试用例**（纳入 `tests/scenarios_test.cc`，随 `umx_test` 在每次改动的 ASan/LSan + TSan 回归中强制执行，覆盖边界、并发、阻塞隔离与异常退化）；
-> 2. **可运行的完整示例代码**（置于 `examples/scenarios/`，随 `UMX_BUILD_EXAMPLES=ON` 持续编译并验证）。
+> **强制回归要求**：以下 9 项端到端场景全部注册为回归测试与独立可执行示例（`examples/01..08` + `tests/rtos/umx_rtos_smoke.cc`），纳入 `tests/scenarios_test.cc` 与 `ctest`（Release / Debug / ASan+UBSan / TSan / Cortex-M3 QEMU）：
 
-| 编号 | 状态 | 场景名称 | 详细业务特征与强制验收点 |
+| # | 状态 | 场景示例 | 核心验证点 |
 | :--- | :---: | :--- | :--- |
-| **REQ-SCENARIO-01** | `[x]` | **进程内日志收集** | 多线程并发产生日志（MPMC）写入进程内日志话题；同时挂载 **≥ 2 个订阅者**（如控制台输出 + 文件落盘）；完整验证**允许丢弃旧数据（`kOverwriteOldest`）**与**允许丢弃新数据（`kRejectNew` 写端不阻塞计数丢弃）**两种策略，互不阻塞、丢帧计数精确、0 泄漏 0 竞争。 |
-| **REQ-SCENARIO-02** | `[x]` | **混合可靠性 Pub/Sub（关键指令严格消费 + 传感器可丢弃 + 同话题混挂/分组）** | 同一系统中覆盖：① 必须被严格消费的关键控制指令（0 丢帧、支持至少被一个订阅者消费过才回收）；② 高频传感器数据（允许丢旧帧、写端永不阻塞）；③ **同一话题**同时挂载 `kStrict` 订阅者、`kBestEffort` 订阅者与 Kafka 风格竞争消费者组，验证严格端 0 丢失、宽松端卡顿不影响发布者与严格端、同组负载均衡不重复消费。 |
-| **REQ-SCENARIO-03** | `[x]` | **多路并发 MIC 音频流扇出** | 单路 MIC 持续发布 PCM 音频帧，同时挂载 **5 路独立消费线程**：① 降噪算法线程；② 录音线程；③ 翻译线程（高耗时慢处理）；④ 通话线程（低延迟敏感）；⑤ Debug 音频抓取线程（模拟随机卡顿/启停）。验收：**5 路互相隔离、互不影响、互不阻塞**，慢翻译或卡死 Debug 绝不阻塞 MIC 发布及降噪/通话低延迟通路，真零拷贝共享帧内存且各路独立统计丢帧。 |
-| **REQ-SCENARIO-04** | `[x]` | **可变长视频流发布** | 发布 H.264/H.265 风格可变长帧（大尺寸 IDR 关键帧携带 `UMX_FLAG_KEYFRAME` + 小尺寸 P 帧 + `stamp_ns` PTS + `UMX_FLAG_EOS`）；走连续无空洞 `ZeroCopyRing`（`LoanBytes` + `Send(actual_len)` Shrink-on-Send）；验证无固定分块内存空洞、多订阅者零拷贝共享、晚加入订阅者按关键帧同步。 |
-| **REQ-SCENARIO-05** | `[~]` | **固定长度大内存图像原始帧发布** | 发布固定大尺寸 RAW 图像帧（如 720p/1080p RGB/NV12，数 MB 级、64B 对齐）；等待 `REQ-CORE-05`（`ChunkPool` 引用计数大帧租约广播）在远期版本启用。 |
+| **01** | `[x]` | **高频状态与传感器覆盖流**（[examples/01_sensor_overwrite.cc](../examples/01_sensor_overwrite.cc)） | `STATE_PP` + `UMX_INIT` 初值与 `StateGet`；`UMX_OVERWRITE` 慢读拖游标不阻塞写者，精准统计 `DroppedBytes()`。 |
+| **02** | `[x]` | **开机日志 0 订阅保留与满丢新**（[examples/02_boot_log_storage.cc](../examples/02_boot_log_storage.cc)） | `UMX_LOSSLESS` 在 `0` 订阅者期间保留开机日志；写满返回 `UMX_ERR_FULL` 跳过拷贝；滞后订阅 `UMX_START_OLDEST` 完整读回。 |
+| **03** | `[x]` | **无损有序命令投递**（[examples/03_lossless_command_queue.cc](../examples/03_lossless_command_queue.cc)） | `UMX_LOSSLESS` 完整顺序投递；最后订阅者离开（`1 -> 0`）推送底标 `g0` 不重复回放已消费命令。 |
+| **04** | `[x]` | **类成员竞争消费线程池**（[examples/04_thread_pool.cc](../examples/04_thread_pool.cc)） | 类成员内嵌 `umx::Topic<Task, 32, umx::Mode::kCompeting>`；多 worker 并发 `Recv` 抢占与哨兵优雅停机。 |
+| **05** | `[x]` | **消息解析分发 + 线程池**（[examples/05_parse_dispatch_pool.cc](../examples/05_parse_dispatch_pool.cc)） | 上游 `Bytes` `TryRecvView` 零拷贝解包，分发至下游 `State` 通道与竞争消费工作线程池。 |
+| **06** | `[x]` | **外部工作线程回调触发**（[examples/06_external_callback_thread.cc](../examples/06_external_callback_thread.cc)） | 核心外用户线程使用 `umx_attach_waker` + `umx_rearm_waker` 实现非核心内置回调调度。 |
+| **07** | `[x]` | **变长零拷贝流**（[examples/07_zero_copy_bytes_stream.cc](../examples/07_zero_copy_bytes_stream.cc)） | `UMX_DEFINE_BYTES` `Loan(max)` + `Send(actual)` 尾部收缩、`Loan::Cancel`（`SKIP` 不卡队头）与 `BytesView`。 |
+| **08** | `[x]` | **纯 C11 局部存储与 `umx_wait_any`**（[examples/08_pure_c11_and_wait_any.c](../examples/08_pure_c11_and_wait_any.c)） | `-std=c11` 零 C++ 运行时链接、栈/结构内 `UMX_TOPIC_STORAGE`/`UMX_TOPIC_INIT`、`goto cleanup` 幂等清理与 `umx_wait_any`。 |
+| **09** | `[x]` | **ARM Cortex-M3 POSIX RTOS 回归**（[tests/rtos/umx_rtos_smoke.cc](../tests/rtos/umx_rtos_smoke.cc)） | Zephyr v3.7.0 与 Apache NuttX QEMU 8/8 场景冒烟、`<= 25,600 B` 核心体积门禁与符号洁净验收。 |
 
 ---
 
@@ -211,3 +213,4 @@
 | 2026-12-13 | **§8.4 统一用户 API 与六引擎拆分重构落地**：① 精简统一配置模型与跨语言宏定义：`TopicConfig{depth, flags}`、`BytesTopicConfig{bytes, flags, align}`，C11/C++17 `UMX_DECLARE_TOPIC` / `UMX_DEFINE_TOPIC`（3/4/5 参）/ `UMX_INIT` / `UMX_DECLARE_BYTES_TOPIC` / `UMX_DEFINE_BYTES_TOPIC`（2/3 参，默认 8 B 对齐）/ `UMX_ID`（支持常量/聚合体与回调 `UMX_INIT`，按 `Node` 懒初始化且零多余唤醒），新增 `Node::Get` / `umx::Get` / `umx_topic_get`；② 底层自动按主题特性路由至六类精简引擎（`SnapU32`、`SnapPod`、`SnapObj`、`SlotRing`、`MpmcRing`、`ObjRing`），`zeroring` 新增 `try_peek_latest_frame_raw`，统一 `umx_type_hash` 混合顺序并修复 `BuildEngineLayoutPlan` 静态 `MpmcRing` 竞技场 `alignof(std::max_align_t)` 对齐及 `WakerRegistration` 回调内自注销竞争与默认 `wake_on_add = false`；③ 全量验证通过：`zeroring_tests`（219/219）、主机 Release `ctest`（`umx_test` 152/152 + `umx_c_test`）及 7 个示例、ASan+UBSan `ctest`（2/2）、TSan `ctest` + 5 轮重复压测（0 告警）、Zephyr（18/18）/ Apache NuttX（18/18）/ Keil RTX5（`UMX_PAL_RTX5_ALL_PASS` + 18/18）Cortex-M3 QEMU 全通过（0 `__atomic_*_8`，实测 Cortex-M3 句柄 `meta=24B, pub=8B, sub=20B, snap_u32=40B, snap_pod=116B, slot4=285B`）。 |
 | 2026-12-13 | **v0.1.0 发布准备、依赖锁定与轻量代码瘦身**：① 迁出 `channel_header.h` / `notify_ring.h` / `dispatcher.h` / `wake.h` 至 `src/core/`，私有化内部细节（`node.h` / `waker.h` / `umx_c.h` 零 `pal.h` / `zeroring` / OS 头泄漏），新增公共 `WaitItem` / `WaitAny`；② 发布并推送 `zeroring v0.1.3`，更新 `cmake/zeroring.cmake` 锁定至 `v0.1.3`，CMake 对齐 `VERSION 0.1.0`、`umx::` ALIAS 与 `find_package(umx CONFIG REQUIRED)` 打包消费验证；③ 移除不在 v0.1.0 计划中的 `components/umx_ev/`、`src/core/region.{h,cc}`、`include/umx/easy.h`、`src/core/easy_runtime.cc`、`components/umx_link/`、`spsc_byte_ring`、`codec_stl.h`、`codec_flatbuffers.h`、`OnGroupData` / `OnGroupRawData` 与 `dispatcher_stats()`，合并 `MpmcRingChannel` + `ObjRingChannel` 收敛为五引擎，统一 `Advertise`/`Subscribe`/`RegisterStatic` 重载，并通过 `detail::SubOps` 去重读路径与 `if constexpr` 精简 `EventLoop`，保留 `Codec<T>`、`RawSubscriber`、`ListTopics`、`Encoding`、`TopicInfo` 与 `umx::umx_wq` 以兼容 v2 零破坏演进；④ 新增全模式多路复用与回调示例 [examples/multiplex_and_callbacks_demo.cc](examples/multiplex_and_callbacks_demo.cc)，全主机编译与 Cortex-M3 Zephyr/NuttX/RTX5 QEMU 14/14 冒烟通过。 |
 | 2026-12-13 | **Flash 与 RAM 深度瘦身 package（`zeroring` + `umx`）**：① **`zeroring` 与 Scheme X 侵入式 `GroupSlot`**：`ConsumerGroupTable::relocate_intrusive` / `MpmcRingCore::relocate_subscriber` 与去模板化 `ResolveAttachFn` + `final` 收口；`umx` 在 `SubscriberBase` 内联 `GroupSlot`（`sizeof(Subscriber) = 40 B` M3 / `64 B` x64），废除通道级 `static_reader_pool`、`MpmcReaderState` 与全局 pool 限制（`inline_groups[1]` 仅留 `g0` 地板；动态 MPMC 无读者上限，静态 `RegisterStatic` 受 `HazardPinTable::kInlinePinSlots = 4` 限制）；② **六引擎分体 `EngineOps` 与 Scheme 1 惰性通知解耦**：拆分 [src/core/engine_{snap_u32,snap_pod,snap_obj,slot_fixed,slot_bytes,mpmc_ring}.cc](file:///home/antigravity/shawnfeng0/umx/src/core/channel_backing.h) 通过 `umx_engine_*_ops` 登记入 `g_engines[6]`，惰性 `g_notify_ops` 与迁移 `Wait`/`Dispatcher` 实现使 `node.cc` 零 `<zeroring/...>`/`dispatcher.h`/`wake.h` 依赖，NuttX 极简轮询固件（`SnapU32` + `SlotFixed` + `--gc-sections`）实测 **81,173 B text / 16,260 B RAM**（100% 剔除 `NotifyHub`/`MpmcRingCore`/`EventLoop`）；③ **B1/A2 通知瘦身与所有权分离无竞争**：`UMX_NOTIFY_INLINE_SLOTS`（4/16，允许 `0`）与 `UMX_NOTIFY_EVENT_RING_CAP`（16/256）可配，打包 `TopicNotifySlot`（28 B M3 / 40 B x64），侵入式 `pending_add_` + 栈 `RemoveCmd` 废除 `CtrlRing`，`"default"` 域单例 `g_default_hub`（M3 520~792 B）支持 `ResetForReuse()` 与桌面 `atexit` 安全防护，所有权拆分 `WatcherNode` 三状态字节彻底消除 TSan 竞争，RTX5 切换 `-Os`；④ **全量复测**：`zeroring_tests` Release/ASan/TSan 220/220；UMX 主机 Release `ctest` + 9/9 示例 + `umx_bench`（`SlotRing` 0.106/0.111 µs、`MpmcRing` 0.250/0.353 µs）、ASan+UBSan+LSan、GCC TSan `--gtest_repeat=3`（0 告警）、`MinSizeRel` `libumx.a`（86,985 B text / 7,192 B bss）；Cortex-M3 QEMU Zephyr（**79,820 B Flash / 38,936 B RAM**）、NuttX（**137,953 B text / 27,736 B RAM**）、Keil RTX5（`-Os` **82,920 B text / 104,384 B RAM**，Flash 降 **-15,948 B / -16.1%**，6/6 PAL+ISR + 14/14 UMX 全过）。 |
+| 2026-12-15 | **自包含 C11/C++17 内核重构（基线 `57913d3`）**：① 移除 `zeroring`、`components/umx_{pal,loop,wq}`、`NotifyHub` 后台线程及 Keil RTX5；核心重构为 8 个纯 C11+C++17 文件（`2,644` 物理行，`<= 3,000`），POSIX 原语隔离至私有 `src/umx_os_posix.h`，支持纯 C11 零 `libstdc++`/`libc++` 依赖部署；② 交付 `STATE_PP`/`STATE_OBJ`（`depth==1`）与统一 4 B 帧头非 2 的幂环（`UMX_OVERWRITE` / `UMX_LOSSLESS` 0 订阅 `g0` 开机保留与 `1->0` 推进 / `UMX_COMPETING` 线程池 CAS / BipBuffer `SKIP` / `Loan` 收缩与取消 / `BytesView`）、条带 PI 锁 `ARMED` 边沿唤醒及独立外置多路等待插件 `components/umx_poll`（`umx::umx_poll`）；③ 全量通过 Gate 1–6：`ctest` 13/13（GCC+Clang Release/Debug，9 项端到端示例 + `umx_zero_heap_test` `-Wl,--wrap=*`）、Clang ASan+UBSan、Clang TSan `--gtest_repeat=3`、MinSizeRel `find_package(umx)` C11/C++17 消费端验收（`libumx.a` `13,801 B` / `libumx_poll.a` `1,945 B` `.text`），Cortex-M3 `-Os` 核心 `.text + .data` **7,760 B**（Zephyr，整 ELF **34,488 B Flash / 27,544 B RAM**）/ **7,860 B**（NuttX，整 ELF **95,433 B text / 812 B data / 15,624 B bss**）/ **7,798 B**（POSIX stub），`0 __atomic_*_8`、`0 __cxa_guard_*`、`0 .init_array`、`0 .rodata*` 泄露，Zephyr & NuttX QEMU 8/8 全通；主机 `umx_bench`：`STATE_PP` `29.2/9.2 ns`、`STATE_OBJ` `58.9/31.4 ns`、`OVERWRITE/LOSSLESS/COMPETING` `175.2/156.7/149.7 ns/op`、`BYTES_LOAN_VIEW` `180.6 ns/op`、`ARMED_WAKEUP_RT` `3.63 µs/msg`。 |

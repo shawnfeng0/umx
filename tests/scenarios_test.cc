@@ -1,743 +1,151 @@
-/**
- * @file scenarios_test.cc
- * Permanent end-to-end business scenario regression suite (REQ-SCENARIO-01..05).
- *
- * Every future change to UMX MUST pass all 5 scenarios under ASan/LSan, TSan,
- * and SHM=OFF (C++14 compat):
- *   1. In-process MPMC log collection (>=2 sinks, OverwriteOldest & RejectNew)
- *   2. Mixed reliability Pub/Sub (strict commands + lossy sensors + same-topic
- *      kStrict / kBestEffort / Kafka ConsumerGroup)
- *   3. 5-thread concurrent MIC audio fan-out (denoise, record, slow translate,
- *      low-latency call, stalled/restarting debug — isolated & zero-copy)
- *   4. Variable-length H.264/H.265 video stream (IDR keyframe + P-frames + PTS
- *      + EOS + Shrink-on-Send zero-hole + late-joiner resync + SHM playback)
- *   5. Fixed-size large RAW image frames (multi-MB 64B-aligned FramePool,
- *      preview + encoder + slow AI pinner never blocking + SHM zero-copy)
- */
-
+#include <umx/topic.hpp>
+#include <umx_poll/poll.h>
 #include <gtest/gtest.h>
-
-#include <umx/node.h>
-#include <umx/topic.h>
-#include <umx_pal/pal.h>
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <set>
-#include <string>
 #include <thread>
 #include <vector>
 
-
 namespace {
 
-struct ScopedShutdown {
-  ~ScopedShutdown() noexcept { umx::Shutdown(); }
-};
+TEST(ScenariosTest, SensorOverwriteBootLogAndLosslessCommandHandoff) {
+  /* Sensor State_PP init + UMX_OVERWRITE drop counting */
+  struct Sample { uint32_t seq; float v; };
+  umx::Topic<Sample, 1> cfg;
+  auto cfg_p = umx::Advertise(cfg);
+  ASSERT_EQ(cfg_p.Publish(Sample{1u, 1.5f}), umx::Err::kOk);
+  Sample cfg_out{};
+  ASSERT_EQ(umx::StateGet(cfg, &cfg_out), umx::Err::kOk);
+  ASSERT_EQ(cfg_out.seq, 1u);
 
+  umx::Topic<Sample, 4, umx::Mode::kOverwrite> sens;
+  auto sens_p = umx::Advertise(sens);
+  auto sens_s = umx::Subscribe(sens);
+  for (uint32_t i = 1u; i <= 12u; ++i) {
+    ASSERT_EQ(sens_p.Publish(Sample{i, static_cast<float>(i)}), umx::Err::kOk);
+  }
+  ASSERT_GT(sens_s.DroppedBytes(), 0u);
+  Sample last{};
+  uint32_t got = 0u;
+  while (sens_s.TryRecv(&last) == umx::Err::kOk) ++got;
+  ASSERT_GE(got, 1u);
+  ASSERT_EQ(last.seq, 12u);
 
-// ============================================================================
-// Scenario 1 (REQ-SCENARIO-01): In-Process Log Collection
-// ============================================================================
+  /* Lossless 0-sub boot retention, drop-new, and 1->0 close g0 advance */
+  umx::Topic<uint32_t, 4, umx::Mode::kLossless> log_q;
+  auto log_p = umx::Advertise(log_q);
+  for (uint32_t i = 1u; i <= 4u; ++i) ASSERT_EQ(log_p.Publish(i), umx::Err::kOk);
+  ASSERT_EQ(log_p.Publish(5u), umx::Err::kFull);
 
-struct LogRecord {
-  uint32_t producer_id;
-  uint32_t seq;
-  uint8_t level;
-  uint8_t reserved[3];
-  char tag[16];
-  char text[64];
-};
-UMX_ASSERT_WIRE_POD(LogRecord, 92);
-
-TEST(UmxScenarioTest, Scenario01InProcessLogCollectionBroadcastAndQueue) {
-  ScopedShutdown shutdown_guard;
-
-  // --------------------------------------------------------------------------
-  // Part A: SlotRing (overwrite oldest, publishers never block)
-  // --------------------------------------------------------------------------
   {
-    const umx::TopicConfig cfg{16u};
-    const umx::SubscribeOptions sopts{false, umx::History::kNone};
+    auto log_s = umx::Subscribe(log_q, umx::Start::kOldest);
+    uint32_t val = 0u;
+    ASSERT_EQ(log_s.TryRecv(&val), umx::Err::kOk);
+    ASSERT_EQ(val, 1u);
+    ASSERT_EQ(log_s.TryRecv(&val), umx::Err::kOk);
+    ASSERT_EQ(val, 2u);
+  }
+  auto log_s2 = umx::Subscribe(log_q, umx::Start::kOldest);
+  uint32_t v3 = 0u, v4 = 0u;
+  ASSERT_EQ(log_s2.TryRecv(&v3), umx::Err::kOk);
+  ASSERT_EQ(v3, 3u);
+  ASSERT_EQ(log_s2.TryRecv(&v4), umx::Err::kOk);
+  ASSERT_EQ(v4, 4u);
+}
 
-    constexpr uint32_t kProducers = 3u;
-    constexpr uint32_t kLogsPerProducer = 60u;
+TEST(ScenariosTest, ParseDispatchCompetingPoolZeroCopyBytesAndCallbackWorker) {
+  struct Packet { uint32_t id; uint32_t weight; bool stop; };
+  umx::BytesTopic<256, umx::Mode::kLossless> raw_rx;
+  umx::Topic<uint32_t, 1> status_st;
+  umx::Topic<Packet, 16, umx::Mode::kCompeting> pool_q;
 
-    umx::Topic<LogRecord> log_topic("/sys/log/overwrite", cfg);
-    auto console_sub = umx::Subscribe(log_topic, sopts);
-    auto file_sub = umx::Subscribe(log_topic, sopts);
-    ASSERT_TRUE(console_sub.valid() && file_sub.valid());
+  std::atomic<uint64_t> weight_sum{0u};
+  std::atomic<uint32_t> processed{0u};
+  constexpr uint32_t kJobs = 40u;
 
-    std::atomic<bool> start{false};
-    std::atomic<bool> producers_done{false};
-    std::atomic<uint32_t> console_seen{0};
-    std::atomic<uint32_t> file_seen{0};
-    std::atomic<uint32_t> corrupted{0};
-
-    // Fast console sink
-    std::thread console_thread([&] {
-      while (!producers_done.load(std::memory_order_acquire) ||
-             console_sub.HasData()) {
-        LogRecord rec{};
-        if (console_sub.TryRecv(&rec) == UMX_OK) {
-          if (rec.producer_id >= kProducers || rec.seq >= kLogsPerProducer ||
-              std::strncmp(rec.tag, "LOG", 3) != 0) {
-            corrupted.fetch_add(1u, std::memory_order_relaxed);
-          }
-          console_seen.fetch_add(1u, std::memory_order_relaxed);
-        } else {
-          umx::pal::ThreadYield();
-        }
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 3; ++i) {
+    workers.emplace_back([&]() {
+      auto ws = umx::Subscribe(pool_q);
+      for (;;) {
+        Packet pkt{};
+        ASSERT_EQ(ws.Recv(&pkt, UMX_WAIT_FOREVER), umx::Err::kOk);
+        if (pkt.stop) return;
+        weight_sum.fetch_add(pkt.weight, std::memory_order_relaxed);
+        processed.fetch_add(1u, std::memory_order_acq_rel);
       }
     });
+  }
 
-    // Deliberately slow/stalled file sink: must drop old logs cleanly and never
-    // stall the publishers or console sink.
-    std::thread file_thread([&] {
-      while (!start.load(std::memory_order_acquire)) umx::pal::ThreadYield();
-      // Initial stall while MPMC producers flood the 16-slot ring
-      std::this_thread::sleep_for(std::chrono::milliseconds(12));
-      while (!producers_done.load(std::memory_order_acquire) ||
-             file_sub.HasData()) {
-        LogRecord rec{};
-        if (file_sub.TryRecv(&rec) == UMX_OK) {
-          if (rec.producer_id >= kProducers || rec.seq >= kLogsPerProducer ||
-              std::strncmp(rec.tag, "LOG", 3) != 0) {
-            corrupted.fetch_add(1u, std::memory_order_relaxed);
-          }
-          file_seen.fetch_add(1u, std::memory_order_relaxed);
-        } else {
-          umx::pal::ThreadYield();
-        }
+  std::thread parser([&]() {
+    auto rx_s = umx::Subscribe(raw_rx);
+    auto st_p = umx::Advertise(status_st);
+    auto wk_p = umx::Advertise(pool_q);
+    for (uint32_t seen = 0u; seen < kJobs;) {
+      umx::BytesView bv;
+      if (rx_s.TryRecvView(&bv) != umx::Err::kOk) {
+        ASSERT_EQ(rx_s.Wait(200), umx::Err::kOk);
+        continue;
       }
-    });
-
-    // Multi-thread MPMC producers
-    std::vector<std::thread> producers;
-    for (uint32_t p = 0u; p < kProducers; ++p) {
-      producers.emplace_back([&, p] {
-        auto pub = umx::Advertise(log_topic);
-        ASSERT_TRUE(pub.valid());
-        while (!start.load(std::memory_order_acquire)) umx::pal::ThreadYield();
-        for (uint32_t i = 0u; i < kLogsPerProducer; ++i) {
-          LogRecord rec{};
-          rec.producer_id = p;
-          rec.seq = i;
-          rec.level = static_cast<uint8_t>(i % 4u);
-          std::snprintf(rec.tag, sizeof(rec.tag), "LOG_%u", p);
-          std::snprintf(rec.text, sizeof(rec.text), "msg_%u_%u", p, i);
-          // SlotRing must NEVER block or return FULL
-          ASSERT_EQ(pub.Publish(rec), UMX_OK);
-        }
-      });
-    }
-
-    start.store(true, std::memory_order_release);
-    for (auto &t : producers) t.join();
-    producers_done.store(true, std::memory_order_release);
-    console_thread.join();
-    file_thread.join();
-
-    const uint64_t total_published =
-        static_cast<uint64_t>(kProducers) * kLogsPerProducer;
-    ASSERT_EQ(corrupted.load(), 0u);
-    ASSERT_GT(console_seen.load(), 0u);
-    ASSERT_GT(file_seen.load(), 0u);
-    // Exact accounting: seen + dropped == total_published for sequential sinks!
-    ASSERT_EQ(console_seen.load() + console_sub.dropped_count(), total_published);
-    ASSERT_EQ(file_seen.load() + file_sub.dropped_count(), total_published);
-    ASSERT_GT(file_sub.dropped_count(), 0u);
-  }
-
-  // --------------------------------------------------------------------------
-  // Part B: UMX_LOSSLESS (non-blocking UMX_ERR_FULL backpressure when full)
-  // --------------------------------------------------------------------------
-  {
-    umx::Topic<LogRecord> queue_topic("/sys/log/bounded_queue",
-                                      umx::TopicConfig{8u, UMX_LOSSLESS});
-    auto console_sub = umx::Subscribe(queue_topic);
-    auto file_sub = umx::Subscribe(queue_topic);
-    ASSERT_TRUE(console_sub.valid() && file_sub.valid());
-
-    constexpr uint32_t kProducers = 2u;
-    constexpr uint32_t kAttemptsPerProducer = 30u;
-    std::atomic<uint32_t> accepted_total{0};
-    std::atomic<uint32_t> dropped_new_total{0};
-    std::atomic<bool> start{false};
-
-    // Phase 1: Both sinks paused -> burst fills queue_depth=8, remainder rejected immediately.
-    std::vector<std::thread> producers;
-    for (uint32_t p = 0u; p < kProducers; ++p) {
-      producers.emplace_back([&, p] {
-        auto pub = umx::Advertise(queue_topic);
-        ASSERT_TRUE(pub.valid());
-        while (!start.load(std::memory_order_acquire)) umx::pal::ThreadYield();
-        for (uint32_t i = 0u; i < kAttemptsPerProducer; ++i) {
-          LogRecord rec{};
-          rec.producer_id = p;
-          rec.seq = i;
-          std::snprintf(rec.tag, sizeof(rec.tag), "RN_%u", p);
-          umx_err rc = UMX_ERR_BUSY;
-          uint32_t spin = 0u;
-          while ((rc = pub.Publish(rec)) == UMX_ERR_BUSY) {
-            umx::pal::SpinBackoffStep(spin++);
-          }
-          ASSERT_TRUE(rc == UMX_OK || rc == UMX_ERR_FULL)
-              << "Unexpected Publish error: " << rc;
-          if (rc == UMX_OK) {
-            accepted_total.fetch_add(1u, std::memory_order_relaxed);
-          } else {
-            dropped_new_total.fetch_add(1u, std::memory_order_relaxed);
-          }
-        }
-      });
-    }
-
-    start.store(true, std::memory_order_release);
-    for (auto &t : producers) t.join();
-
-    ASSERT_EQ(accepted_total.load(), 8u);
-    ASSERT_EQ(dropped_new_total.load(), kProducers * kAttemptsPerProducer - 8u);
-
-    // Phase 2: Both sinks drain all 8 accepted records intact with 0 losses!
-    uint32_t c_cnt = 0u;
-    uint32_t f_cnt = 0u;
-    LogRecord rec{};
-    while (console_sub.TryRecv(&rec) == UMX_OK) ++c_cnt;
-    while (file_sub.TryRecv(&rec) == UMX_OK) ++f_cnt;
-    ASSERT_EQ(c_cnt, 8u);
-    ASSERT_EQ(f_cnt, 8u);
-    ASSERT_EQ(console_sub.dropped_count(), 0u);
-    ASSERT_EQ(file_sub.dropped_count(), 0u);
-
-    // Phase 3: Once drained, publisher immediately accepts new logs again.
-    auto pub = umx::Advertise(queue_topic);
-    LogRecord fresh{9u, 999u, 1u, {}, "OK", "resumed"};
-    ASSERT_EQ(pub.Publish(fresh), UMX_OK);
-    ASSERT_EQ(console_sub.TryRecv(&rec), UMX_OK);
-    ASSERT_EQ(rec.seq, 999u);
-    ASSERT_EQ(file_sub.TryRecv(&rec), UMX_OK);
-    ASSERT_EQ(rec.seq, 999u);
-  }
-}
-
-// ============================================================================
-// Scenario 2 (REQ-SCENARIO-02): Mixed Reliability Pub/Sub & Consumer Groups
-// ============================================================================
-
-struct ControlCmd {
-  uint32_t cmd_id;
-  uint32_t opcode;
-  float param;
-};
-UMX_ASSERT_WIRE_POD(ControlCmd, 12);
-
-struct ImuSample {
-  uint32_t seq;
-  float ax, ay, az;
-};
-UMX_ASSERT_WIRE_POD(ImuSample, 16);
-
-TEST(UmxScenarioTest, Scenario02MixedReliabilityCommandsSensorsAndKafkaGroups) {
-  ScopedShutdown shutdown_guard;
-
-  // 1) Critical command queue (UMX_LOSSLESS):
-  //    Commands published BEFORE any consumer attaches must not be overwritten!
-  {
-    umx::Topic<ControlCmd> cmd_topic("/ctrl/cmd",
-                                     umx::TopicConfig{4u, UMX_LOSSLESS});
-    auto cmd_pub = umx::Advertise(cmd_topic);
-    ASSERT_TRUE(cmd_pub.valid());
-
-    for (uint32_t i = 1u; i <= 4u; ++i) {
-      ASSERT_EQ(cmd_pub.Publish(ControlCmd{i, 100u + i, 1.0f}), UMX_OK);
-    }
-    // Queue is full and nobody has consumed seq 1 yet -> MUST reject!
-    ASSERT_EQ(cmd_pub.Publish(ControlCmd{5u, 105u, 1.0f}), UMX_ERR_FULL);
-
-    auto cmd_sub = umx::Subscribe(cmd_topic);
-    ASSERT_TRUE(cmd_sub.valid());
-    ASSERT_TRUE(cmd_sub.has_backpressure());
-
-    ControlCmd out{};
-    ASSERT_EQ(cmd_sub.TryRecv(&out), UMX_OK);
-    ASSERT_EQ(out.cmd_id, 1u);
-    // Slot freed after consumption -> cmd 5 now succeeds!
-    ASSERT_EQ(cmd_pub.Publish(ControlCmd{5u, 105u, 1.0f}), UMX_OK);
-
-    for (uint32_t expected = 2u; expected <= 5u; ++expected) {
-      ASSERT_EQ(cmd_sub.TryRecv(&out), UMX_OK);
-      ASSERT_EQ(out.cmd_id, expected);
-    }
-    ASSERT_EQ(cmd_sub.dropped_count(), 0u);
-  }
-
-  // 2) High-rate sensor topic: SlotRing + TryRecvLatest, never blocks.
-  {
-    umx::Topic<ImuSample> imu_topic("/sensor/imu", umx::TopicConfig{4u});
-    auto imu_pub = umx::Advertise(imu_topic);
-    auto imu_sub = umx::Subscribe(imu_topic);
-    ASSERT_TRUE(imu_pub.valid() && imu_sub.valid());
-
-    for (uint32_t i = 1u; i <= 100u; ++i) {
-      ASSERT_EQ(imu_pub.Publish(ImuSample{i, 0.1f * i, 0.2f, 9.8f}), UMX_OK);
-    }
-    ImuSample latest{};
-    ASSERT_EQ(imu_sub.TryRecvLatest(&latest), UMX_OK);
-    ASSERT_EQ(latest.seq, 100u);
-    ASSERT_GT(imu_sub.dropped_count(), 0u);
-  }
-
-  // 3) SAME UMX_BACKPRESSURE topic with strict backpressured subscribers + stalled overwrite monitor!
-  {
-    umx::Topic<ControlCmd> bus_topic("/bus/orders",
-                                     umx::TopicConfig{8u, UMX_BACKPRESSURE});
-    auto pub = umx::Advertise(bus_topic);
-    ASSERT_TRUE(pub.valid());
-
-    // Subscriber A & C: backpressured audit logs (must receive ALL 120 msgs, 0 drops)
-    umx::SubscribeOptions bp_opts{};
-    bp_opts.backpressure = true;
-    bp_opts.history = umx::History::kAll;
-    auto audit_sub = umx::Subscribe(bus_topic, bp_opts);
-    auto strict_mirror = umx::Subscribe(bus_topic, bp_opts);
-
-    // Subscriber B: stalled overwrite debug dashboard (never reads during burst!)
-    umx::SubscribeOptions debug_opts{};
-    debug_opts.backpressure = false;
-    debug_opts.history = umx::History::kAll;
-    auto stalled_debug = umx::Subscribe(bus_topic, debug_opts);
-
-    ASSERT_TRUE(audit_sub.valid() && strict_mirror.valid() &&
-                stalled_debug.valid());
-
-    constexpr uint32_t kTotalOrders = 120u;
-    std::atomic<bool> done{false};
-    std::vector<uint32_t> audit_ids;
-    std::vector<uint32_t> mirror_ids;
-
-    std::thread t_audit([&] {
-      while (!done.load(std::memory_order_acquire) || audit_sub.HasData()) {
-        ControlCmd c{};
-        if (audit_sub.TryRecv(&c) == UMX_OK) {
-          audit_ids.push_back(c.cmd_id);
-        } else {
-          umx::pal::ThreadYield();
-        }
-      }
-    });
-
-    std::thread t_mirror([&] {
-      while (!done.load(std::memory_order_acquire) || strict_mirror.HasData()) {
-        ControlCmd c{};
-        if (strict_mirror.TryRecv(&c) == UMX_OK) {
-          mirror_ids.push_back(c.cmd_id);
-        } else {
-          umx::pal::ThreadYield();
-        }
-      }
-    });
-
-    for (uint32_t i = 1u; i <= kTotalOrders; ++i) {
-      uint32_t spin = 0u;
-      while (pub.Publish(ControlCmd{i, 1u, 0.0f}) == UMX_ERR_FULL) {
-        umx::pal::SpinBackoffStep(spin++);
+      ASSERT_EQ(bv.size(), sizeof(uint32_t));
+      uint32_t w = 0u;
+      std::memcpy(&w, bv.data(), sizeof(w));
+      bv.Release();
+      ++seen;
+      (void)st_p.Publish(seen);
+      while (wk_p.Publish(Packet{seen, w, false}) == umx::Err::kFull) {
+        std::this_thread::yield();
       }
     }
-    done.store(true, std::memory_order_release);
-    t_audit.join();
-    t_mirror.join();
-
-    // Both backpressured subscribers received 1..120 in exact order with 0 drops!
-    ASSERT_EQ(audit_ids.size(), kTotalOrders);
-    ASSERT_EQ(mirror_ids.size(), kTotalOrders);
-    for (uint32_t i = 0u; i < kTotalOrders; ++i) {
-      ASSERT_EQ(audit_ids[i], i + 1u);
-      ASSERT_EQ(mirror_ids[i], i + 1u);
-    }
-    ASSERT_EQ(audit_sub.dropped_count(), 0u);
-    ASSERT_EQ(strict_mirror.dropped_count(), 0u);
-
-    // Stalled lossy debug subscriber NEVER blocked the publisher, and
-    // cleanly dropped older messages when it finally wakes up!
-    ControlCmd late{};
-    ASSERT_EQ(stalled_debug.TryRecv(&late), UMX_OK);
-    ASSERT_GT(stalled_debug.dropped_count(), 0u);
-  }
-}
-
-// ============================================================================
-// Scenario 3 (REQ-SCENARIO-03): 5-Thread Concurrent MIC Audio Fan-Out
-// ============================================================================
-
-struct AudioFrameHeader {
-  uint32_t frame_id;
-  uint32_t sample_rate;
-  uint32_t channels;
-  uint32_t checksum;
-  uint64_t send_ts_ns;
-};
-
-static uint32_t ComputeAudioChecksum(uint32_t frame_id, const int16_t *pcm,
-                                     size_t samples) {
-  uint32_t acc = frame_id * 2654435761u;
-  for (size_t i = 0u; i < samples; ++i) {
-    acc ^= static_cast<uint32_t>(static_cast<uint16_t>(pcm[i])) + 0x9e3779b9u +
-           (acc << 6u) + (acc >> 2u);
-  }
-  return acc;
-}
-
-TEST(UmxScenarioTest, Scenario03FiveThreadConcurrentMicAudioFanOut) {
-  ScopedShutdown shutdown_guard;
-
-  constexpr size_t kSamplesPerFrame = 320u;  // 20ms @ 16kHz mono
-  constexpr uint32_t kFrameBytes =
-      static_cast<uint32_t>(sizeof(AudioFrameHeader) +
-                            kSamplesPerFrame * sizeof(int16_t));
-  constexpr uint32_t kTotalFrames = 80u;
-
-  const umx::BytesTopicConfig cfg{256u * 1024u, UMX_BACKPRESSURE, 64u};
-  const umx::SubscribeOptions sub_none{false, umx::History::kNone};
-
-  umx::BytesTopic mic_topic("/audio/mic/pcm", cfg);
-  auto mic_pub = umx::Advertise(mic_topic);
-  ASSERT_TRUE(mic_pub.valid());
-
-  // 5 independent consumers on the SAME MIC topic:
-  // 1. Denoise (fast DSP)
-  // 2. Record (sequential recorder)
-  // 3. Translate (slow high-latency ASR/MT)
-  // 4. Call (ultra-low-latency VoIP, TryRecvLatest)
-  // 5. Debug (randomly stalls, closes & re-subscribes)
-  auto sub_denoise = umx::Subscribe(mic_topic, sub_none);
-  auto sub_record = umx::Subscribe(mic_topic, sub_none);
-  auto sub_translate = umx::Subscribe(mic_topic, sub_none);
-  auto sub_call = umx::Subscribe(mic_topic, sub_none);
-  auto sub_debug = umx::Subscribe(mic_topic, sub_none);
-
-  ASSERT_TRUE(sub_denoise.valid() && sub_record.valid() &&
-              sub_translate.valid() && sub_call.valid() && sub_debug.valid());
-
-  std::atomic<bool> stop{false};
-  std::atomic<uint32_t> ready{0};
-  std::atomic<uint32_t> integrity_errors{0};
-
-  std::atomic<uint32_t> denoise_cnt{0}, record_cnt{0}, translate_cnt{0},
-      call_cnt{0}, debug_cnt{0};
-  std::atomic<uint64_t> call_max_latency_ns{0};
-
-  // Track published frame virtual address for frame_id == 1 to prove zero-copy!
-  std::atomic<uintptr_t> pub_frame1_addr{0};
-  std::atomic<uintptr_t> denoise_frame1_addr{0};
-  std::atomic<uintptr_t> record_frame1_addr{0};
-
-  auto verify_frame = [&](const umx::BytesView &v, uint32_t *out_fid,
-                          uint64_t *out_ts = nullptr) {
-    if (v.size() != kFrameBytes) {
-      integrity_errors.fetch_add(1u, std::memory_order_relaxed);
-      return;
-    }
-    AudioFrameHeader hdr{};
-    std::memcpy(&hdr, v.bytes(), sizeof(hdr));
-    const auto *pcm =
-        reinterpret_cast<const int16_t *>(v.bytes() + sizeof(hdr));
-    if (hdr.sample_rate != 16000u || hdr.channels != 1u ||
-        ComputeAudioChecksum(hdr.frame_id, pcm, kSamplesPerFrame) !=
-            hdr.checksum) {
-      integrity_errors.fetch_add(1u, std::memory_order_relaxed);
-    }
-    if (out_fid != nullptr) *out_fid = hdr.frame_id;
-    if (out_ts != nullptr) *out_ts = hdr.send_ts_ns;
-  };
-
-  // Thread 1: Denoise
-  std::thread t_denoise([&] {
-    ready.fetch_add(1u, std::memory_order_release);
-    uint32_t last_fid = 0u;
-    while (!stop.load(std::memory_order_acquire) || sub_denoise.HasData()) {
-      umx::BytesView v;
-      if (sub_denoise.TryRecv(&v) == UMX_OK) {
-        uint32_t fid = 0u;
-        verify_frame(v, &fid);
-        if (fid <= last_fid) integrity_errors.fetch_add(1u);
-        last_fid = fid;
-        if (fid == 1u) {
-          denoise_frame1_addr.store(reinterpret_cast<uintptr_t>(v.data()),
-                                    std::memory_order_release);
-        }
-        denoise_cnt.fetch_add(1u, std::memory_order_relaxed);
-      } else {
-        sub_denoise.WaitForData(2'000'000LL);
+    for (int i = 0; i < 3; ++i) {
+      while (wk_p.Publish(Packet{0u, 0u, true}) == umx::Err::kFull) {
+        std::this_thread::yield();
       }
     }
   });
 
-  // Thread 2: Record
-  std::thread t_record([&] {
-    ready.fetch_add(1u, std::memory_order_release);
-    uint32_t last_fid = 0u;
-    while (!stop.load(std::memory_order_acquire) || sub_record.HasData()) {
-      umx::BytesView v;
-      if (sub_record.TryRecv(&v) == UMX_OK) {
-        uint32_t fid = 0u;
-        verify_frame(v, &fid);
-        if (fid <= last_fid) integrity_errors.fetch_add(1u);
-        last_fid = fid;
-        if (fid == 1u) {
-          record_frame1_addr.store(reinterpret_cast<uintptr_t>(v.data()),
-                                   std::memory_order_release);
-        }
-        record_cnt.fetch_add(1u, std::memory_order_relaxed);
-      } else {
-        sub_record.WaitForData(2'000'000LL);
-      }
+  auto rx_p = umx::Advertise(raw_rx);
+  for (uint32_t i = 1u; i <= kJobs; ++i) {
+    umx::BytesLoan l;
+    while (rx_p.Loan(16u, &l) == umx::Err::kFull) {
+      std::this_thread::yield();
     }
-  });
-
-  // Thread 3: Translate (slow — sleeps 4ms per frame, intentionally drops!)
-  std::thread t_translate([&] {
-    ready.fetch_add(1u, std::memory_order_release);
-    while (!stop.load(std::memory_order_acquire)) {
-      umx::BytesView v;
-      if (sub_translate.TryRecv(&v) == UMX_OK) {
-        verify_frame(v, nullptr);
-        translate_cnt.fetch_add(1u, std::memory_order_relaxed);
-        std::this_thread::sleep_for(std::chrono::milliseconds(4));
-      } else {
-        sub_translate.WaitForData(2'000'000LL);
-      }
-    }
-  });
-
-  // Thread 4: Call (low-latency VoIP — TryRecvLatest + wakeup latency tracking)
-  std::thread t_call([&] {
-    ready.fetch_add(1u, std::memory_order_release);
-    while (!stop.load(std::memory_order_acquire) || sub_call.HasData()) {
-      umx::BytesView v;
-      if (sub_call.TryRecvLatest(&v) == UMX_OK) {
-        uint64_t send_ts = 0u;
-        verify_frame(v, nullptr, &send_ts);
-        const uint64_t now = umx::pal::MonotonicTimeNs();
-        if (now >= send_ts) {
-          const uint64_t lat = now - send_ts;
-          uint64_t prev = call_max_latency_ns.load(std::memory_order_relaxed);
-          while (lat > prev &&
-                 !call_max_latency_ns.compare_exchange_weak(prev, lat)) {
-          }
-        }
-        call_cnt.fetch_add(1u, std::memory_order_relaxed);
-      } else {
-        sub_call.WaitForData(1'000'000LL);
-      }
-    }
-  });
-
-  // Thread 5: Debug (stalls mid-stream, closes & dynamically re-attaches!)
-  std::thread t_debug([&] {
-    ready.fetch_add(1u, std::memory_order_release);
-    uint32_t seen = 0u;
-    bool restarted = false;
-    while (!stop.load(std::memory_order_acquire)) {
-      umx::BytesView v;
-      if (sub_debug.TryRecv(&v) == UMX_OK) {
-        verify_frame(v, nullptr);
-        ++seen;
-        debug_cnt.fetch_add(1u, std::memory_order_relaxed);
-        if (!restarted && seen == 3u) {
-          // Simulate frozen debug UI + detach/re-attach!
-          v.Release();
-          std::this_thread::sleep_for(std::chrono::milliseconds(20));
-          sub_debug.Close();
-          umx::SubscribeOptions ropts{};
-          ropts.backpressure = false;
-          ropts.history = umx::History::kLatest;
-          sub_debug = umx::Subscribe(mic_topic, ropts);
-          restarted = true;
-        }
-      } else {
-        sub_debug.WaitForData(2'000'000LL);
-      }
-    }
-  });
-
-  while (ready.load(std::memory_order_acquire) < 5u) umx::pal::ThreadYield();
-
-  // MIC producer publishes 80 frames (~1ms cadence -> 80ms total run).
-  // Must NEVER get UMX_ERR_FULL or UMX_ERR_BUSY despite slow Translate & frozen Debug!
-  uint32_t pub_failures = 0u;
-  for (uint32_t f = 1u; f <= kTotalFrames; ++f) {
-    auto loan = mic_pub.Loan(kFrameBytes);
-    if (!loan.valid()) {
-      ++pub_failures;
-      continue;
-    }
-    if (f == 1u) {
-      pub_frame1_addr.store(reinterpret_cast<uintptr_t>(loan.data()),
-                            std::memory_order_release);
-    }
-    AudioFrameHeader hdr{f, 16000u, 1u, 0u, umx::pal::MonotonicTimeNs()};
-    auto *pcm = reinterpret_cast<int16_t *>(loan.bytes() + sizeof(hdr));
-    for (size_t s = 0u; s < kSamplesPerFrame; ++s) {
-      pcm[s] = static_cast<int16_t>((f * 31u + s * 7u) & 0x7FFFu);
-    }
-    hdr.checksum = ComputeAudioChecksum(f, pcm, kSamplesPerFrame);
-    std::memcpy(loan.bytes(), &hdr, sizeof(hdr));
-    ASSERT_EQ(loan.Send(kFrameBytes), UMX_OK);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::memcpy(l.data(), &i, sizeof(i));
+    ASSERT_EQ(l.Send(sizeof(i)), umx::Err::kOk);
   }
 
-  stop.store(true, std::memory_order_release);
-  t_denoise.join();
-  t_record.join();
-  t_translate.join();
-  t_call.join();
-  t_debug.join();
+  parser.join();
+  for (auto &w : workers) w.join();
+  uint32_t fin_st = 0u;
+  ASSERT_EQ(umx::StateGet(status_st, &fin_st), umx::Err::kOk);
+  ASSERT_EQ(fin_st, kJobs);
+  ASSERT_EQ(processed.load(), kJobs);
+  ASSERT_EQ(weight_sum.load(), static_cast<uint64_t>(kJobs) * (kJobs + 1u) / 2u);
 
-  ASSERT_EQ(pub_failures, 0u);
-  ASSERT_EQ(integrity_errors.load(), 0u);
-  // Denoise & Record got every frame (or nearly all with exact drop accounting)
-  ASSERT_EQ(denoise_cnt.load() + sub_denoise.dropped_count(), kTotalFrames);
-  ASSERT_EQ(record_cnt.load() + sub_record.dropped_count(), kTotalFrames);
-  ASSERT_GT(denoise_cnt.load(), kTotalFrames / 2u);
-  ASSERT_GT(record_cnt.load(), kTotalFrames / 2u);
-  ASSERT_GT(call_cnt.load(), kTotalFrames / 2u);
-  ASSERT_GT(translate_cnt.load(), 0u);
-  ASSERT_GT(debug_cnt.load(), 0u);
-  // True zero-copy proof: Denoise & Record observed the exact same shared
-  // memory address that MIC loaned and wrote into!
-  if (denoise_frame1_addr.load() != 0u && record_frame1_addr.load() != 0u) {
-    ASSERT_EQ(denoise_frame1_addr.load(), pub_frame1_addr.load());
-    ASSERT_EQ(record_frame1_addr.load(), pub_frame1_addr.load());
-  }
-}
-
-// ============================================================================
-// Scenario 4 (REQ-SCENARIO-04): Variable-Length Video Stream (IDR + P + EOS)
-// ============================================================================
-
-struct VideoUnitMeta {
-  uint32_t frame_no;
-  uint32_t payload_crc;
-  uint64_t pts_ns;
-  uint8_t is_keyframe;
-  uint8_t is_eos;
-};
-
-static uint32_t SimpleVideoHash(const uint8_t *p, uint32_t len) {
-  uint32_t h = 2166136261u;
-  for (uint32_t i = 0u; i < len; ++i) {
-    h ^= p[i];
-    h *= 16777619u;
-  }
-  return h;
-}
-
-TEST(UmxScenarioTest, Scenario04VariableLengthVideoStreamShrinkAndResync) {
-  ScopedShutdown shutdown_guard;
-
-  // Arena = 64 KB, max_loan = 24 KB.
-  // With fixed-size 24 KB slots, 64 KB could hold at most 2 frames!
-  // With UMX_BACKPRESSURE MpmcRingCore Shrink-on-Send, we fit 1x 18 KB IDR +
-  // 12x 1 KB P-frames (~30 KB total) simultaneously in the SAME 64 KB arena!
-  const umx::BytesTopicConfig cfg{64u * 1024u, UMX_BACKPRESSURE, 64u};
-  const umx::SubscribeOptions sub_none{false, umx::History::kNone};
-
-  umx::BytesTopic video_topic("/video/cam0/h264", cfg);
-  auto pub = umx::Advertise(video_topic);
-  auto sub_rec = umx::Subscribe(video_topic, sub_none);
-  auto sub_rtsp = umx::Subscribe(video_topic, sub_none);
-  ASSERT_TRUE(pub.valid() && sub_rec.valid() && sub_rtsp.valid());
-
-  auto emit_frame = [&](uint32_t frame_no, uint32_t body_len, uint64_t pts_ns,
-                        uint8_t keyframe, uint8_t eos) {
-    // Always loan worst-case IDR buffer (24 KB), then shrink on Send()!
-    auto loan = pub.Loan(24u * 1024u);
-    ASSERT_TRUE(loan.valid()) << "frame_no=" << frame_no;
-    const uint32_t total_len =
-        static_cast<uint32_t>(sizeof(VideoUnitMeta)) + body_len;
-    uint8_t *body = loan.bytes() + sizeof(VideoUnitMeta);
-    for (uint32_t i = 0u; i < body_len; ++i) {
-      body[i] = static_cast<uint8_t>((frame_no * 17u + i * 3u) & 0xFFu);
-    }
-    VideoUnitMeta m{frame_no, SimpleVideoHash(body, body_len), pts_ns, keyframe,
-                    eos};
-    std::memcpy(loan.bytes(), &m, sizeof(m));
-    ASSERT_EQ(loan.Send(total_len), UMX_OK);
-  };
-
-  // GOP 1: frame 0 = 18 KB IDR, frames 1..12 = 1 KB P-frames (13 frames total!)
-  emit_frame(0u, 18u * 1024u, 33'333'333ULL * 1u, 1u, 0u);
-  for (uint32_t f = 1u; f <= 12u; ++f) {
-    emit_frame(f, 1024u, 33'333'333ULL * (f + 1u), 0u, 0u);
-  }
-
-  // Late joiner attaches mid-stream (right before frame 13 P-frame, then GOP 2 IDR)
-  auto sub_late = umx::Subscribe(video_topic, sub_none);
-  ASSERT_TRUE(sub_late.valid());
-
-  // Both rec and rtsp must read ALL 13 GOP-1 frames with 0 drops and IDENTICAL
-  // zero-copy memory pointers (proving Shrink-on-Send avoided arena wrap!).
-  for (uint32_t f = 0u; f <= 12u; ++f) {
-    umx::BytesView v1, v2;
-    ASSERT_EQ(sub_rec.TryRecv(&v1), UMX_OK);
-    ASSERT_EQ(sub_rtsp.TryRecv(&v2), UMX_OK);
-    ASSERT_EQ(v1.data(), v2.data());
-    ASSERT_EQ(v1.size(), v2.size());
-    VideoUnitMeta m{};
-    std::memcpy(&m, v1.bytes(), sizeof(m));
-    ASSERT_EQ(m.pts_ns, 33'333'333ULL * (f + 1u));
-    if (f == 0u) {
-      ASSERT_EQ(m.is_keyframe, 1u);
-      ASSERT_EQ(v1.size(), sizeof(VideoUnitMeta) + 18u * 1024u);
-    } else {
-      ASSERT_EQ(m.is_keyframe, 0u);
-      ASSERT_EQ(v1.size(), sizeof(VideoUnitMeta) + 1024u);
-    }
-    ASSERT_EQ(m.frame_no, f);
-    ASSERT_EQ(m.payload_crc,
-              SimpleVideoHash(v1.bytes() + sizeof(m),
-                              v1.size() - static_cast<uint32_t>(sizeof(m))));
-  }
-  ASSERT_EQ(sub_rec.dropped_count(), 0u);
-
-  // Emit tail P-frames of GOP 1 (13, 14), then GOP 2 IDR (15), P-frame (16), EOS (17)
-  emit_frame(13u, 800u, 33'333'333ULL * 13u, 0u, 0u);
-  emit_frame(14u, 900u, 33'333'333ULL * 14u, 0u, 0u);
-  emit_frame(15u, 16u * 1024u, 33'333'333ULL * 15u, 1u, 0u);
-  emit_frame(16u, 700u, 33'333'333ULL * 16u, 0u, 0u);
-  emit_frame(17u, 512u, 33'333'333ULL * 17u, 0u, 1u);
-
-  // Late joiner skips non-keyframes until IDR frame 15, then decodes 15..17!
-  bool synced = false;
-  std::vector<uint32_t> decoded_late;
-  bool saw_eos = false;
-  umx::BytesView vl;
-  while (sub_late.TryRecv(&vl) == UMX_OK) {
-    VideoUnitMeta m{};
-    std::memcpy(&m, vl.bytes(), sizeof(m));
-    if (!synced) {
-      if (m.is_keyframe == 0u) continue;
-      synced = true;
-    }
-    ASSERT_EQ(m.payload_crc,
-              SimpleVideoHash(vl.bytes() + sizeof(m),
-                              vl.size() - static_cast<uint32_t>(sizeof(m))));
-    decoded_late.push_back(m.frame_no);
-    if (m.is_eos != 0u) {
-      saw_eos = true;
-      break;
-    }
-  }
-  ASSERT_EQ(decoded_late.size(), 3u);
-  ASSERT_EQ(decoded_late[0], 15u);
-  ASSERT_EQ(decoded_late[1], 16u);
-  ASSERT_EQ(decoded_late[2], 17u);
-  ASSERT_TRUE(saw_eos);
+  /* External callback + umx_wait_any multiplexer */
+  umx::Topic<uint32_t, 4, umx::Mode::kLossless> ch_a, ch_b;
+  auto pa = umx::Advertise(ch_a), pb = umx::Advertise(ch_b);
+  auto sa = umx::Subscribe(ch_a), sb = umx::Subscribe(ch_b);
+  umx_waitset_t ws = UMX_WAITSET_INIT;
+  ASSERT_EQ(umx_waitset_init(&ws), UMX_OK);
+  umx_poll_item_t items[2] = { UMX_POLL_ITEM(sa.native_handle()), UMX_POLL_ITEM(sb.native_handle()) };
+  size_t ready = 0u;
+  ASSERT_EQ(umx_wait_any(&ws, items, 2u, UMX_NO_WAIT, &ready), UMX_ERR_TIMEOUT);
+  ASSERT_EQ(pb.Publish(88u), umx::Err::kOk);
+  ASSERT_EQ(umx_wait_any(&ws, items, 2u, UMX_MS(50), &ready), UMX_OK);
+  ASSERT_EQ(ready, 1u);
+  ASSERT_FALSE(items[0].ready);
+  ASSERT_TRUE(items[1].ready);
+  uint32_t got_b = 0u;
+  ASSERT_EQ(sb.TryRecv(&got_b), umx::Err::kOk);
+  ASSERT_EQ(got_b, 88u);
+  ASSERT_EQ(umx_waitset_destroy(&ws), UMX_OK);
+  (void)pa;
 }
 
 }  // namespace

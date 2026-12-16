@@ -1,36 +1,72 @@
-# AGENT.md — Engineering Rules & Verification Workflows (v0.1.0)
+# AGENT.md — Engineering Rules & Verification Workflows
 
 Critical invariants, concurrency rules, and multi-platform verification workflows for UMX.
 
 ## 1. Hard Engineering Rules (Non-Negotiable)
 
-1. **C++17 + Pure C11 ABI**: Core libraries compile with `-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wshadow` with **zero warnings**. `<umx/umx_c.h>`, `<umx/types.h>`, `<umx/waker.h>`, and `<umx/waker_posix.h>` must compile cleanly under strict `-std=c11 -pedantic -Wall -Wextra -Werror`.
-2. **Public Header Encapsulation**:
-   - Core headers (`node.h`, `topic.h`, `topic_macros.h`, `waker.h`, `umx_c.h`) must compile with `-Iinclude` alone — NEVER leak `<zeroring/...>`, `<umx_pal/pal.h>`, POSIX OS headers, or internal `src/core/` headers (`channel_header.h`, `notify_ring.h`, `dispatcher.h`, `wake.h`).
-   - Only `<umx/detail/object_ops.h>` belongs under `include/umx/detail/`.
-   - Note `<umx/event_loop.h>` intentionally embeds `umx::pal::{Mutex,CondVar,WakeEvent,Thread}`.
-3. **Zero STL Containers in Library Code**: Do NOT use `std::vector`, `std::string`, `std::map`, `std::function`, `<chrono>`, `<iostream>`, or `printf` inside `components/`, `include/`, or `src/`. Use fixed char buffers, intrusive lists, `uint64_t` monotonic nanoseconds, `umx::pal::New`/`Delete`, and `umx::detail::Callback`.
-4. **32-Bit Atomics Only in Shared Ring & Notify State**: Cortex-M3 (`ARMv7-M`) has no lock-free 64-bit atomics. Never add `std::atomic<uint64_t>` in `include/` or `src/` (only 32-bit atomics). Verify with the `0 __atomic_*_8` cross-compile gate.
-5. **RTOS Static Init Safety**: Do NOT introduce non-trivially-destructible function-local statics (`__cxa_guard_*`) or `__cxa_atexit` destructors in library TUs (`-fno-threadsafe-statics -fno-use-cxa-atexit`). Use `std::atomic<uint32_t> state` + aligned raw byte storage + placement `::new` (as in `DefaultNode()`).
-6. **Zero Implicit Threads**: `umx_pal`, `WorkQueue`, `Node`, `EventLoop`, and `WakerRegistration` must NEVER spawn hidden threads unless callbacks/dispatching explicitly requires `NotifyHub::Dispatcher` (`DispatcherMode::kLazy` / `kExplicitOnly::StartDispatcher()`) or `AsyncDispatcher::Start()`.
-7. **Always `ASSERT_*` and `timeout` in Tests**: In concurrency tests, NEVER use `EXPECT_*` — always fail fast with `ASSERT_*`. Always wrap test/example/QEMU commands in `timeout`.
-8. **RTOS Stack Budget**: Zephyr `qemu_cortex_m3` runs with `CONFIG_MAIN_STACK_SIZE=4096` and small worker thread stacks (`1536–2048 B`). Keep stack allocations small (e.g., `WaitAny` stacks at most 16 inline items).
+1. **Pure C11 Core + C++17 Zero-Vtable Wrapper**:
+   - The core library (`src/umx_*.c`) compiles as pure `-std=c11 -Wall -Wextra -Wshadow -Werror` with **zero C++ runtime dependencies** (`libstdc++` / `libc++`).
+   - `<umx/umx.h>` and `<umx_poll/poll.h>` must compile cleanly under strict C11 and C++17 (`-fno-exceptions -fno-rtti -Wall -Wextra -Wshadow -Werror`); `<umx/topic.hpp>` compiles under `-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wshadow -Werror`.
+2. **Core Size & Flash Gates**:
+   - Physical line count across `include/umx/{umx.h,topic.hpp}` and `src/umx_*.{h,c}` must remain `<= 3,000` (target `~2,500`; verified by `scripts/check_core_gates.sh`).
+   - ARM Cortex-M3 (`arm-none-eabi-gcc -Os -std=c11`) C11 core object `.text + .data` total (`umx_stripes.o + umx_state.o + umx_queue.o + umx_api.o`) must remain `<= 25 KiB (25,600 B)`.
+3. **Public Header Isolation**:
+   - Public headers (`include/umx/umx.h`, `include/umx/topic.hpp`, `components/umx_poll/include/umx_poll/poll.h`) must NEVER `#include <pthread.h>`, `<time.h>`, `<unistd.h>`, or `zeroring`.
+   - Standard POSIX threading/timing (`<pthread.h>`, `<time.h>`, `<unistd.h>`) is strictly isolated inside private `src/umx_os_posix.h` and `components/umx_poll/src/poll.c`.
+4. **Zero Heap Allocation & Zero Implicit Threads**:
+   - Core (`src/umx_*.c`) and `components/umx_poll` perform **zero dynamic heap allocations** (`malloc`/`calloc`/`realloc`/`free` / `new`), verified on Linux via `-Wl,--wrap=*` (`umx_zero_heap_test`).
+   - Neither core nor `umx_poll` spawns background threads; no hardcoded caps exist on concurrent publishers, subscribers, or waiters.
+5. **32-Bit Atomics & Embedded Section Cleanliness**:
+   - On 32-bit targets (`ARMv7-M`), all core atomics operate on 32-bit `uint32_t` / `uintptr_t` (`umx_pos_t`) words.
+   - Verify on Cortex-M3 (`-fno-threadsafe-statics -fno-use-cxa-atexit`): `0 __atomic_*_8`, `0 __cxa_guard_*`, `0 *atexit`, `0 .init_array`, and `0` `.rodata*` `PRETTY_FUNCTION`/type-name string leaks.
+   - On Linux/macOS targets where `sizeof(umx_state_pp_ram_t)` etc. grow only via `uintptr_t`, POSIX-side atomic state still stays single-word lock-free.
+6. **Thread-Context Boundary**:
+   - UMX APIs execute in thread context only (no ISR spinlocks or interrupt-disable critical sections).
+7. **Always `ASSERT_*` and `timeout` in Tests**:
+   - In GoogleTest files (`tests/*.cc`, `components/umx_poll/tests/*.cc`), NEVER use `EXPECT_*` — always use `ASSERT_*` to fail fast on concurrency or memory-ordering faults.
+   - Always run test, example, and QEMU binaries under `timeout`.
+8. **RTOS Stack Budget**:
+   - Zephyr `qemu_cortex_m3` tests run with `CONFIG_MAIN_STACK_SIZE=4096` and `CONFIG_DYNAMIC_THREAD_STACK_SIZE=1536`. Keep stack allocations small in core, `umx_poll`, and RTOS tests.
 
 ## 2. Concurrency & Memory-Ordering Invariants
 
-- **NotifyHub Zero-UAF Unregister**: `UnregisterWatcher` issues a synchronous `kRemove` ACK through the control path when the dispatcher is running and checks `cur_iter_next_` to handle self-cancellation or sibling-cancellation inside callbacks without deadlock. `DirectSlot` drains inflight `kDirectActiveMask` refcounts before completing removal.
-- **Lost-Wakeup Prevention**: Readers/waiters register on `NotifyHub` (`wake_on_add = true`) **before** evaluating channel predicates; dispatchers clear `kFlagDirty` **before** traversing callbacks so publishes during callback execution re-set `kFlagDirty` and re-queue.
-- **ISR-Safe Publishing (`WakeEvent` + Bounded `MpmcRingCore`)**: `pal::WakeEvent::Signal()` uses lock-free coalesced `0->1` `exchange` + `sem_post` / `osSemaphoreRelease`; `MpmcRingCore` bounds `reclaim_serializer` wait to 64 steps; `MpscEventRing::TryPush` sets `rescan_all_` on full ring instead of blocking/spinning.
-- **Dekker Barrier under Clang TSan**: Clang `-fsanitize=thread` warns on standalone `std::atomic_thread_fence`. Prefer `seq_cst` atomic RMWs (`notify_flags` / `WakeEvent::pending_`) where Dekker ordering is needed across notify paths.
-- **EventLoop External `Remove()`**: Synchronously waits until `!entry->in_dispatch` and `wait_epoch_` exits before reclaiming `WatcherEntry`, ensuring `SubscriptionGuard` teardown is UAF-free.
+- **Global Striped PI Mutexes (No Lock Nesting)**:
+  - `src/umx_stripes.c` maintains a fixed array of `PTHREAD_PRIO_INHERIT` (when supported) mutexes indexed by topic pointer hash.
+  - Lock acquisition is strictly per-topic-stripe and never nested; all unlock paths leave wait/sub lists consistent.
+- **Zero-UAF Edge Wakeup & Dekker Ordering (`src/umx_stripes.c`)**:
+  - Publish checks the low `UMX_WAITERS_ARMED_BIT` (`0x1`) on `waiters_head` with `seq_cst` semantics (`atomic_load_explicit(..., seq_cst)` fast path). When clear or zero, publish does no mutex lock and no RMW.
+  - Waiters attach under the topic stripe lock setting `ARMED`, issue a `seq_cst` fence/RMW via `umx_sub_has_data()` recheck (Dekker ordering), and sleep on caller-stack `umx_wait_event_t`.
+  - Under `UMX_COMPETING`, queue wakes relay to one waiter at a time; consumers finishing consumption without draining empty relay wake the next waiting consumer so no wakeup is lost.
+  - Detach synchronizes on the stripe mutex and clears/waits before returning from stack scope, guaranteeing zero Use-After-Free (`0 UAF`) on stack waiter nodes.
+- **`State` Dual Engines (`depth == 1`, `src/umx_state.c`)**:
+  - `STATE_PP` (POD): 2x Ping-Pong buffers (`8 B` metadata on Cortex-M3). Writers race only against other writers (returning `UMX_ERR_BUSY` on concurrent write collision); readers never block writers and copy optimistically using 4-byte atomic words (`umx_seqlock_copy`) validated by generation before/after.
+  - `STATE_OBJ` (copyable non-POD): 3-slot non-blocking protocol (`20 B` metadata including `slot_refs[3]`). Writers claim an unreferenced inactive slot (`BUSY` only if multi-writer collision or all alternate slots held by active readers), construct/move under placement, and publish atomically.
+- **Unified Ring Queue Engine (`depth > 1` or `Bytes`, `src/umx_queue.c`)**:
+  - Single 4-byte header per frame supporting non-power-of-two aligned byte capacities and BipBuffer-style tail `SKIP` frames (contiguous payload pointers without wraparound split).
+  - `UMX_OVERWRITE` (POD and `Bytes` only): writers advance slow lagging reader cursors (`cons_pos`) and record exact lost ring bytes (`dropped_bytes`) **before** publishing `evict_pos`; readers read optimistically without `pin` (`Loan` and `View` forbidden).
+  - `UMX_LOSSLESS` (POD, copyable non-POD, `Bytes`): topic floor `g0` retains boot-time messages with 0 active subscribers; full queue rejects new writes with `UMX_ERR_FULL` without copying payload; `1 -> 0` active subscriber exit advances `g0` so historical data is not replayed. Supports `Loan(max)` + tail shrink (`Send(actual)`) / `Cancel` (`SKIP`), and up to 1 pinned `BytesView` per subscriber (`pin | 1`).
+  - `UMX_COMPETING` (POD, move-only non-POD, `Bytes`): subscribers compete via CAS on shared cursor `g0`, ensuring exactly-once delivery across pool workers and immediate slot reclamation/destruction.
+  - Single-phase space reclamation runs under the topic stripe lock on demand / half-ring advance without hazard-pointer background GC threads.
+- **External Multiplexing (`components/umx_poll`)**:
+  - `umx_waitset_*` and `umx_wait_any` sit strictly above `<umx/umx.h>` using `umx_attach_waker`, `umx_detach_waker`, `umx_rearm_waker`, and `umx_sub_has_data`, with cursor rotation and fast non-blocking `timeout_ms == 0` path.
 
 ## 3. Verification Matrix
 
-- **Host Release (`build/`)**: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUMX_BUILD_TESTS=ON -DUMX_BUILD_EXAMPLES=ON`, zero warnings, `timeout 60 ctest --test-dir build --output-on-failure`, all examples + `umx_bench`, plus `cmake --install` `find_package(umx CONFIG REQUIRED)` consumer check.
-- **Sanitizers (`/tmp/asan`, `/tmp/tsan`)**:
-  - Clang ASan+UBSan (`detect_leaks=1`) `ctest`.
-  - Clang TSan `ctest` + `--gtest_filter="*UnifiedTopic*:*Notify*:*HeaderHygiene*:*UmxWq*" --gtest_repeat=3` with 0 TSan warnings.
-- **QEMU ARM Cortex-M3**:
-  - `timeout 180 bash tests/rtos/run_rtos_qemu.sh` (Zephyr v3.7.0 + Apache NuttX + `0 __atomic_*_8`, `0 __cxa_guard_*`, `0` `.rodata` type-name leak gates).
-  - `timeout 120 bash tests/rtos/run_rtx5_qemu.sh` (Keil RTX5 CMSIS-RTOS2 + real NVIC IRQ `WakeEvent` + UMX smoke + symbol gates).
+- **Gate 1 — Core Size, Header Isolation & Cortex-M3 Static Gates**:
+  - `timeout 60 bash scripts/check_core_gates.sh`
+  - `UMX_GATE_FORCE_STUB=1 timeout 60 bash scripts/check_core_gates.sh`
+- **Gate 2 — Multi-Compiler Host Release / Debug + Pure C11 Check + Benchmark**:
+  - Configure & run `ctest --output-on-failure` (`13/13` targets: `umx_test`, `umx_c_test`, `umx_wraparound_test`, `umx_zero_heap_test`, `umx_poll_test`, `example_01..08`) for `gcc/g++` and `clang/clang++` in both `Release` and `Debug`.
+  - Verify zero C++ standard library linkage on `umx_c_test` and `example_08_pure_c11_and_wait_any` (`! ldd ... | grep -Eq 'libstdc\+\+|libc\+\+'` on Linux; `otool -L` on macOS).
+  - `timeout 30 ./build/umx_bench`
+- **Gate 3 — Clang ASan + UBSan**:
+  - `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 timeout 120 ctest --test-dir build-asan --output-on-failure`
+- **Gate 4 — Clang TSan & Repeat Stress**:
+  - `TSAN_OPTIONS=halt_on_error=1 timeout 120 ctest --test-dir build-tsan --output-on-failure`
+  - `TSAN_OPTIONS=halt_on_error=1 timeout 120 ./build-tsan/umx_wraparound_test --gtest_repeat=3`
+  - `TSAN_OPTIONS=halt_on_error=1 timeout 120 ./build-tsan/umx_test --gtest_filter="*State*:*Churn*:*Object*:*Backpressure*" --gtest_repeat=3`
+- **Gate 5 — MinSizeRel Install & Downstream `find_package(umx CONFIG REQUIRED)` Consumer**:
+  - Verify installed headers contain only `umx/umx.h`, `umx/topic.hpp`, `umx_poll/poll.h`; compile & run pure C11 and `-fno-exceptions -fno-rtti` C++17 consumer executables against `umx::umx` and `umx::umx_poll`.
+- **Gate 6 — ARM Cortex-M3 POSIX RTOS QEMU (Zephyr v3.7.0 + Apache NuttX)**:
+  - `timeout 180 bash tests/rtos/run_rtos_qemu.sh` (verifies `<= 25,600 B` Cortex-M3 `.text + .data`, symbol/.rodata gates, and prints `UMX_RTOS_ALL_PASS (Zephyr)` + `UMX_RTOS_ALL_PASS (Apache NuttX)`).
   - Keep `~/rtos/nuttxspace` untouched (shared out-of-tree RTOS workspace).

@@ -1,85 +1,112 @@
-// Verify public UMX header hygiene BEFORE pulling in internal/platform/test headers.
-#include <umx/node.h>
-#include <umx/topic.h>
-#include <umx/topic_macros.h>
-#include <umx/type_traits.h>
-#include <umx/types.h>
-#include <umx/umx_c.h>
-#include <umx/waker.h>
-
-#if defined(UMX_SINGLE_CORE_MCU)
-#error "Public UMX core headers must not transitively include umx_pal/pal.h"
-#endif
-
-#if defined(ZERORING_CACHELINE_ALIGN) || defined(ZERORING_SINGLE_CORE)
-#error "Public UMX core headers must not transitively include zeroring"
-#endif
-
-#if defined(_PTHREAD_H) || defined(PTHREAD_ONCE_INIT)
-#error "Public UMX core headers must not transitively include <pthread.h>"
-#endif
-
+#include <umx/topic.hpp>
+#include <umx_poll/poll.h>
 #include <gtest/gtest.h>
-#include <umx_loop/event_loop.h>
-#include <umx_pal/pal.h>
 
-#include <atomic>
-#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <regex>
+#include <sstream>
 #include <string>
-#include <thread>
+
+#ifndef UMX_SOURCE_DIR
+#define UMX_SOURCE_DIR "."
+#endif
+
+typedef struct umx_cross_msg {
+  uint32_t seq;
+  uint32_t magic;
+} umx_cross_msg_t;
+
+UMX_DECLARE_TOPIC(cross_tu_state, umx_cross_msg_t);
+UMX_DECLARE_TOPIC(cross_tu_queue, umx_cross_msg_t);
+UMX_DECLARE_BYTES(cross_tu_bytes);
+
+extern "C" {
+int c_cross_tu_publish_queue(uint32_t seq, uint32_t magic);
+int c_cross_tu_publish_state(uint32_t seq, uint32_t magic);
+int c_cross_tu_publish_bytes(const void *data, uint32_t len);
+}
 
 namespace {
 
-struct HygienePod {
-  static constexpr uint32_t kSchemaVersion = 1u;
-  uint32_t seq;
-  uint32_t value;
-};
-UMX_ASSERT_WIRE_POD(HygienePod, 8);
+std::string ReadWholeFile(const std::string &path) {
+  std::ifstream ifs(path);
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  return oss.str();
+}
 
+TEST(HeaderHygieneTest, PublicHeadersHaveNoPosixOrZeroringIncludes) {
+  const char *paths[] = {
+    UMX_SOURCE_DIR "/include/umx/umx.h",
+    UMX_SOURCE_DIR "/include/umx/topic.hpp",
+    UMX_SOURCE_DIR "/components/umx_poll/include/umx_poll/poll.h",
+  };
+  const std::regex forbidden(
+      R"(^\s*#\s*include\s*[<"].*(pthread\.h|time\.h|zeroring))");
+
+  for (const char *p : paths) {
+    std::string content = ReadWholeFile(p);
+    ASSERT_FALSE(content.empty()) << "Failed to open public header: " << p;
+    std::istringstream iss(content);
+    std::string line;
+    int lineno = 0;
+    while (std::getline(iss, line)) {
+      ++lineno;
+      ASSERT_FALSE(std::regex_search(line, forbidden))
+          << "Forbidden include in " << p << ":" << lineno << " -> " << line;
+    }
+  }
+}
+
+TEST(HeaderHygieneTest, CrossTuC11AndCpp17TopicInterop) {
+  /* State topic defined & UMX_INIT-initialized in C11 TU, read in C++17 TU */
+  umx_cross_msg_t st{};
+  ASSERT_EQ(umx::StateGet(UMX_ID(cross_tu_state), &st), umx::Err::kOk);
+  ASSERT_EQ(st.seq, 77u);
+  ASSERT_EQ(st.magic, 0x1234u);
+
+  /* Write in C11 helper, receive in C++17 Subscriber<umx_cross_msg_t> */
+  ASSERT_EQ(c_cross_tu_publish_state(88u, 0xABCDu), 0);
+  ASSERT_EQ(umx::StateGet(UMX_ID(cross_tu_state), &st), umx::Err::kOk);
+  ASSERT_EQ(st.seq, 88u);
+
+  /* Queue & Bytes cross-TU handoff between C11 publisher and C++17 subscriber */
+  auto q_sub = umx::Subscribe(UMX_ID(cross_tu_queue), umx::Start::kOldest);
+  ASSERT_EQ(c_cross_tu_publish_queue(101u, 0x55AAu), 0);
+  umx_cross_msg_t qm{};
+  ASSERT_EQ(q_sub.TryRecv(&qm), umx::Err::kOk);
+  ASSERT_EQ(qm.seq, 101u);
+  ASSERT_EQ(qm.magic, 0x55AAu);
+
+  auto b_sub = umx::Subscribe(UMX_ID(cross_tu_bytes), umx::Start::kOldest);
+  const char *msg = "cross_tu_ok";
+  ASSERT_EQ(c_cross_tu_publish_bytes(msg, 11u), 0);
+  char out[32] = {};
+  uint32_t rlen = 0u;
+  ASSERT_EQ(b_sub.TryRecv(out, sizeof(out), &rlen), umx::Err::kOk);
+  ASSERT_EQ(rlen, 11u);
+  ASSERT_EQ(std::memcmp(out, "cross_tu_ok", 11u), 0);
+}
+
+TEST(HeaderHygieneTest, StackHandleZeroInitAndPollMacrosWorkInCpp) {
+  umx_pub_t p = UMX_PUB_INIT;
+  umx_sub_t s = UMX_SUB_INIT;
+  umx_loan_t l = UMX_LOAN_INIT;
+  umx_view_t v = UMX_VIEW_INIT;
+  umx_waker_reg_t w = UMX_WAKER_REG_INIT;
+  umx_waitset_t ws = UMX_WAITSET_INIT;
+  umx_poll_item_t item = UMX_POLL_ITEM(&s);
+
+  ASSERT_EQ(p.topic, nullptr);
+  ASSERT_EQ(s.topic, nullptr);
+  ASSERT_EQ(l.topic, nullptr);
+  ASSERT_EQ(v.sub, nullptr);
+  ASSERT_EQ(w.topic, nullptr);
+  ASSERT_EQ(ws.initialized, 0u);
+  ASSERT_EQ(item.sub, &s);
+  ASSERT_FALSE(item.ready);
+}
 
 }  // namespace
-
-TEST(HeaderHygieneTest, PublicWaitItemAndWaitAnyWorkWithoutDetailHeaders) {
-  {
-    const umx::TopicConfig cfg{4u};
-    const umx::SubscribeOptions sopts{false, umx::History::kNone};
-    auto pub_a = umx::Advertise<HygienePod>("/hyg/a", cfg);
-    auto pub_b = umx::Advertise("/hyg/b", umx::BytesTopicConfig{256u});
-    auto sub_a = umx::Subscribe<HygienePod>("/hyg/a", cfg, sopts);
-    auto sub_b = umx::Subscribe("/hyg/b", umx::BytesTopicConfig{256u}, sopts);
-    ASSERT_TRUE(pub_a.valid() && pub_b.valid() && sub_a.valid() && sub_b.valid());
-
-    umx::WaitItem empty_item{};
-    ASSERT_FALSE(empty_item.valid());
-    const umx::WaitItem items[2] = {umx::WaitItem(sub_a), umx::WaitItem(sub_b)};
-    ASSERT_TRUE(items[0].valid());
-    ASSERT_TRUE(items[1].valid());
-
-    size_t ready_idx = 99u;
-    ASSERT_EQ(umx::WaitAny(items, 2u,
-                           10LL * static_cast<int64_t>(umx::pal::kNsPerMs),
-                           &ready_idx),
-              UMX_ERR_TIMEOUT);
-
-    std::thread producer([&] {
-      std::this_thread::sleep_for(std::chrono::milliseconds(8));
-      const uint32_t b_val = 42u;
-      ASSERT_EQ(pub_b.Publish(&b_val, sizeof(b_val)), UMX_OK);
-    });
-
-    ASSERT_EQ(umx::WaitAny(items, 2u,
-                           2LL * static_cast<int64_t>(umx::pal::kNsPerSec),
-                           &ready_idx),
-              UMX_OK);
-    ASSERT_EQ(ready_idx, 1u);
-    umx::BytesView view;
-    ASSERT_EQ(sub_b.TryRecv(&view), UMX_OK);
-    uint32_t decoded = 0u;
-    std::memcpy(&decoded, view.bytes(), sizeof(decoded));
-    ASSERT_EQ(decoded, 42u);
-    producer.join();
-  }
-  umx::Shutdown();
-}

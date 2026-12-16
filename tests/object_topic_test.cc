@@ -1,174 +1,176 @@
+#include <umx/topic.hpp>
 #include <gtest/gtest.h>
 
-#include <array>
 #include <atomic>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
-#include <utility>
-
-#include <umx/node.h>
-#include <umx/topic.h>
-#include <umx/type_traits.h>
 
 namespace {
 
-struct PlainWirePod {
-  uint32_t id;
-  float ax;
-  float ay;
-  float az;
-  int16_t raw[4];
-};
-UMX_ASSERT_WIRE_POD(PlainWirePod, 24);
+struct ObjPayload {
+  static std::atomic<int> live;
+  static std::atomic<int> ctors;
+  static std::atomic<int> dtors;
 
-struct PodWithStdArray {
-  uint32_t seq;
-  std::array<float, 3> vec;
-};
+  uint32_t    id = 0u;
+  std::string text;
 
-struct TrackedCallbackTask {
-  static std::atomic<int> live_instances;
-
-  uint32_t task_id{0u};
-  std::string label;
-  int (*raw_fn)(int){nullptr};
-  std::function<int(int)> closure;
-
-  TrackedCallbackTask() { live_instances.fetch_add(1); }
-  TrackedCallbackTask(uint32_t id, std::string l, int (*rf)(int),
-                      std::function<int(int)> c)
-      : task_id(id), label(std::move(l)), raw_fn(rf), closure(std::move(c)) {
-    live_instances.fetch_add(1);
+  ObjPayload() noexcept {
+    live.fetch_add(1, std::memory_order_relaxed);
+    ctors.fetch_add(1, std::memory_order_relaxed);
   }
-  TrackedCallbackTask(const TrackedCallbackTask &o)
-      : task_id(o.task_id), label(o.label), raw_fn(o.raw_fn), closure(o.closure) {
-    live_instances.fetch_add(1);
+  ObjPayload(uint32_t i, std::string s) noexcept : id(i), text(std::move(s)) {
+    live.fetch_add(1, std::memory_order_relaxed);
+    ctors.fetch_add(1, std::memory_order_relaxed);
   }
-  TrackedCallbackTask(TrackedCallbackTask &&o) noexcept
-      : task_id(o.task_id),
-        label(std::move(o.label)),
-        raw_fn(o.raw_fn),
-        closure(std::move(o.closure)) {
-    live_instances.fetch_add(1);
+  ObjPayload(const ObjPayload &o) noexcept : id(o.id), text(o.text) {
+    live.fetch_add(1, std::memory_order_relaxed);
+    ctors.fetch_add(1, std::memory_order_relaxed);
   }
-  TrackedCallbackTask &operator=(const TrackedCallbackTask &) = default;
-  TrackedCallbackTask &operator=(TrackedCallbackTask &&) noexcept = default;
-  ~TrackedCallbackTask() { live_instances.fetch_sub(1); }
+  ObjPayload(ObjPayload &&o) noexcept : id(o.id), text(std::move(o.text)) {
+    live.fetch_add(1, std::memory_order_relaxed);
+    ctors.fetch_add(1, std::memory_order_relaxed);
+  }
+  ObjPayload &operator=(const ObjPayload &o) noexcept = default;
+  ObjPayload &operator=(ObjPayload &&o) noexcept = default;
+  ~ObjPayload() noexcept {
+    live.fetch_sub(1, std::memory_order_relaxed);
+    dtors.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  static void Reset() {
+    live.store(0, std::memory_order_relaxed);
+    ctors.store(0, std::memory_order_relaxed);
+    dtors.store(0, std::memory_order_relaxed);
+  }
 };
 
-std::atomic<int> TrackedCallbackTask::live_instances{0};
+std::atomic<int> ObjPayload::live{0};
+std::atomic<int> ObjPayload::ctors{0};
+std::atomic<int> ObjPayload::dtors{0};
 
-int DoubleIt(int x) { return x * 2; }
+struct MacroObj {
+  uint32_t    id = 0u;
+  std::string msg;
+  MacroObj() = default;
+  MacroObj(uint32_t i, const char *s) : id(i), msg(s) {}
+};
 
+using MovePtr = std::unique_ptr<std::string>;
 
-// Compile-time type classification invariants.
-static_assert(umx::IsWireSafePod<PlainWirePod>::value,
-              "Plain POD must be wire-safe");
-static_assert(umx::IsWireSafePod<PodWithStdArray>::value,
-              "POD with std::array<float,3> must be wire-safe");
-static_assert(!umx::IsWireSafePod<void (*)()>::value,
-              "Raw function pointer must not be wire-safe");
-static_assert(!umx::IsWireSafePod<int *>::value,
-              "Raw pointer must not be wire-safe");
-static_assert(!umx::IsWireSafePod<std::string>::value,
-              "std::string must route to kObject, not kFixed");
-static_assert(!umx::IsWireSafePod<std::unique_ptr<int>>::value,
-              "std::unique_ptr must route to kObject, not kFixed");
-static_assert(!umx::IsWireSafePod<std::shared_ptr<int>>::value,
-              "std::shared_ptr must route to kObject, not kFixed");
-static_assert(!umx::IsWireSafePod<std::function<void()>>::value,
-              "std::function must route to kObject, not kFixed");
+}  // namespace
 
+UMX_DEFINE_TOPIC(ot_macro_state, MacroObj, 1);
+UMX_DEFINE_TOPIC(ot_macro_loss, MacroObj, 4, UMX_LOSSLESS);
+UMX_DEFINE_TOPIC(ot_macro_comp, MovePtr, 4, UMX_COMPETING);
 
-TEST(UmxObjectTopicTest, LocalObjectRingFunctionPointersLifecycleAndGroups) {
-  TrackedCallbackTask::live_instances.store(0);
-  {
+namespace {
 
-    const umx::Topic<TrackedCallbackTask> kTopic(
-        "/obj/callbacks", umx::TopicConfig{4u, UMX_BACKPRESSURE});
-    auto pub = umx::Advertise(kTopic);
-    ASSERT_TRUE(pub.valid());
+TEST(ObjectTopicTest, GlobalMacroNonPodCleansUpOnProcessExitWithoutAsanLeak) {
+  auto sp = umx::Advertise(UMX_ID(ot_macro_state));
+  ASSERT_EQ(sp.Emplace(10u, "macro_state_heap_string_for_asan_guard"), umx::Err::kOk);
+  ASSERT_EQ(sp.Emplace(11u, "second_macro_state_value"), umx::Err::kOk);
+  MacroObj got;
+  ASSERT_EQ(umx::StateGet(UMX_ID(ot_macro_state), &got), umx::Err::kOk);
+  ASSERT_EQ(got.id, 11u);
+  ASSERT_EQ(got.msg, "second_macro_state_value");
 
-    umx::SubscribeOptions g_opts{};
-    g_opts.backpressure = true;
-    g_opts.history = umx::History::kNone;
+  /* Leave unconsumed heap strings in global LOSSLESS & COMPETING topics for NonPodDtorGuard exit sweep */
+  auto lp = umx::Advertise(UMX_ID(ot_macro_loss));
+  ASSERT_EQ(lp.Emplace(1u, "unconsumed_lossless_heap_payload"), umx::Err::kOk);
 
-    umx::SubscribeOptions be_opts{};
-    be_opts.backpressure = false;
-    be_opts.history = umx::History::kNone;
-
-    auto w1 = umx::Subscribe(kTopic, g_opts);
-    auto obs = umx::Subscribe(kTopic, be_opts);
-    ASSERT_TRUE(w1.valid() && obs.valid());
-
-    // Fill depth=4 -> 5th returns UMX_ERR_FULL due to backpressured subscriber!
-    for (uint32_t i = 0; i < 4u; ++i) {
-      int bias = static_cast<int>(i * 10u);
-      ASSERT_EQ(pub.Publish(TrackedCallbackTask(
-                    i, "job_" + std::to_string(i), &DoubleIt,
-                    [bias](int v) { return v + bias; })),
-                UMX_OK);
-    }
-    ASSERT_EQ(pub.Publish(TrackedCallbackTask(99u, "overflow", &DoubleIt,
-                                              [](int v) { return v; })),
-              UMX_ERR_FULL);
-
-    // Worker consumes 0..3; verify raw fn ptr & std::function work!
-    for (uint32_t i = 0; i < 4u; ++i) {
-      TrackedCallbackTask got;
-      ASSERT_EQ(w1.TryRecv(&got), UMX_OK);
-      ASSERT_EQ(got.task_id, i);
-      ASSERT_EQ(got.label, "job_" + std::to_string(i));
-      ASSERT_NE(got.raw_fn, nullptr);
-      ASSERT_EQ(got.raw_fn(5), 10);
-      ASSERT_EQ(got.closure(5), 5 + static_cast<int>(i * 10u));
-    }
-
-    // Ring drained by strict sub while lossy obs stayed stalled -> pub flows!
-    for (uint32_t i = 4u; i < 12u; ++i) {
-      ASSERT_EQ(pub.Publish(TrackedCallbackTask(i, "next", &DoubleIt,
-                                                [](int v) { return v; })),
-                UMX_OK);
-      TrackedCallbackTask got;
-      ASSERT_EQ(w1.TryRecv(&got), UMX_OK);
-      ASSERT_EQ(got.task_id, i);
-    }
-
-    // Stalled lossy observer dropped old items without stalling publisher.
-    TrackedCallbackTask obs_got;
-    ASSERT_EQ(obs.TryRecv(&obs_got), UMX_OK);
-    ASSERT_GT(obs.dropped_count(), 0u);
-  }
-  umx::Shutdown();
-  // Exact 0 leaked C++ objects after ring teardown & Shutdown!
-  ASSERT_EQ(TrackedCallbackTask::live_instances.load(), 0);
+  auto cp = umx::Advertise(UMX_ID(ot_macro_comp));
+  ASSERT_EQ(cp.Publish(std::make_unique<std::string>("unconsumed_competing_unique_ptr")), umx::Err::kOk);
 }
 
-TEST(UmxObjectTopicTest, LocalObjectRingMoveOnlyUniquePtr) {
+TEST(ObjectTopicTest, LocalLosslessEmplaceViewCopyAndDrainDtorBalance) {
+  ObjPayload::Reset();
   {
+    umx::Topic<ObjPayload, 4, umx::Mode::kLossless> topic;
+    auto pub = umx::Advertise(topic);
+    auto sub = umx::Subscribe(topic, umx::Start::kOldest);
 
-  const umx::Topic<std::unique_ptr<int>> kTopic(
-      "/obj/unique", umx::TopicConfig{4u, UMX_LOSSLESS});
-  auto pub = umx::Advertise(kTopic);
-  auto reader = umx::Subscribe(kTopic);
-  ASSERT_TRUE(pub.valid() && reader.valid());
+    /* Raw C11 read/write must reject NON_POD topic */
+    ObjPayload raw_buf;
+    ASSERT_EQ(umx_publish(pub.native_handle(), &raw_buf, sizeof(raw_buf)), UMX_ERR_INVALID);
+    ASSERT_EQ(umx_try_recv(const_cast<umx_sub_t *>(sub.native_handle()),
+                           &raw_buf, sizeof(raw_buf), nullptr), UMX_ERR_INVALID);
 
-  ASSERT_EQ(pub.Publish(std::unique_ptr<int>(new int(1234))), UMX_OK);
-  ASSERT_EQ(pub.Publish(std::unique_ptr<int>(new int(5678))), UMX_OK);
+    ObjPayload copied_src(1u, "copy_assign_pub");
+    ObjPayload moved_src(2u, "move_ctor_pub");
+    ASSERT_EQ(pub.Publish(copied_src), umx::Err::kOk);
+    ASSERT_EQ(pub.Publish(std::move(moved_src)), umx::Err::kOk);
+    ASSERT_EQ(pub.Emplace(3u, "in_place_ctor"), umx::Err::kOk);
 
-  std::unique_ptr<int> out;
-  ASSERT_EQ(reader.TryRecv(&out), UMX_OK);
-  ASSERT_NE(out, nullptr);
-  ASSERT_EQ(*out, 1234);
+    /* Zero-copy read-only View on NON_POD lossless */
+    umx::View<ObjPayload> v1;
+    ASSERT_EQ(sub.TryRecvView(&v1), umx::Err::kOk);
+    ASSERT_EQ(v1->id, 1u);
+    ASSERT_EQ(v1->text, "copy_assign_pub");
+    v1.Release();
 
-  ASSERT_EQ(reader.TryRecv(&out), UMX_OK);
-  ASSERT_NE(out, nullptr);
-  ASSERT_EQ(*out, 5678);
-  ASSERT_EQ(reader.TryRecv(&out), UMX_ERR_EMPTY);
+    ObjPayload out;
+    ASSERT_EQ(sub.TryRecv(&out), umx::Err::kOk);
+    ASSERT_EQ(out.id, 2u);
+    ASSERT_EQ(out.text, "move_ctor_pub");
+
+    ASSERT_EQ(sub.TryRecv(&out), umx::Err::kOk);
+    ASSERT_EQ(out.id, 3u);
+    ASSERT_EQ(out.text, "in_place_ctor");
   }
-  umx::Shutdown();
+  ASSERT_EQ(ObjPayload::ctors.load(), ObjPayload::dtors.load());
+  ASSERT_EQ(ObjPayload::live.load(), 0);
+}
+
+TEST(ObjectTopicTest, CompetingMoveOnlyUniquePtrLifecycleAndTopicDtorCleanup) {
+  static std::atomic<int> item_dtors{0};
+  struct Item {
+    int id;
+    explicit Item(int v) : id(v) {}
+    ~Item() { item_dtors.fetch_add(1, std::memory_order_relaxed); }
+  };
+
+  item_dtors.store(0, std::memory_order_relaxed);
+  {
+    umx::Topic<std::unique_ptr<Item>, 4, umx::Mode::kCompeting> topic;
+    auto pub = umx::Advertise(topic);
+    auto sub = umx::Subscribe(topic, umx::Start::kOldest);
+
+    ASSERT_EQ(pub.Publish(std::make_unique<Item>(1)), umx::Err::kOk);
+    ASSERT_EQ(pub.Publish(std::make_unique<Item>(2)), umx::Err::kOk);
+    ASSERT_EQ(pub.Emplace(new Item(3)), umx::Err::kOk);
+
+    std::unique_ptr<Item> out;
+    ASSERT_EQ(sub.TryRecv(&out), umx::Err::kOk);
+    ASSERT_NE(out, nullptr);
+    ASSERT_EQ(out->id, 1);
+    out.reset();
+    ASSERT_EQ(item_dtors.load(), 1);
+
+    /* Items 2 & 3 stay inside queue and must be destroyed by ~Topic() */
+  }
+  ASSERT_EQ(item_dtors.load(), 3);
+}
+
+TEST(ObjectTopicTest, LosslessOneToZeroCloseDestroysConsumedNonPodSlots) {
+  ObjPayload::Reset();
+  {
+    umx::Topic<ObjPayload, 4, umx::Mode::kLossless> topic;
+    auto pub = umx::Advertise(topic);
+    {
+      auto sub = umx::Subscribe(topic, umx::Start::kOldest);
+      ASSERT_EQ(pub.Emplace(10u, "consume_then_close"), umx::Err::kOk);
+      ObjPayload tmp;
+      ASSERT_EQ(sub.TryRecv(&tmp), umx::Err::kOk);
+      ASSERT_EQ(tmp.id, 10u);
+      /* 1 -> 0 close pushes g0 and triggers reclaim + dtor */
+    }
+    /* One object consumed cleanly, queue now empty; push unconsumed one cleaned by ~Topic() */
+    ASSERT_EQ(pub.Emplace(20u, "unconsumed_destroyed_by_topic_dtor"), umx::Err::kOk);
+  }
+  ASSERT_EQ(ObjPayload::ctors.load(), ObjPayload::dtors.load());
+  ASSERT_EQ(ObjPayload::live.load(), 0);
 }
 
 }  // namespace

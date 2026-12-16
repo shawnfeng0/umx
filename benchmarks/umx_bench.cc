@@ -1,97 +1,159 @@
-/**
- * @file umx_bench.cc
- * UMX Latency Micro-Benchmark verifying design redlines (docs/umx_design.md):
- *   1. Intra-process Broadcast (SlotPubSubRingCore) 32B Publish + TryRecv (< 1 us)
- *   2. Intra-process Stream (MpmcRingCore) 32B Publish + TryRecv (< 1 us)
- */
+#include <umx/topic.hpp>
 
-#include <umx/node.h>
-#include <umx/topic.h>
-#include <umx_pal/pal.h>
-
-#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
-#include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <string>
-#include <vector>
+#include <thread>
 
 namespace {
 
-struct SmallPod {
-  uint64_t t_send_ns;
-  uint32_t seq;
-  uint32_t pad;
-  float data[4];
-};
-UMX_ASSERT_WIRE_POD(SmallPod, 32);
-
-struct Percentiles {
-  double p50_us;
-  double p99_us;
-  double p999_us;
-  double mean_us;
+struct BenchPod {
+  uint64_t a;
+  uint64_t b;
+  uint64_t c;
+  uint64_t d;
 };
 
-Percentiles ComputeStats(std::vector<uint64_t> &samples_ns) {
-  std::sort(samples_ns.begin(), samples_ns.end());
-  const size_t n = samples_ns.size();
-  double sum = 0.0;
-  for (uint64_t v : samples_ns) sum += static_cast<double>(v);
-  auto pct = [&](double p) -> double {
-    size_t idx = static_cast<size_t>(p * static_cast<double>(n - 1));
-    return static_cast<double>(samples_ns[idx]) / 1000.0;
-  };
-  return Percentiles{pct(0.50), pct(0.99), pct(0.999),
-                     (sum / static_cast<double>(n)) / 1000.0};
-}
+struct BenchObj {
+  uint64_t    id = 0u;
+  std::string text;
+  BenchObj() = default;
+  BenchObj(uint64_t i, const char *s) : id(i), text(s) {}
+};
 
-void PrintRow(const char *label, const Percentiles &s, const char *budget) {
-  std::printf("%-46s | P50: %6.3f us | P99: %6.3f us | P99.9: %6.3f us | mean: %6.3f us | target: %s\n",
-              label, s.p50_us, s.p99_us, s.p999_us, s.mean_us, budget);
-}
-
-void BenchIntraProcess(const char *label, const char *path,
-                       const umx::TopicConfig &cfg) {
-  const umx::Topic<SmallPod> kTopic(path, cfg);
-
-  auto pub = umx::Advertise(kTopic);
-  umx::SubscribeOptions sopts{};
-  sopts.history = umx::History::kNone;
-  auto sub = umx::Subscribe(kTopic, sopts);
-
-  constexpr int kWarmup = 5000;
-  constexpr int kIters = 100000;
-
-  SmallPod in{};
-  SmallPod out{};
-  for (int i = 0; i < kWarmup; ++i) {
-    in.seq = static_cast<uint32_t>(i);
-    (void)pub.Publish(in);
-    (void)sub.TryRecv(&out);
+template <typename Fn>
+double MeasureNsPerOp(uint32_t iters, Fn &&fn) {
+  auto t0 = std::chrono::steady_clock::now();
+  for (uint32_t i = 0u; i < iters; ++i) {
+    fn(i);
   }
-
-  std::vector<uint64_t> lat_ns;
-  lat_ns.reserve(kIters);
-  for (int i = 0; i < kIters; ++i) {
-    in.seq = static_cast<uint32_t>(i);
-    const uint64_t t0 = umx::pal::MonotonicTimeNs();
-    (void)pub.Publish(in);
-    (void)sub.TryRecv(&out);
-    const uint64_t t1 = umx::pal::MonotonicTimeNs();
-    lat_ns.push_back(t1 - t0);
-  }
-
-  PrintRow(label, ComputeStats(lat_ns), "< 1.0 us");
+  auto t1 = std::chrono::steady_clock::now();
+  double total_ns = static_cast<double>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+  return total_ns / static_cast<double>(iters);
 }
 
 }  // namespace
 
 int main() {
-  std::printf("=== UMX Latency Benchmark (in-process) ===\n");
-  BenchIntraProcess("1. SlotRing (SlotPubSub 32B Pub+TryRecv)",
-                    "/bench/slot", umx::TopicConfig{16u, 0u});
-  BenchIntraProcess("2. MpmcRing (Backpressure 32B Pub+TryRecv)",
-                    "/bench/mpmc", umx::TopicConfig{16u, UMX_BACKPRESSURE});
+  constexpr uint32_t kIters = 100000u;
+
+  {
+    umx::Topic<BenchPod, 1> st;
+    auto pub = umx::Advertise(st);
+    auto sub = umx::Subscribe(st);
+    BenchPod in{1u, 2u, 3u, 4u}, out{};
+    double pub_ns = MeasureNsPerOp(kIters, [&](uint32_t i) {
+      in.a = i;
+      (void)pub.Publish(in);
+    });
+    double get_ns = MeasureNsPerOp(kIters, [&](uint32_t) {
+      (void)umx::StateGet(st, &out);
+    });
+    (void)sub;
+    std::printf("STATE_PP   pub=%.1f ns/op  state_get=%.1f ns/op\n", pub_ns, get_ns);
+  }
+
+  {
+    umx::Topic<BenchObj, 1> st;
+    auto pub = umx::Advertise(st);
+    BenchObj out;
+    double pub_ns = MeasureNsPerOp(kIters / 10u, [&](uint32_t i) {
+      (void)pub.Emplace(i, "bench_obj_payload");
+    });
+    double get_ns = MeasureNsPerOp(kIters / 10u, [&](uint32_t) {
+      (void)umx::StateGet(st, &out);
+    });
+    std::printf("STATE_OBJ  pub=%.1f ns/op  state_get=%.1f ns/op\n", pub_ns, get_ns);
+  }
+
+  {
+    umx::Topic<BenchPod, 64, umx::Mode::kOverwrite> ovw;
+    auto pub = umx::Advertise(ovw);
+    auto sub = umx::Subscribe(ovw);
+    BenchPod in{1u, 2u, 3u, 4u}, out{};
+    double pub_ns = MeasureNsPerOp(kIters, [&](uint32_t i) {
+      in.a = i;
+      (void)pub.Publish(in);
+      (void)sub.TryRecv(&out);
+    });
+    std::printf("Q_OVERWRITE roundtrip=%.1f ns/op\n", pub_ns);
+  }
+
+  {
+    umx::Topic<BenchPod, 64, umx::Mode::kLossless> lq;
+    auto pub = umx::Advertise(lq);
+    auto sub = umx::Subscribe(lq);
+    BenchPod in{1u, 2u, 3u, 4u}, out{};
+    double ns = MeasureNsPerOp(kIters, [&](uint32_t i) {
+      in.a = i;
+      (void)pub.Publish(in);
+      (void)sub.TryRecv(&out);
+    });
+    std::printf("Q_LOSSLESS  roundtrip=%.1f ns/op\n", ns);
+  }
+
+  {
+    umx::Topic<BenchPod, 64, umx::Mode::kCompeting> cq;
+    auto pub = umx::Advertise(cq);
+    auto sub = umx::Subscribe(cq);
+    BenchPod in{1u, 2u, 3u, 4u}, out{};
+    double ns = MeasureNsPerOp(kIters, [&](uint32_t i) {
+      in.a = i;
+      (void)pub.Publish(in);
+      (void)sub.TryRecv(&out);
+    });
+    std::printf("Q_COMPETING roundtrip=%.1f ns/op\n", ns);
+  }
+
+  {
+    umx::BytesTopic<2048, umx::Mode::kLossless> bq;
+    auto pub = umx::Advertise(bq);
+    auto sub = umx::Subscribe(bq);
+    double ns = MeasureNsPerOp(kIters, [&](uint32_t i) {
+      umx::BytesLoan l;
+      if (pub.Loan(64u, &l) == umx::Err::kOk) {
+        std::memcpy(l.data(), &i, sizeof(i));
+        (void)l.Send(32u);
+      }
+      umx::BytesView v;
+      if (sub.TryRecvView(&v) == umx::Err::kOk) {
+        v.Release();
+      }
+    });
+    std::printf("BYTES_LOAN_VIEW roundtrip=%.1f ns/op\n", ns);
+  }
+
+  /* Armed wakeup vs un-armed publish sanity timing */
+  {
+    umx::Topic<uint32_t, 4, umx::Mode::kLossless> wt;
+    auto pub = umx::Advertise(wt);
+    auto sub = umx::Subscribe(wt);
+    std::atomic<uint32_t> cnt{0u};
+    constexpr uint32_t kWakeIters = 1000u;
+    std::thread rx([&]() {
+      uint32_t v = 0u;
+      for (uint32_t i = 0u; i < kWakeIters; ++i) {
+        (void)sub.Recv(&v, UMX_WAIT_FOREVER);
+        cnt.fetch_add(1u, std::memory_order_release);
+      }
+    });
+    auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t i = 1u; i <= kWakeIters; ++i) {
+      while (pub.Publish(i) == umx::Err::kFull) {
+        std::this_thread::yield();
+      }
+    }
+    rx.join();
+    auto t1 = std::chrono::steady_clock::now();
+    double us = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+    std::printf("ARMED_WAKEUP_RT  %.2f us/msg (%u msgs)\n",
+                us / static_cast<double>(kWakeIters), cnt.load());
+  }
+
   return 0;
 }
