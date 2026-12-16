@@ -282,4 +282,144 @@ TEST(StateEngineTest, StateObjThreeSlotSaturationNonBlockingAndCtorDtorBalance) 
   ASSERT_EQ(TrackedNonPod::live.load(), 0);
 }
 
+TEST(StateEngineTest, StateObjHighContentionMultiWriterMultiReaderStress) {
+  static std::atomic<int> so_live{0};
+  static std::atomic<int> so_ctors{0};
+  static std::atomic<int> so_dtors{0};
+  so_live.store(0, std::memory_order_relaxed);
+  so_ctors.store(0, std::memory_order_relaxed);
+  so_dtors.store(0, std::memory_order_relaxed);
+
+  struct StateStressObj {
+    uint64_t    seq = 0u;
+    std::string payload;
+    uint64_t    chk = 0u;
+
+    StateStressObj() noexcept {
+      so_live.fetch_add(1, std::memory_order_relaxed);
+      so_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    StateStressObj(uint64_t s, std::string p, uint64_t c) noexcept
+        : seq(s), payload(std::move(p)), chk(c) {
+      so_live.fetch_add(1, std::memory_order_relaxed);
+      so_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    StateStressObj(const StateStressObj &o) noexcept
+        : seq(o.seq), payload(o.payload), chk(o.chk) {
+      so_live.fetch_add(1, std::memory_order_relaxed);
+      so_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    StateStressObj(StateStressObj &&o) noexcept
+        : seq(o.seq), payload(std::move(o.payload)), chk(o.chk) {
+      so_live.fetch_add(1, std::memory_order_relaxed);
+      so_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    StateStressObj &operator=(const StateStressObj &o) noexcept = default;
+    StateStressObj &operator=(StateStressObj &&o) noexcept = default;
+    ~StateStressObj() noexcept {
+      so_live.fetch_sub(1, std::memory_order_relaxed);
+      so_dtors.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  {
+    umx::Topic<StateStressObj, 1> topic;
+    {
+      auto pub_init = umx::Advertise(topic);
+      ASSERT_EQ(pub_init.Emplace(1ULL, std::string("obj_1"), 1ULL ^ 0x5A5AA5A5ULL), umx::Err::kOk);
+    }
+
+    std::atomic<int>      readers_ready{0};
+    std::atomic<bool>     writers_done{false};
+    std::atomic<uint64_t> total_reads{0u};
+
+    auto verify_obj = [&](const StateStressObj &out) {
+      ASSERT_GE(out.seq, 1u);
+      ASSERT_EQ(out.chk, out.seq ^ 0x5A5AA5A5ULL);
+      ASSERT_EQ(out.payload, "obj_" + std::to_string(out.seq));
+    };
+
+    auto run_sub_reader = [&]() {
+      auto sub = umx::Subscribe(topic, umx::Start::kOldest);
+      readers_ready.fetch_add(1, std::memory_order_acq_rel);
+      StateStressObj out;
+      while (!writers_done.load(std::memory_order_acquire)) {
+        umx::Err rc = sub.TryRecv(&out);
+        ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kEmpty);
+        if (rc == umx::Err::kOk) {
+          verify_obj(out);
+          total_reads.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+          std::this_thread::yield();
+        }
+      }
+      umx::Err rc = sub.TryRecv(&out);
+      ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kEmpty);
+      if (rc == umx::Err::kOk) {
+        verify_obj(out);
+        total_reads.fetch_add(1u, std::memory_order_relaxed);
+      }
+    };
+
+    auto run_state_get_reader = [&]() {
+      readers_ready.fetch_add(1, std::memory_order_acq_rel);
+      StateStressObj out;
+      while (!writers_done.load(std::memory_order_acquire)) {
+        umx::Err rc = umx::StateGet(topic, &out);
+        ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kEmpty);
+        if (rc == umx::Err::kOk) {
+          verify_obj(out);
+          total_reads.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+          std::this_thread::yield();
+        }
+      }
+      umx::Err rc = umx::StateGet(topic, &out);
+      ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kEmpty);
+      if (rc == umx::Err::kOk) {
+        verify_obj(out);
+        total_reads.fetch_add(1u, std::memory_order_relaxed);
+      }
+    };
+
+    std::vector<std::thread> readers;
+    readers.emplace_back(run_sub_reader);
+    readers.emplace_back(run_sub_reader);
+    readers.emplace_back(run_state_get_reader);
+    readers.emplace_back(run_state_get_reader);
+
+    while (readers_ready.load(std::memory_order_acquire) < 4) {
+      std::this_thread::yield();
+    }
+
+    std::vector<std::thread> writers;
+    for (uint64_t w = 0u; w < 2u; ++w) {
+      writers.emplace_back([&, w]() {
+        auto pub = umx::Advertise(topic);
+        uint32_t ok_writes = 0u;
+        for (uint64_t i = 0u; i < 400u; ++i) {
+          uint64_t seq = 1000ULL * (w + 1ULL) + i;
+          umx::Err rc = pub.Emplace(seq, "obj_" + std::to_string(seq), seq ^ 0x5A5AA5A5ULL);
+          ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kBusy);
+          if (rc == umx::Err::kOk) {
+            ++ok_writes;
+          } else {
+            std::this_thread::yield();
+          }
+        }
+        ASSERT_GT(ok_writes, 0u);
+      });
+    }
+
+    for (auto &wt : writers) wt.join();
+    writers_done.store(true, std::memory_order_release);
+    for (auto &rt : readers) rt.join();
+
+    ASSERT_GT(total_reads.load(std::memory_order_acquire), 0u);
+  }
+  ASSERT_EQ(so_ctors.load(std::memory_order_acquire), so_dtors.load(std::memory_order_acquire));
+  ASSERT_EQ(so_live.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
+

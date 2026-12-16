@@ -360,5 +360,109 @@ TEST(DynamicParticipantChurnTest, WaitSurvivesPosixSignalEintr) {
 }
 #endif
 
+TEST(DynamicParticipantChurnTest, LosslessSlowSubCloseViewReleaseUnblockAndZeroOneOscillation) {
+  /* Part 1: Closing stalled slow subscriber immediately unblocks full Lossless queue */
+  {
+    umx::Topic<uint32_t, 4, umx::Mode::kLossless> topic;
+    auto pub = umx::Advertise(topic);
+    auto fast = umx::Subscribe(topic, umx::Start::kOldest);
+    auto slow = umx::Subscribe(topic, umx::Start::kOldest);
+
+    for (uint32_t i = 1u; i <= 4u; ++i) ASSERT_EQ(pub.Publish(i), umx::Err::kOk);
+    for (uint32_t i = 1u; i <= 4u; ++i) {
+      uint32_t v = 0u;
+      ASSERT_EQ(fast.TryRecv(&v), umx::Err::kOk);
+      ASSERT_EQ(v, i);
+    }
+    ASSERT_EQ(pub.Publish(5u), umx::Err::kFull);
+
+    ASSERT_EQ(slow.Close(), umx::Err::kOk);
+    for (uint32_t i = 5u; i <= 8u; ++i) {
+      ASSERT_EQ(pub.Publish(i), umx::Err::kOk);
+    }
+    ASSERT_EQ(pub.Publish(9u), umx::Err::kFull);
+    for (uint32_t i = 5u; i <= 8u; ++i) {
+      uint32_t v = 0u;
+      ASSERT_EQ(fast.TryRecv(&v), umx::Err::kOk);
+      ASSERT_EQ(v, i);
+    }
+  }
+
+  /* Part 2: Releasing pinned View immediately unblocks full Lossless queue without calling TryRecv */
+  {
+    umx::Topic<uint32_t, 4, umx::Mode::kLossless> topic;
+    auto pub = umx::Advertise(topic);
+    auto s1 = umx::Subscribe(topic, umx::Start::kOldest);
+    auto s2 = umx::Subscribe(topic, umx::Start::kOldest);
+
+    for (uint32_t i = 1u; i <= 4u; ++i) ASSERT_EQ(pub.Publish(i), umx::Err::kOk);
+    for (uint32_t i = 1u; i <= 4u; ++i) {
+      uint32_t v = 0u;
+      ASSERT_EQ(s2.TryRecv(&v), umx::Err::kOk);
+      ASSERT_EQ(v, i);
+    }
+
+    umx::View<uint32_t> pin_v;
+    ASSERT_EQ(s1.TryRecvView(&pin_v), umx::Err::kOk);
+    ASSERT_EQ(*pin_v, 1u);
+    ASSERT_EQ(pub.Publish(5u), umx::Err::kFull);
+
+    pin_v.Release();
+    ASSERT_EQ(pub.Publish(5u), umx::Err::kOk);
+
+    for (uint32_t i = 2u; i <= 5u; ++i) {
+      uint32_t v = 0u;
+      ASSERT_EQ(s1.TryRecv(&v), umx::Err::kOk);
+      ASSERT_EQ(v, i);
+    }
+    uint32_t v2 = 0u;
+    ASSERT_EQ(s2.TryRecv(&v2), umx::Err::kOk);
+    ASSERT_EQ(v2, 5u);
+  }
+
+  /* Part 3: 0 <-> 1 subscriber open/close oscillation with Lossless g0 advancing strictly FIFO */
+  {
+    umx::Topic<uint32_t, 8, umx::Mode::kLossless> topic;
+    constexpr uint32_t kTotal = 300u;
+
+    std::thread producer([&]() {
+      auto pub = umx::Advertise(topic);
+      for (uint32_t i = 1u; i <= kTotal; ++i) {
+        while (pub.Publish(i) == umx::Err::kFull) {
+          std::this_thread::yield();
+        }
+      }
+    });
+
+    uint32_t expected = 1u;
+    uint32_t cycles = 0u;
+    while (expected <= kTotal) {
+      auto sub = umx::Subscribe(topic, umx::Start::kOldest);
+      uint32_t batch = (cycles % 5u) + 1u;
+      uint32_t val = 0u;
+      ASSERT_EQ(sub.Recv(&val, 1000), umx::Err::kOk);
+      ASSERT_EQ(val, expected);
+      ++expected;
+      for (uint32_t b = 1u; b < batch && expected <= kTotal; ++b) {
+        umx::Err rc = sub.TryRecv(&val);
+        if (rc == umx::Err::kOk) {
+          ASSERT_EQ(val, expected);
+          ++expected;
+        } else {
+          ASSERT_EQ(rc, umx::Err::kEmpty);
+          break;
+        }
+      }
+      ASSERT_EQ(sub.Close(), umx::Err::kOk);
+      ++cycles;
+    }
+
+    producer.join();
+    ASSERT_EQ(expected, kTotal + 1u);
+    ASSERT_GE(cycles, 50u);
+  }
+}
+
 }  // namespace
+
 

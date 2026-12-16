@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -484,5 +485,159 @@ TEST(ObjectTopicTest, NonDefaultConstructibleNonPodAndSharedPtrEagerRelease) {
   }
 }
 
+TEST(ObjectTopicTest, ConcurrentNonPodLosslessBroadcastAndCompetingMoveOnlyStress) {
+  /* Part 1: Non-POD Lossless broadcast (2 producers x 150 Emplace + 3 subs: 2 TryRecv, 1 TryRecvView) */
+  ObjPayload::Reset();
+  {
+    umx::Topic<ObjPayload, 16, umx::Mode::kLossless> topic;
+    constexpr uint32_t kProducers = 2u;
+    constexpr uint32_t kPerProd = 150u;
+    constexpr uint32_t kTotal = kProducers * kPerProd;
+
+    auto s_copy1 = umx::Subscribe(topic, umx::Start::kOldest);
+    auto s_copy2 = umx::Subscribe(topic, umx::Start::kOldest);
+    auto s_view  = umx::Subscribe(topic, umx::Start::kOldest);
+
+    std::vector<std::thread> producers;
+    for (uint32_t p = 0u; p < kProducers; ++p) {
+      producers.emplace_back([&, p]() {
+        auto pub = umx::Advertise(topic);
+        for (uint32_t seq = 1u; seq <= kPerProd; ++seq) {
+          uint32_t msg_id = (p << 16u) | seq;
+          umx::Err rc;
+          while ((rc = pub.Emplace(msg_id, "p" + std::to_string(p) + "_" + std::to_string(seq))) ==
+                 umx::Err::kFull) {
+            std::this_thread::yield();
+          }
+          ASSERT_EQ(rc, umx::Err::kOk);
+        }
+      });
+    }
+
+    auto run_copy_sub = [&](umx::Subscriber<ObjPayload> &sub) {
+      uint32_t expected[kProducers] = {1u, 1u};
+      uint32_t got = 0u;
+      ObjPayload out;
+      while (got < kTotal) {
+        umx::Err rc = sub.TryRecv(&out);
+        if (rc == umx::Err::kOk) {
+          uint32_t pid = out.id >> 16u;
+          uint32_t seq = out.id & 0xFFFFu;
+          ASSERT_LT(pid, kProducers);
+          ASSERT_EQ(seq, expected[pid]);
+          ASSERT_EQ(out.text, "p" + std::to_string(pid) + "_" + std::to_string(seq));
+          ++expected[pid];
+          ++got;
+        } else {
+          ASSERT_EQ(rc, umx::Err::kEmpty);
+          std::this_thread::yield();
+        }
+      }
+      for (uint32_t p = 0u; p < kProducers; ++p) {
+        ASSERT_EQ(expected[p], kPerProd + 1u);
+      }
+    };
+
+    auto run_view_sub = [&](umx::Subscriber<ObjPayload> &sub) {
+      uint32_t expected[kProducers] = {1u, 1u};
+      uint32_t got = 0u;
+      while (got < kTotal) {
+        umx::View<ObjPayload> v;
+        umx::Err rc = sub.TryRecvView(&v);
+        if (rc == umx::Err::kOk) {
+          ASSERT_TRUE(v.valid());
+          uint32_t pid = v->id >> 16u;
+          uint32_t seq = v->id & 0xFFFFu;
+          ASSERT_LT(pid, kProducers);
+          ASSERT_EQ(seq, expected[pid]);
+          ASSERT_EQ(v->text, "p" + std::to_string(pid) + "_" + std::to_string(seq));
+          ++expected[pid];
+          ++got;
+        } else {
+          ASSERT_EQ(rc, umx::Err::kEmpty);
+          std::this_thread::yield();
+        }
+      }
+      for (uint32_t p = 0u; p < kProducers; ++p) {
+        ASSERT_EQ(expected[p], kPerProd + 1u);
+      }
+    };
+
+    std::thread tc1(run_copy_sub, std::ref(s_copy1));
+    std::thread tc2(run_copy_sub, std::ref(s_copy2));
+    std::thread tv(run_view_sub, std::ref(s_view));
+    for (auto &pt : producers) pt.join();
+    tc1.join();
+    tc2.join();
+    tv.join();
+  }
+  ASSERT_EQ(ObjPayload::ctors.load(std::memory_order_acquire),
+            ObjPayload::dtors.load(std::memory_order_acquire));
+  ASSERT_EQ(ObjPayload::live.load(std::memory_order_acquire), 0);
+
+  /* Part 2: Competing move-only unique_ptr (4 producers x 100 + 4 consumers) */
+  static std::atomic<int> comp_dtors{0};
+  comp_dtors.store(0, std::memory_order_relaxed);
+  struct CompObj {
+    uint32_t id;
+    explicit CompObj(uint32_t v) : id(v) {}
+    ~CompObj() { comp_dtors.fetch_add(1, std::memory_order_relaxed); }
+  };
+
+  constexpr uint32_t kCProd = 4u, kCPerProd = 100u, kCTotal = kCProd * kCPerProd;
+  std::atomic<uint32_t> seen[kCTotal];
+  for (uint32_t i = 0u; i < kCTotal; ++i) seen[i].store(0u, std::memory_order_relaxed);
+
+  {
+    umx::Topic<std::unique_ptr<CompObj>, 32, umx::Mode::kCompeting> cq;
+    std::atomic<uint32_t> consumed{0u};
+
+    std::vector<std::thread> consumers;
+    for (int c = 0; c < 4; ++c) {
+      consumers.emplace_back([&]() {
+        auto sub = umx::Subscribe(cq, umx::Start::kOldest);
+        while (consumed.load(std::memory_order_acquire) < kCTotal) {
+          std::unique_ptr<CompObj> item;
+          umx::Err rc = sub.Recv(&item, 5);
+          if (rc == umx::Err::kOk) {
+            ASSERT_NE(item, nullptr);
+            ASSERT_LT(item->id, kCTotal);
+            ASSERT_EQ(seen[item->id].fetch_add(1u, std::memory_order_relaxed), 0u);
+            consumed.fetch_add(1u, std::memory_order_acq_rel);
+          } else {
+            ASSERT_TRUE(rc == umx::Err::kTimeout || rc == umx::Err::kEmpty);
+          }
+        }
+      });
+    }
+
+    std::vector<std::thread> producers;
+    for (uint32_t p = 0u; p < kCProd; ++p) {
+      producers.emplace_back([&, p]() {
+        auto pub = umx::Advertise(cq);
+        for (uint32_t i = 0u; i < kCPerProd; ++i) {
+          uint32_t id = p * kCPerProd + i;
+          auto ptr = std::make_unique<CompObj>(id);
+          umx::Err rc;
+          while ((rc = pub.Publish(std::move(ptr))) == umx::Err::kFull) {
+            std::this_thread::yield();
+          }
+          ASSERT_EQ(rc, umx::Err::kOk);
+        }
+      });
+    }
+
+    for (auto &pt : producers) pt.join();
+    for (auto &ct : consumers) ct.join();
+    ASSERT_EQ(consumed.load(std::memory_order_acquire), kCTotal);
+  }
+
+  for (uint32_t i = 0u; i < kCTotal; ++i) {
+    ASSERT_EQ(seen[i].load(std::memory_order_acquire), 1u);
+  }
+  ASSERT_EQ(comp_dtors.load(std::memory_order_acquire), static_cast<int>(kCTotal));
+}
+
 }  // namespace
+
 

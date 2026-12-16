@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -486,4 +487,348 @@ TEST(WraparoundTest, Scenario8StateGenOverflowWraparound) {
   }
 }
 
+/* 9. Long-paused Overwrite slow sub across pos_mod/2 and pos_mod -> 0 (>7 full laps) */
+TEST(WraparoundTest, Scenario9LongPausedOverwriteSubAcrossHalfAndFullMod) {
+  umx::BytesTopic<100, umx::Mode::kOverwrite> obq;
+  const umx_pos_t cap = obq.raw()->cap_bytes;
+  const umx_pos_t mod = obq.raw()->pos_mod;
+  const umx_pos_t half_aligned = (mod >> 1u) - ((mod >> 1u) % cap);
+  const umx_pos_t bases[2] = { half_aligned - 32u, mod - 32u };
+
+  for (size_t b = 0u; b < 2u; ++b) {
+    SeedQueueBase(obq.raw(), bases[b]);
+    auto pub  = umx::Advertise(obq);
+    auto slow = umx::Subscribe(obq, umx::Start::kOldest);
+
+    uint8_t msg[20] = {};
+    for (uint32_t i = 1u; i <= 30u; ++i) {
+      uint32_t chk = i ^ 0xCAFEBABEu;
+      std::memcpy(msg, &i, sizeof(i));
+      std::memcpy(msg + 4u, &chk, sizeof(chk));
+      for (size_t k = 8u; k < sizeof(msg); ++k) {
+        msg[k] = static_cast<uint8_t>((i * 7u + k) & 0xFFu);
+      }
+      ASSERT_EQ(pub.Publish(msg, sizeof(msg)), umx::Err::kOk);
+    }
+    ASSERT_GT(slow.DroppedBytes(), 0u);
+
+    uint32_t count = 0u, last_seq = 0u;
+    uint8_t  out[32] = {};
+    uint32_t rlen = 0u;
+    umx::Err rc;
+    while ((rc = slow.TryRecv(out, sizeof(out), &rlen)) == umx::Err::kOk) {
+      ASSERT_EQ(rlen, sizeof(msg));
+      uint32_t seq = 0u, chk = 0u;
+      std::memcpy(&seq, out, sizeof(seq));
+      std::memcpy(&chk, out + 4u, sizeof(chk));
+      ASSERT_EQ(chk, seq ^ 0xCAFEBABEu);
+      for (size_t k = 8u; k < sizeof(msg); ++k) {
+        ASSERT_EQ(out[k], static_cast<uint8_t>((seq * 7u + k) & 0xFFu));
+      }
+      ASSERT_GT(seq, last_seq);
+      last_seq = seq;
+      ++count;
+    }
+    ASSERT_EQ(rc, umx::Err::kEmpty);
+    ASSERT_GE(count, 1u);
+    ASSERT_EQ(last_seq, 30u);
+  }
+}
+
+/* 10. Concurrent var-len Bytes Loan+shrink + TryRecvView + 0B crossing pos_mod -> 0 */
+TEST(WraparoundTest, Scenario10ConcurrentVarLenBytesLoanShrinkViewAcrossMod) {
+  umx::BytesTopic<128, umx::Mode::kLossless> bq;
+  const umx_pos_t mod = bq.raw()->pos_mod;
+  SeedQueueBase(bq.raw(), mod - 64u);
+
+  auto s_copy = umx::Subscribe(bq, umx::Start::kOldest);
+  auto s_view = umx::Subscribe(bq, umx::Start::kOldest);
+
+  constexpr uint32_t kProds = 2u, kPerProd = 100u, kEmptyTotal = 20u, kNonEmptyPerProd = 90u, kAllTotal = 200u;
+
+  auto fill_frame = [](uint8_t *buf, uint32_t pid, uint32_t seq, uint32_t len) {
+    ASSERT_GE(len, 12u);
+    ASSERT_LE(len, 36u);
+    std::memcpy(buf, &pid, sizeof(pid));
+    std::memcpy(buf + 4u, &seq, sizeof(seq));
+    uint32_t chk = (pid * 1315423911u) ^ (seq * 2654435761u) ^ len;
+    for (uint32_t i = 8u; i < len - 4u; ++i) {
+      buf[i] = static_cast<uint8_t>((pid + seq + i) & 0xFFu);
+      chk ^= static_cast<uint32_t>(buf[i]) << ((i & 3u) * 8u);
+    }
+    std::memcpy(buf + (len - 4u), &chk, sizeof(chk));
+  };
+
+  auto check_frame = [](const uint8_t *buf, uint32_t len, uint32_t *out_pid, uint32_t *out_seq) {
+    ASSERT_GE(len, 12u);
+    ASSERT_LE(len, 36u);
+    uint32_t pid = 0u, seq = 0u, got_chk = 0u;
+    std::memcpy(&pid, buf, sizeof(pid));
+    std::memcpy(&seq, buf + 4u, sizeof(seq));
+    std::memcpy(&got_chk, buf + (len - 4u), sizeof(got_chk));
+    uint32_t expected_chk = (pid * 1315423911u) ^ (seq * 2654435761u) ^ len;
+    for (uint32_t i = 8u; i < len - 4u; ++i) {
+      ASSERT_EQ(buf[i], static_cast<uint8_t>((pid + seq + i) & 0xFFu));
+      expected_chk ^= static_cast<uint32_t>(buf[i]) << ((i & 3u) * 8u);
+    }
+    ASSERT_EQ(got_chk, expected_chk);
+    *out_pid = pid;
+    *out_seq = seq;
+  };
+
+  std::vector<std::thread> producers;
+  for (uint32_t p = 0u; p < kProds; ++p) {
+    producers.emplace_back([&, p]() {
+      auto pub = umx::Advertise(bq);
+      uint8_t buf[36] = {};
+      uint32_t seq = 0u;
+      for (uint32_t i = 1u; i <= kPerProd; ++i) {
+        bool use_loan = ((i % 2u) == 0u);
+        if ((i % 10u) == 0u) {
+          if (use_loan) {
+            umx::BytesLoan l;
+            while (pub.Loan(40u, &l) == umx::Err::kFull) std::this_thread::yield();
+            ASSERT_EQ(l.Send(0u), umx::Err::kOk);
+          } else {
+            while (pub.Publish(nullptr, 0u) == umx::Err::kFull) std::this_thread::yield();
+          }
+        } else {
+          ++seq;
+          uint32_t len = 12u + ((p * 7u + i * 5u) % 25u);
+          if (use_loan) {
+            umx::BytesLoan l;
+            while (pub.Loan(40u, &l) == umx::Err::kFull) std::this_thread::yield();
+            fill_frame(l.data(), p, seq, len);
+            ASSERT_EQ(l.Send(len), umx::Err::kOk);
+          } else {
+            fill_frame(buf, p, seq, len);
+            while (pub.Publish(buf, len) == umx::Err::kFull) std::this_thread::yield();
+          }
+        }
+      }
+    });
+  }
+
+  std::thread t_copy([&]() {
+    uint32_t expected[kProds] = {1u, 1u};
+    uint32_t empty_cnt = 0u, total = 0u;
+    uint8_t  buf[64] = {};
+    while (total < kAllTotal) {
+      uint32_t rlen = 0u;
+      umx::Err rc = s_copy.TryRecv(buf, sizeof(buf), &rlen);
+      if (rc == umx::Err::kOk) {
+        if (rlen == 0u) {
+          ++empty_cnt;
+        } else {
+          uint32_t pid = 0u, seq = 0u;
+          check_frame(buf, rlen, &pid, &seq);
+          ASSERT_LT(pid, kProds);
+          ASSERT_EQ(seq, expected[pid]);
+          ++expected[pid];
+        }
+        ++total;
+      } else {
+        ASSERT_EQ(rc, umx::Err::kEmpty);
+        std::this_thread::yield();
+      }
+    }
+    ASSERT_EQ(empty_cnt, kEmptyTotal);
+    for (uint32_t p = 0u; p < kProds; ++p) ASSERT_EQ(expected[p], kNonEmptyPerProd + 1u);
+  });
+
+  std::thread t_view([&]() {
+    uint32_t expected[kProds] = {1u, 1u};
+    uint32_t empty_cnt = 0u, total = 0u;
+    while (total < kAllTotal) {
+      umx::BytesView bv;
+      umx::Err rc = s_view.TryRecvView(&bv);
+      if (rc == umx::Err::kOk) {
+        ASSERT_TRUE(bv.valid());
+        if (bv.size() == 0u) {
+          ++empty_cnt;
+        } else {
+          uint32_t pid = 0u, seq = 0u;
+          check_frame(bv.data(), bv.size(), &pid, &seq);
+          ASSERT_LT(pid, kProds);
+          ASSERT_EQ(seq, expected[pid]);
+          ++expected[pid];
+        }
+        bv.Release();
+        ++total;
+      } else {
+        ASSERT_EQ(rc, umx::Err::kEmpty);
+        std::this_thread::yield();
+      }
+    }
+    ASSERT_EQ(empty_cnt, kEmptyTotal);
+    for (uint32_t p = 0u; p < kProds; ++p) ASSERT_EQ(expected[p], kNonEmptyPerProd + 1u);
+  });
+
+  for (auto &pt : producers) pt.join();
+  t_copy.join();
+  t_view.join();
+
+  auto *q = static_cast<umx_queue_ram_t *>(bq.raw()->ram);
+  ASSERT_LT(q->write_pos.load(std::memory_order_acquire), mod >> 1u);
+}
+
+/* 11. Concurrent STATE_PP (30-bit) and STATE_OBJ (26-bit) generation rollover stress */
+TEST(WraparoundTest, Scenario11ConcurrentStatePpAndObjGenRolloverStress) {
+  /* Sub-case A: STATE_PP 30-bit rollover */
+  {
+    umx::Topic<WrapPacket, 1> st;
+    {
+      auto pub_init = umx::Advertise(st);
+      ASSERT_EQ(pub_init.Publish(WrapPacket{1u, 1u, 2u, 1u ^ 0x55AAu}), umx::Err::kOk);
+    }
+    auto *ram = static_cast<umx_state_pp_ram_t *>(st.raw()->ram);
+    uint32_t low = ram->ctrl.load(std::memory_order_relaxed) & ~(UMX_PP_GEN_MASK << UMX_PP_GEN_SHIFT);
+    ram->ctrl.store(low | ((UMX_PP_GEN_MASK - 50u) << UMX_PP_GEN_SHIFT), std::memory_order_relaxed);
+
+    std::atomic<int>      readers_ready{0};
+    std::atomic<bool>     writer_done{false};
+    std::atomic<uint64_t> total_reads{0u};
+
+    std::thread r_sub([&]() {
+      auto sub = umx::Subscribe(st, umx::Start::kOldest);
+      readers_ready.fetch_add(1, std::memory_order_acq_rel);
+      WrapPacket pkt{};
+      while (!writer_done.load(std::memory_order_acquire)) {
+        umx::Err rc = sub.TryRecv(&pkt);
+        ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kEmpty);
+        if (rc == umx::Err::kOk) {
+          ASSERT_EQ(pkt.chk, pkt.seq ^ 0x55AAu);
+          total_reads.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+          std::this_thread::yield();
+        }
+      }
+    });
+
+    std::thread r_get([&]() {
+      readers_ready.fetch_add(1, std::memory_order_acq_rel);
+      WrapPacket pkt{};
+      while (!writer_done.load(std::memory_order_acquire)) {
+        umx::Err rc = umx::StateGet(st, &pkt);
+        ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kEmpty);
+        if (rc == umx::Err::kOk) {
+          ASSERT_EQ(pkt.chk, pkt.seq ^ 0x55AAu);
+          total_reads.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+          std::this_thread::yield();
+        }
+      }
+    });
+
+    while (readers_ready.load(std::memory_order_acquire) < 2) {
+      std::this_thread::yield();
+    }
+
+    auto pub = umx::Advertise(st);
+    for (uint32_t s = 2u; s <= 201u; ++s) {
+      ASSERT_EQ(pub.Publish(WrapPacket{s, s, s + 1u, s ^ 0x55AAu}), umx::Err::kOk);
+    }
+    writer_done.store(true, std::memory_order_release);
+    r_sub.join();
+    r_get.join();
+
+    ASSERT_GT(total_reads.load(std::memory_order_acquire), 0u);
+    uint32_t final_gen = (ram->ctrl.load(std::memory_order_acquire) >> UMX_PP_GEN_SHIFT) & UMX_PP_GEN_MASK;
+    ASSERT_NE(final_gen, 0u);
+    ASSERT_LT(final_gen, 500u);
+    WrapPacket fin{};
+    ASSERT_EQ(umx::StateGet(st, &fin), umx::Err::kOk);
+    ASSERT_EQ(fin.seq, 201u);
+    ASSERT_EQ(fin.chk, 201u ^ 0x55AAu);
+  }
+
+  /* Sub-case B: STATE_OBJ 26-bit rollover */
+  {
+    struct ObjRoll {
+      uint32_t    seq = 0u;
+      std::string tag;
+      uint32_t    chk = 0u;
+      ObjRoll() = default;
+      ObjRoll(uint32_t s, std::string t, uint32_t c) : seq(s), tag(std::move(t)), chk(c) {}
+    };
+
+    umx::Topic<ObjRoll, 1> st;
+    {
+      auto pub_init = umx::Advertise(st);
+      ASSERT_EQ(pub_init.Emplace(1u, std::string("r_1"), 1u ^ 0xA55Au), umx::Err::kOk);
+    }
+    auto *ram = static_cast<umx_state_obj_ram_t *>(st.raw()->ram);
+    uint32_t low = ram->ctrl.load(std::memory_order_relaxed) & ~(UMX_OBJ_GEN_MASK << UMX_OBJ_GEN_SHIFT);
+    ram->ctrl.store(low | ((UMX_OBJ_GEN_MASK - 50u) << UMX_OBJ_GEN_SHIFT), std::memory_order_relaxed);
+
+    std::atomic<int>      readers_ready{0};
+    std::atomic<bool>     writer_done{false};
+    std::atomic<uint64_t> total_reads{0u};
+
+    auto verify_roll = [](const ObjRoll &out) {
+      ASSERT_GE(out.seq, 1u);
+      ASSERT_EQ(out.chk, out.seq ^ 0xA55Au);
+      ASSERT_EQ(out.tag, "r_" + std::to_string(out.seq));
+    };
+
+    std::thread r_sub([&]() {
+      auto sub = umx::Subscribe(st, umx::Start::kOldest);
+      readers_ready.fetch_add(1, std::memory_order_acq_rel);
+      ObjRoll out;
+      while (!writer_done.load(std::memory_order_acquire)) {
+        umx::Err rc = sub.TryRecv(&out);
+        ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kEmpty);
+        if (rc == umx::Err::kOk) {
+          verify_roll(out);
+          total_reads.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+          std::this_thread::yield();
+        }
+      }
+    });
+
+    std::thread r_get([&]() {
+      readers_ready.fetch_add(1, std::memory_order_acq_rel);
+      ObjRoll out;
+      while (!writer_done.load(std::memory_order_acquire)) {
+        umx::Err rc = umx::StateGet(st, &out);
+        ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kEmpty);
+        if (rc == umx::Err::kOk) {
+          verify_roll(out);
+          total_reads.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+          std::this_thread::yield();
+        }
+      }
+    });
+
+    while (readers_ready.load(std::memory_order_acquire) < 2) {
+      std::this_thread::yield();
+    }
+
+    auto pub = umx::Advertise(st);
+    for (uint32_t s = 2u; s <= 151u; ++s) {
+      umx::Err rc;
+      while ((rc = pub.Emplace(s, "r_" + std::to_string(s), s ^ 0xA55Au)) == umx::Err::kBusy) {
+        std::this_thread::yield();
+      }
+      ASSERT_EQ(rc, umx::Err::kOk);
+    }
+    writer_done.store(true, std::memory_order_release);
+    r_sub.join();
+    r_get.join();
+
+    ASSERT_GT(total_reads.load(std::memory_order_acquire), 0u);
+    uint32_t final_gen = (ram->ctrl.load(std::memory_order_acquire) >> UMX_OBJ_GEN_SHIFT) & UMX_OBJ_GEN_MASK;
+    ASSERT_NE(final_gen, 0u);
+    ASSERT_LT(final_gen, 500u);
+    ObjRoll fin;
+    ASSERT_EQ(umx::StateGet(st, &fin), umx::Err::kOk);
+    ASSERT_EQ(fin.seq, 151u);
+    ASSERT_EQ(fin.tag, "r_151");
+    ASSERT_EQ(fin.chk, 151u ^ 0xA55Au);
+  }
+}
+
 }  // namespace
+
