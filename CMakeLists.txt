@@ -125,6 +125,7 @@ if (UMX_BUILD_TESTS)
         tests/object_topic_test.cc
         tests/dynamic_participant_churn_test.cc
         tests/lost_wakeup_and_deadlock_test.cc
+        tests/stateful_fuzz_test.cc
         tests/scenarios_test.cc
     )
     set_target_properties(umx_test PROPERTIES
@@ -169,6 +170,14 @@ if (UMX_BUILD_TESTS)
         )
     endif ()
     add_test(NAME umx_zero_heap_test COMMAND umx_zero_heap_test)
+
+    if (UNIX)
+        add_test(
+            NAME umx_compile_fail_test
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/compile_fail/run_compile_fail_tests.sh"
+                    "${CMAKE_C_COMPILER}" "${CMAKE_CXX_COMPILER}" "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+    endif ()
 endif ()
 
 # =============================================================================
