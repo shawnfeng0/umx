@@ -1,8 +1,14 @@
+#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__) && !defined(__ZEPHYR__) && !defined(__NuttX__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <umx/umx.h>
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct abi_pod {
   uint32_t seq;
@@ -33,6 +39,19 @@ static int g_wake_hits = 0;
 static void on_abi_wake(void *ctx) {
   int *p = (int *)ctx;
   if (p) *p += 1;
+}
+
+typedef struct c_wake_arg {
+  umx_pub_t *pub;
+  abi_pod_t  val;
+} c_wake_arg_t;
+
+static void *c_pub_wake_worker(void *arg) {
+  c_wake_arg_t *wa = (c_wake_arg_t *)arg;
+  struct timespec ts = { 0, 15000000L };
+  nanosleep(&ts, NULL);
+  (void)umx_publish(wa->pub, &wa->val, sizeof(wa->val));
+  return NULL;
 }
 
 int main(void) {
@@ -175,5 +194,102 @@ int main(void) {
   CHECK(tb != NULL);
   CHECK(UMX_BYTES_INIT(&local_bs, 99u) == NULL);
 
+  /* 8. Exhaustive NULL / uninitialized handle validation across all C11 entrypoints */
+  umx_pub_t tmp_pub = UMX_PUB_INIT;
+  umx_sub_t tmp_sub = UMX_SUB_INIT;
+  umx_loan_t tmp_loan = UMX_LOAN_INIT;
+  umx_view_t tmp_view = UMX_VIEW_INIT;
+  umx_waker_reg_t tmp_reg = UMX_WAKER_REG_INIT;
+  abi_pod_t dummy_pod = { 1u, 2ull };
+
+  CHECK(umx_open_pub(NULL, &tmp_pub) == UMX_ERR_INVALID);
+  CHECK(umx_open_pub(UMX_ID(abi_loss_q), NULL) == UMX_ERR_INVALID);
+  CHECK(umx_open_sub(NULL, UMX_START_OLDEST, &tmp_sub) == UMX_ERR_INVALID);
+  CHECK(umx_open_sub(UMX_ID(abi_loss_q), UMX_START_OLDEST, NULL) == UMX_ERR_INVALID);
+
+  CHECK(umx_open_pub(UMX_ID(abi_loss_q), &tmp_pub) == UMX_OK);
+  CHECK(umx_open_sub(UMX_ID(abi_loss_q), UMX_START_OLDEST, &tmp_sub) == UMX_OK);
+
+  CHECK(umx_publish(NULL, &dummy_pod, sizeof(dummy_pod)) == UMX_ERR_INVALID);
+  CHECK(umx_publish(&z_pub, &dummy_pod, sizeof(dummy_pod)) == UMX_ERR_INVALID);
+  CHECK(umx_publish(&tmp_pub, NULL, sizeof(dummy_pod)) == UMX_ERR_INVALID);
+  CHECK(umx_try_recv(NULL, &dummy_pod, sizeof(dummy_pod), NULL) == UMX_ERR_INVALID);
+  CHECK(umx_try_recv(&z_sub, &dummy_pod, sizeof(dummy_pod), NULL) == UMX_ERR_INVALID);
+  CHECK(umx_try_recv(&tmp_sub, NULL, sizeof(dummy_pod), NULL) == UMX_ERR_INVALID);
+  CHECK(umx_recv(NULL, &dummy_pod, sizeof(dummy_pod), NULL, 0) == UMX_ERR_INVALID);
+  CHECK(umx_recv(&z_sub, &dummy_pod, sizeof(dummy_pod), NULL, 0) == UMX_ERR_INVALID);
+  CHECK(umx_recv(&tmp_sub, NULL, sizeof(dummy_pod), NULL, 0) == UMX_ERR_INVALID);
+  CHECK(umx_state_get(NULL, &dummy_pod, sizeof(dummy_pod)) == UMX_ERR_INVALID);
+  CHECK(umx_state_get(UMX_ID(abi_state_init), NULL, sizeof(dummy_pod)) == UMX_ERR_INVALID);
+  CHECK(umx_loan(NULL, sizeof(dummy_pod), &tmp_loan) == UMX_ERR_INVALID);
+  CHECK(umx_loan(&z_pub, sizeof(dummy_pod), &tmp_loan) == UMX_ERR_INVALID);
+  CHECK(umx_loan(&tmp_pub, sizeof(dummy_pod), NULL) == UMX_ERR_INVALID);
+  CHECK(umx_loan_send(NULL, 0u) == UMX_ERR_INVALID);
+  CHECK(umx_loan_send(&z_loan, 0u) == UMX_ERR_INVALID);
+  CHECK(umx_try_recv_view(NULL, &tmp_view) == UMX_ERR_INVALID);
+  CHECK(umx_try_recv_view(&z_sub, &tmp_view) == UMX_ERR_INVALID);
+  CHECK(umx_try_recv_view(&tmp_sub, NULL) == UMX_ERR_INVALID);
+  CHECK(umx_wait(NULL, 0) == UMX_ERR_INVALID);
+  CHECK(umx_wait(&z_sub, 0) == UMX_ERR_INVALID);
+  CHECK(umx_attach_waker(NULL, on_abi_wake, NULL, &tmp_reg) == UMX_ERR_INVALID);
+  CHECK(umx_attach_waker(&z_sub, on_abi_wake, NULL, &tmp_reg) == UMX_ERR_INVALID);
+  CHECK(umx_attach_waker(&tmp_sub, NULL, NULL, &tmp_reg) == UMX_ERR_INVALID);
+  CHECK(umx_attach_waker(&tmp_sub, on_abi_wake, NULL, NULL) == UMX_ERR_INVALID);
+
+  /* 9. Double umx_attach_waker rejection & rearm after detach */
+  g_wake_hits = 0;
+  CHECK(umx_attach_waker(&tmp_sub, on_abi_wake, &g_wake_hits, &tmp_reg) == UMX_OK);
+  CHECK(umx_attach_waker(&tmp_sub, on_abi_wake, &g_wake_hits, &tmp_reg) == UMX_ERR_INVALID);
+  abi_pod_t wake_msg = { 77u, 777ull };
+  CHECK(umx_publish(&tmp_pub, &wake_msg, sizeof(wake_msg)) == UMX_OK);
+  CHECK(g_wake_hits == 1);
+  CHECK(umx_detach_waker(&tmp_reg) == UMX_OK);
+  CHECK(umx_rearm_waker(&tmp_reg) == UMX_ERR_INVALID);
+  CHECK(umx_try_recv(&tmp_sub, &dummy_pod, sizeof(dummy_pod), NULL) == UMX_OK);
+  CHECK(dummy_pod.seq == 77u);
+  CHECK(umx_close_sub(&tmp_sub) == UMX_OK);
+  CHECK(umx_close_pub(&tmp_pub) == UMX_OK);
+
+  /* 10. UMX_TOPIC_STORAGE all 3 queue modes + pure-C11 blocking umx_recv + pthread wakeup */
+  const umx_mode_t modes[3] = { UMX_OVERWRITE, UMX_LOSSLESS, UMX_COMPETING };
+  for (int mi = 0; mi < 3; ++mi) {
+    UMX_TOPIC_STORAGE(abi_pod_t, 4) st_m;
+    CHECK(UMX_TOPIC_INIT(&st_m, (umx_mode_t)99) == NULL);
+    const umx_topic_t *tm = UMX_TOPIC_INIT(&st_m, modes[mi]);
+    CHECK(tm != NULL);
+    umx_pub_t pm = UMX_PUB_INIT;
+    umx_sub_t sm = UMX_SUB_INIT;
+    CHECK(umx_open_pub(tm, &pm) == UMX_OK);
+    CHECK(umx_open_sub(tm, UMX_START_OLDEST, &sm) == UMX_OK);
+    abi_pod_t msg_m = { (uint32_t)(mi + 1), 900ull + (uint64_t)mi };
+    abi_pod_t rx_m = { 0u, 0ull };
+    CHECK(umx_publish(&pm, &msg_m, sizeof(msg_m)) == UMX_OK);
+    CHECK(umx_try_recv(&sm, &rx_m, sizeof(rx_m), NULL) == UMX_OK);
+    CHECK(rx_m.seq == (uint32_t)(mi + 1));
+    CHECK(umx_close_sub(&sm) == UMX_OK);
+    CHECK(umx_close_pub(&pm) == UMX_OK);
+  }
+
+  UMX_TOPIC_STORAGE(abi_pod_t, 4) blk_st;
+  const umx_topic_t *blk_t = UMX_TOPIC_INIT(&blk_st, UMX_LOSSLESS);
+  CHECK(blk_t != NULL);
+  umx_pub_t blk_p = UMX_PUB_INIT;
+  umx_sub_t blk_s = UMX_SUB_INIT;
+  CHECK(umx_open_pub(blk_t, &blk_p) == UMX_OK);
+  CHECK(umx_open_sub(blk_t, UMX_START_OLDEST, &blk_s) == UMX_OK);
+
+  abi_pod_t blk_out = { 0u, 0ull };
+  CHECK(umx_recv(&blk_s, &blk_out, sizeof(blk_out), NULL, UMX_MS(15)) == UMX_ERR_TIMEOUT);
+
+  c_wake_arg_t warg = { &blk_p, { 321u, 654ull } };
+  pthread_t wake_th;
+  CHECK(pthread_create(&wake_th, NULL, c_pub_wake_worker, &warg) == 0);
+  CHECK(umx_recv(&blk_s, &blk_out, sizeof(blk_out), NULL, UMX_MS(1000)) == UMX_OK);
+  CHECK(blk_out.seq == 321u && blk_out.payload == 654ull);
+  CHECK(pthread_join(wake_th, NULL) == 0);
+  CHECK(umx_close_sub(&blk_s) == UMX_OK);
+  CHECK(umx_close_pub(&blk_p) == UMX_OK);
+
   return 0;
 }
+

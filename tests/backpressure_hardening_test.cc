@@ -44,10 +44,12 @@ TEST(BackpressureHardeningTest, OverwriteSlowAndFastReadersUnderContentedEvictio
   ASSERT_GE(slow.DroppedBytes(), dropped1);
 
   /* Multi-producer + concurrent fast reader optimistic retry consistency */
+  std::atomic<bool> reader_started{false};
   std::atomic<bool> stop{false};
   std::thread reader_t([&]() {
     uint32_t seen = 0u;
-    while (!stop.load(std::memory_order_acquire)) {
+    reader_started.store(true, std::memory_order_release);
+    while (!stop.load(std::memory_order_acquire) || fast.HasData()) {
       BackpressureFrame f{};
       if (fast.TryRecv(&f) == umx::Err::kOk) {
         ASSERT_EQ(f.crc, ComputeCrc(f.seq, f.words[0]));
@@ -56,6 +58,10 @@ TEST(BackpressureHardeningTest, OverwriteSlowAndFastReadersUnderContentedEvictio
     }
     ASSERT_GE(seen, 1u);
   });
+
+  while (!reader_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
 
   auto writer_fn = [](umx::Publisher<BackpressureFrame> &p, uint32_t offset) {
     for (uint32_t i = 1u; i <= 400u; ++i) {
@@ -322,5 +328,437 @@ TEST(BackpressureHardeningTest, OverAlignedStructsPreserveAlignmentAndIntegrity)
   ASSERT_EQ(umx_close_pub(&c_pub), UMX_OK);
 }
 
+template <umx::Mode M>
+void RunHeaderSpoofingCheck() {
+  constexpr uint32_t kSpoofWords[4] = {
+    0x40000004u, /* valid UMX_HDR_DATA | 4 */
+    0x40000011u, /* valid UMX_HDR_DATA | 17 */
+    0x80000008u, /* valid UMX_HDR_SKIP | 8 */
+    0x80000010u  /* valid UMX_HDR_SKIP | 16 */
+  };
+
+  umx::BytesTopic<128, M> ring;
+  auto pub = umx::Advertise(ring);
+  auto sub = umx::Subscribe(ring, umx::Start::kOldest);
+
+  uint8_t payload[64] = {};
+  uint8_t rx[64] = {};
+  for (uint32_t lap = 0u; lap < 600u; ++lap) {
+    uint32_t len = 1u + ((lap * 11u) % 43u);
+    for (uint32_t i = 0u; i < len; ++i) {
+      uint32_t w = kSpoofWords[(lap + (i / 4u)) & 3u];
+      payload[i] = static_cast<uint8_t>((w >> ((i & 3u) * 8u)) & 0xFFu);
+    }
+    ASSERT_EQ(pub.Publish(payload, len), umx::Err::kOk);
+
+    uint32_t rlen = 0u;
+    ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, len);
+    ASSERT_EQ(std::memcmp(rx, payload, len), 0);
+
+    /* Next lap offset must be zeroed cleanly and never decode a phantom frame */
+    ASSERT_FALSE(sub.HasData());
+    ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kEmpty);
+  }
+}
+
+TEST(BackpressureHardeningTest, AdversarialHeaderSpoofingPayloadNeverCorruptsNextLap) {
+  RunHeaderSpoofingCheck<umx::Mode::kOverwrite>();
+  RunHeaderSpoofingCheck<umx::Mode::kLossless>();
+  RunHeaderSpoofingCheck<umx::Mode::kCompeting>();
+}
+
+TEST(BackpressureHardeningTest, FullArenaSkipZeroShrinkAndCancelStormNeverLoops) {
+  /* Part 1A: 100% full of SKIP frames via cancelled Loans on BytesTopic<64, kLossless> */
+  {
+    umx::BytesTopic<64, umx::Mode::kLossless> bq;
+    auto pub = umx::Advertise(bq);
+    auto sub = umx::Subscribe(bq, umx::Start::kOldest);
+
+    umx::BytesLoan held[4];
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_EQ(pub.Loan(12u, &held[i]), umx::Err::kOk); /* 16 B stride * 4 == 64 B */
+    }
+    umx::BytesLoan extra;
+    ASSERT_EQ(pub.Loan(4u, &extra), umx::Err::kFull);
+
+    for (int i = 0; i < 4; ++i) {
+      held[i].Cancel();
+    }
+    uint8_t rx[64] = {};
+    uint32_t rlen = 0u;
+    ASSERT_FALSE(sub.HasData());
+    ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kEmpty);
+
+    uint8_t max_frame[60] = {};
+    std::memset(max_frame, 0xA5, sizeof(max_frame));
+    ASSERT_EQ(pub.Publish(max_frame, sizeof(max_frame)), umx::Err::kOk);
+    ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, sizeof(max_frame));
+    ASSERT_EQ(std::memcmp(rx, max_frame, sizeof(max_frame)), 0);
+  }
+
+  /* Part 1B: 100% full of SKIP frames on BytesTopic<64, kCompeting> */
+  {
+    umx::BytesTopic<64, umx::Mode::kCompeting> cq;
+    auto pub = umx::Advertise(cq);
+    auto sub = umx::Subscribe(cq, umx::Start::kOldest);
+
+    umx::BytesLoan held[4];
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_EQ(pub.Loan(12u, &held[i]), umx::Err::kOk);
+    }
+    for (int i = 0; i < 4; ++i) {
+      held[i].Cancel();
+    }
+    uint8_t rx[64] = {};
+    uint32_t rlen = 0u;
+    ASSERT_FALSE(sub.HasData());
+    ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kEmpty);
+
+    uint8_t max_frame[60] = {};
+    std::memset(max_frame, 0x5Au, sizeof(max_frame));
+    ASSERT_EQ(pub.Publish(max_frame, sizeof(max_frame)), umx::Err::kOk);
+    ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, sizeof(max_frame));
+    ASSERT_EQ(std::memcmp(rx, max_frame, sizeof(max_frame)), 0);
+  }
+
+  /* Part 1C: 100% full of SKIP frames on fixed Topic<uint32_t, 4, kLossless> */
+  {
+    umx::Topic<uint32_t, 4, umx::Mode::kLossless> fq;
+    auto pub = umx::Advertise(fq);
+    auto sub = umx::Subscribe(fq, umx::Start::kOldest);
+
+    umx::Loan<uint32_t> held[4];
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_EQ(pub.Loan(&held[i]), umx::Err::kOk);
+    }
+    umx::Loan<uint32_t> extra;
+    ASSERT_EQ(pub.Loan(&extra), umx::Err::kFull);
+    for (int i = 0; i < 4; ++i) {
+      held[i].Cancel();
+    }
+    uint32_t v = 0u;
+    ASSERT_FALSE(sub.HasData());
+    ASSERT_EQ(sub.TryRecv(&v), umx::Err::kEmpty);
+    for (uint32_t i = 1u; i <= 4u; ++i) {
+      ASSERT_EQ(pub.Publish(i), umx::Err::kOk);
+    }
+    for (uint32_t i = 1u; i <= 4u; ++i) {
+      ASSERT_EQ(sub.TryRecv(&v), umx::Err::kOk);
+      ASSERT_EQ(v, i);
+    }
+  }
+
+  /* Part 2: 300-iteration cancel + shrink-to-0 storm + Loan(0) + out-of-order shrink-to-0 */
+  {
+    umx::BytesTopic<64, umx::Mode::kLossless> bq;
+    auto pub = umx::Advertise(bq);
+    auto sub = umx::Subscribe(bq, umx::Start::kOldest);
+    uint8_t rx[64] = {};
+    uint32_t rlen = 99u;
+
+    for (uint32_t i = 0u; i < 300u; ++i) {
+      uint32_t req = (i % 60u) + 1u;
+      umx::BytesLoan l;
+      ASSERT_EQ(pub.Loan(req, &l), umx::Err::kOk);
+      if ((i & 1u) == 0u) {
+        l.Cancel();
+        ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kEmpty);
+      } else {
+        ASSERT_EQ(l.Send(0u), umx::Err::kOk);
+        rlen = 99u;
+        ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+        ASSERT_EQ(rlen, 0u);
+      }
+    }
+
+    umx::BytesLoan l0;
+    ASSERT_EQ(pub.Loan(0u, &l0), umx::Err::kOk);
+    ASSERT_EQ(l0.Send(0u), umx::Err::kOk);
+    rlen = 99u;
+    ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, 0u);
+
+    /* Out-of-order shrink to 0 (l2 commits 8 B while l1 held, then l1 shrinks to 0) */
+    umx::BytesLoan ol1, ol2;
+    ASSERT_EQ(pub.Loan(24u, &ol1), umx::Err::kOk);
+    ASSERT_EQ(pub.Loan(12u, &ol2), umx::Err::kOk);
+    std::memcpy(ol2.data(), "12345678", 8u);
+    ASSERT_EQ(ol2.Send(8u), umx::Err::kOk);
+    ASSERT_EQ(ol1.Send(0u), umx::Err::kOk);
+
+    rlen = 99u;
+    ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, 0u);
+    ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, 8u);
+    ASSERT_EQ(std::memcmp(rx, "12345678", 8u), 0);
+
+    uint8_t full[60] = {};
+    std::memset(full, 0x3Cu, sizeof(full));
+    ASSERT_EQ(pub.Publish(full, sizeof(full)), umx::Err::kOk);
+    ASSERT_EQ(sub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, sizeof(full));
+    ASSERT_EQ(std::memcmp(rx, full, sizeof(full)), 0);
+  }
+}
+
+template <umx::Mode M>
+void RunMinCapBytesCheck() {
+  umx::BytesTopic<8, M> bq;
+  ASSERT_EQ(bq.raw()->cap_bytes, 8u);
+  auto pub = umx::Advertise(bq);
+  auto sub = umx::Subscribe(bq, umx::Start::kOldest);
+
+  uint8_t buf[8] = {};
+  uint32_t rlen = 0u;
+  for (uint32_t round = 0u; round < 15u; ++round) {
+    for (uint32_t len = 0u; len <= 4u; ++len) {
+      uint8_t tx[4] = {};
+      for (uint32_t k = 0u; k < len; ++k) tx[k] = static_cast<uint8_t>(round + k + 1u);
+      ASSERT_EQ(pub.Publish(len > 0u ? static_cast<const void *>(tx) : nullptr, len), umx::Err::kOk);
+      rlen = 99u;
+      ASSERT_EQ(sub.TryRecv(buf, sizeof(buf), &rlen), umx::Err::kOk);
+      ASSERT_EQ(rlen, len);
+      if (len > 0u) {
+        ASSERT_EQ(std::memcmp(buf, tx, len), 0);
+      }
+    }
+  }
+  ASSERT_EQ(pub.Publish(buf, 5u), umx::Err::kSize);
+}
+
+template <umx::Mode M>
+void RunDepth2Uint8Check() {
+  umx::Topic<uint8_t, 2, M> fq;
+  auto pub = umx::Advertise(fq);
+  auto sub = umx::Subscribe(fq, umx::Start::kOldest);
+  for (uint8_t i = 0u; i < 30u; ++i) {
+    ASSERT_EQ(pub.Publish(i), umx::Err::kOk);
+    uint8_t out = 0u;
+    ASSERT_EQ(sub.TryRecv(&out), umx::Err::kOk);
+    ASSERT_EQ(out, i);
+  }
+}
+
+template <typename OddT>
+void RunOddPodMatrix(uint8_t seed_base) {
+  {
+    umx::Topic<OddT, 1> st;
+    auto p = umx::Advertise(st);
+    for (uint8_t i = 1u; i <= 5u; ++i) {
+      OddT in{};
+      std::memset(&in, static_cast<int>(seed_base + i), sizeof(OddT));
+      ASSERT_EQ(p.Publish(in), umx::Err::kOk);
+      OddT out{};
+      ASSERT_EQ(umx::StateGet(st, &out), umx::Err::kOk);
+      ASSERT_EQ(std::memcmp(&in, &out, sizeof(OddT)), 0);
+    }
+  }
+  {
+    umx::Topic<OddT, 5, umx::Mode::kOverwrite> ovw;
+    auto p = umx::Advertise(ovw);
+    auto s = umx::Subscribe(ovw, umx::Start::kOldest);
+    for (uint8_t i = 1u; i <= 15u; ++i) {
+      OddT in{};
+      std::memset(&in, static_cast<int>(seed_base + i), sizeof(OddT));
+      ASSERT_EQ(p.Publish(in), umx::Err::kOk);
+      OddT out{};
+      ASSERT_EQ(s.TryRecv(&out), umx::Err::kOk);
+      ASSERT_EQ(std::memcmp(&in, &out, sizeof(OddT)), 0);
+    }
+  }
+  {
+    umx::Topic<OddT, 5, umx::Mode::kLossless> lq;
+    auto p = umx::Advertise(lq);
+    auto s = umx::Subscribe(lq, umx::Start::kOldest);
+    for (uint8_t i = 1u; i <= 15u; ++i) {
+      umx::Loan<OddT> loan;
+      ASSERT_EQ(p.Loan(&loan), umx::Err::kOk);
+      std::memset(loan.data(), static_cast<int>(seed_base + i), sizeof(OddT));
+      ASSERT_EQ(loan.Send(), umx::Err::kOk);
+
+      umx::View<OddT> view;
+      ASSERT_EQ(s.TryRecvView(&view), umx::Err::kOk);
+      OddT expected{};
+      std::memset(&expected, static_cast<int>(seed_base + i), sizeof(OddT));
+      ASSERT_EQ(std::memcmp(view.data(), &expected, sizeof(OddT)), 0);
+      view.Release();
+    }
+  }
+}
+
+TEST(BackpressureHardeningTest, PathologicalGeometryMinCapOddSizesAlign128HugeAndOversizeFrames) {
+  /* 1. Minimum capacity topics */
+  RunMinCapBytesCheck<umx::Mode::kOverwrite>();
+  RunMinCapBytesCheck<umx::Mode::kLossless>();
+  RunMinCapBytesCheck<umx::Mode::kCompeting>();
+  RunDepth2Uint8Check<umx::Mode::kOverwrite>();
+  RunDepth2Uint8Check<umx::Mode::kLossless>();
+  RunDepth2Uint8Check<umx::Mode::kCompeting>();
+
+  /* 2. Odd-sized POD structs (sizeof == 1, 3, 13) */
+  struct Odd1  { uint8_t b[1]; };
+  struct Odd3  { uint8_t b[3]; };
+  struct Odd13 { uint8_t b[13]; };
+  static_assert(sizeof(Odd1) == 1u && sizeof(Odd3) == 3u && sizeof(Odd13) == 13u, "Odd size mismatch");
+  RunOddPodMatrix<Odd1>(10u);
+  RunOddPodMatrix<Odd3>(40u);
+  RunOddPodMatrix<Odd13>(80u);
+
+  /* 3. alignas(128) across State, C++ Lossless, and UMX_TOPIC_STORAGE */
+  struct alignas(128) Aligned128 {
+    uint64_t a;
+    uint64_t b;
+  };
+  static_assert(alignof(Aligned128) == 128u, "Aligned128 alignment mismatch");
+  {
+    umx::Topic<Aligned128, 1> st128;
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(st128.raw()->buf) % 128u, 0u);
+    auto sp = umx::Advertise(st128);
+    ASSERT_EQ(sp.Publish(Aligned128{0x1234u, 0x5678u}), umx::Err::kOk);
+    Aligned128 sout{};
+    ASSERT_EQ(umx::StateGet(st128, &sout), umx::Err::kOk);
+    ASSERT_EQ(sout.a, 0x1234u);
+    ASSERT_EQ(sout.b, 0x5678u);
+
+    umx::Topic<Aligned128, 3, umx::Mode::kLossless> q128;
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(q128.raw()->buf) % 128u, 0u);
+    auto qp = umx::Advertise(q128);
+    auto qs = umx::Subscribe(q128, umx::Start::kOldest);
+    for (uint64_t i = 1u; i <= 9u; ++i) {
+      umx::Loan<Aligned128> loan;
+      ASSERT_EQ(qp.Loan(&loan), umx::Err::kOk);
+      ASSERT_EQ(reinterpret_cast<uintptr_t>(loan.data()) % 128u, 0u);
+      *loan = Aligned128{i, i * 100u};
+      ASSERT_EQ(loan.Send(), umx::Err::kOk);
+
+      umx::View<Aligned128> view;
+      ASSERT_EQ(qs.TryRecvView(&view), umx::Err::kOk);
+      ASSERT_EQ(reinterpret_cast<uintptr_t>(view.data()) % 128u, 0u);
+      ASSERT_EQ(view->a, i);
+      ASSERT_EQ(view->b, i * 100u);
+      view.Release();
+    }
+
+    UMX_TOPIC_STORAGE(Aligned128, 3) st_raw128;
+    const umx_topic_t *t128 = UMX_TOPIC_INIT(&st_raw128, UMX_LOSSLESS);
+    ASSERT_NE(t128, nullptr);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(t128->buf) % 128u, 0u);
+    umx_pub_t cp = UMX_PUB_INIT;
+    umx_sub_t cs = UMX_SUB_INIT;
+    ASSERT_EQ(umx_open_pub(t128, &cp), UMX_OK);
+    ASSERT_EQ(umx_open_sub(t128, UMX_START_OLDEST, &cs), UMX_OK);
+    for (uint64_t i = 1u; i <= 6u; ++i) {
+      umx_loan_t cl = UMX_LOAN_INIT;
+      ASSERT_EQ(umx_loan(&cp, sizeof(Aligned128), &cl), UMX_OK);
+      ASSERT_EQ(reinterpret_cast<uintptr_t>(cl.payload) % 128u, 0u);
+      auto *dst = static_cast<Aligned128 *>(cl.payload);
+      dst->a = i + 10u;
+      dst->b = i + 20u;
+      ASSERT_EQ(umx_loan_send(&cl, sizeof(Aligned128)), UMX_OK);
+
+      umx_view_t cv = UMX_VIEW_INIT;
+      ASSERT_EQ(umx_try_recv_view(&cs, &cv), UMX_OK);
+      ASSERT_EQ(reinterpret_cast<uintptr_t>(cv.payload) % 128u, 0u);
+      const auto *src = static_cast<const Aligned128 *>(cv.payload);
+      ASSERT_EQ(src->a, i + 10u);
+      ASSERT_EQ(src->b, i + 20u);
+      ASSERT_EQ(umx_view_release(&cv), UMX_OK);
+    }
+    ASSERT_EQ(umx_close_sub(&cs), UMX_OK);
+    ASSERT_EQ(umx_close_pub(&cp), UMX_OK);
+  }
+
+  /* 4. Huge 100%-capacity frame (96 B payload in 100 B BytesTopic) from non-zero off_w */
+  {
+    umx::BytesTopic<100, umx::Mode::kOverwrite> obq;
+    auto opub = umx::Advertise(obq);
+    auto osub = umx::Subscribe(obq, umx::Start::kOldest);
+    const uint8_t small[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    ASSERT_EQ(opub.Publish(small, sizeof(small)), umx::Err::kOk);
+    ASSERT_EQ(opub.Publish(small, sizeof(small)), umx::Err::kOk);
+
+    uint8_t huge[96] = {};
+    for (size_t i = 0u; i < sizeof(huge); ++i) huge[i] = static_cast<uint8_t>(i ^ 0x5Au);
+    ASSERT_EQ(opub.Publish(huge, sizeof(huge)), umx::Err::kOk);
+
+    uint8_t rx[100] = {};
+    uint32_t rlen = 0u;
+    ASSERT_EQ(osub.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, sizeof(huge));
+    ASSERT_EQ(std::memcmp(rx, huge, sizeof(huge)), 0);
+  }
+
+  {
+    umx::BytesTopic<100, umx::Mode::kLossless> lbq;
+    auto lpub = umx::Advertise(lbq);
+    auto lsub = umx::Subscribe(lbq, umx::Start::kOldest);
+    const uint8_t small[8] = {9, 8, 7, 6, 5, 4, 3, 2};
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_EQ(lpub.Publish(small, sizeof(small)), umx::Err::kOk);
+    }
+    uint8_t huge[96] = {};
+    for (size_t i = 0u; i < sizeof(huge); ++i) huge[i] = static_cast<uint8_t>(i ^ 0xA5u);
+    ASSERT_EQ(lpub.Publish(huge, sizeof(huge)), umx::Err::kFull);
+
+    std::thread consumer([&]() {
+      uint8_t rx[100] = {};
+      for (int idx = 0; idx < 4; ++idx) {
+        uint32_t rlen = 0u;
+        ASSERT_EQ(lsub.Recv(rx, sizeof(rx), &rlen, 1000), umx::Err::kOk);
+        if (idx < 3) {
+          ASSERT_EQ(rlen, sizeof(small));
+        } else {
+          ASSERT_EQ(rlen, sizeof(huge));
+          ASSERT_EQ(std::memcmp(rx, huge, sizeof(huge)), 0);
+        }
+      }
+    });
+    while (lpub.Publish(huge, sizeof(huge)) == umx::Err::kFull) {
+      std::this_thread::yield();
+    }
+    consumer.join();
+  }
+
+  /* 5. Oversize length rejections must not corrupt write_pos */
+  {
+    umx::BytesTopic<64, umx::Mode::kLossless> lq;
+    auto lp = umx::Advertise(lq);
+    auto ls = umx::Subscribe(lq, umx::Start::kOldest);
+    uint8_t big_buf[64] = {};
+    umx::BytesLoan bad_loan;
+
+    ASSERT_EQ(lp.Publish(big_buf, 61u), umx::Err::kSize);
+    ASSERT_EQ(lp.Publish(big_buf, 64u), umx::Err::kSize);
+    ASSERT_EQ(lp.Publish(big_buf, 0x3FFFFFFFu), umx::Err::kSize);
+    ASSERT_EQ(lp.Publish(big_buf, UINT32_MAX), umx::Err::kSize);
+    ASSERT_EQ(lp.Loan(61u, &bad_loan), umx::Err::kSize);
+    ASSERT_EQ(lp.Loan(0x3FFFFFFFu, &bad_loan), umx::Err::kSize);
+    ASSERT_EQ(lp.Loan(UINT32_MAX, &bad_loan), umx::Err::kSize);
+
+    const uint8_t ok[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    ASSERT_EQ(lp.Publish(ok, sizeof(ok)), umx::Err::kOk);
+    uint8_t rx[32] = {};
+    uint32_t rlen = 0u;
+    ASSERT_EQ(ls.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, sizeof(ok));
+    ASSERT_EQ(std::memcmp(rx, ok, sizeof(ok)), 0);
+
+    umx::BytesTopic<64, umx::Mode::kOverwrite> oq;
+    auto op = umx::Advertise(oq);
+    auto os = umx::Subscribe(oq, umx::Start::kOldest);
+    ASSERT_EQ(op.Publish(big_buf, 61u), umx::Err::kSize);
+    ASSERT_EQ(op.Publish(big_buf, UINT32_MAX), umx::Err::kSize);
+    ASSERT_EQ(op.Publish(ok, sizeof(ok)), umx::Err::kOk);
+    ASSERT_EQ(os.TryRecv(rx, sizeof(rx), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, sizeof(ok));
+    ASSERT_EQ(std::memcmp(rx, ok, sizeof(ok)), 0);
+  }
+}
+
 }  // namespace
+
 
