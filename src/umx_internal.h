@@ -90,9 +90,10 @@ static inline void umx_seqlock_write_copy(void *aligned_dst, const void *src, si
     atomic_store_explicit((_Atomic(uint32_t) *)(d + off), w, memory_order_relaxed);
     off += 4u;
   }
-  while (off < len) {
-    atomic_store_explicit((_Atomic(uint8_t) *)(d + off), s[off], memory_order_relaxed);
-    off += 1u;
+  if (off < len) {
+    uint32_t w = 0u;
+    memcpy(&w, s + off, len - off);
+    atomic_store_explicit((_Atomic(uint32_t) *)(d + off), w, memory_order_relaxed);
   }
 #else
   if (len > 0u) memcpy(aligned_dst, src, len);
@@ -109,9 +110,9 @@ static inline void umx_seqlock_read_copy(void *dst, const void *aligned_src, siz
     memcpy(d + off, &w, 4u);
     off += 4u;
   }
-  while (off < len) {
-    d[off] = atomic_load_explicit((const _Atomic(uint8_t) *)(s + off), memory_order_relaxed);
-    off += 1u;
+  if (off < len) {
+    uint32_t w = atomic_load_explicit((const _Atomic(uint32_t) *)(s + off), memory_order_relaxed);
+    memcpy(d + off, &w, len - off);
   }
 #else
   if (len > 0u) memcpy(dst, aligned_src, len);

@@ -130,6 +130,7 @@ umx_err_t umx_detach_waker_internal(umx_waker_reg_t *reg, bool relay_if_competin
   }
   const umx_topic_t *t = reg->topic;
   UMX_ATOMIC_UPTR *wh = umx_topic_waiters_head(t);
+  bool need_relay = false;
   umx_wait_lock(t);
   if (reg->attached != 0u && reg->topic == t) {
     uintptr_t raw = atomic_load_explicit(wh, memory_order_relaxed);
@@ -143,24 +144,26 @@ umx_err_t umx_detach_waker_internal(umx_waker_reg_t *reg, bool relay_if_competin
       reg->next->prev = reg->prev;
     }
     bool was_sig = (reg->signaled != 0u);
-    reg->topic    = NULL;
+    reg->topic     = NULL;
     reg->on_signal = NULL;
-    reg->ctx      = NULL;
-    reg->prev     = NULL;
-    reg->next     = NULL;
-    reg->signaled = 0u;
-    reg->attached = 0u;
+    reg->ctx       = NULL;
+    reg->prev      = NULL;
+    reg->next      = NULL;
+    reg->signaled  = 0u;
+    reg->attached  = 0u;
 
     umx_store_waiters_head(wh, head);
-    if (relay_if_competing && was_sig && (t->flags & UMX_FLAG_QUEUE_COMPETING) != 0u) {
-      umx_sub_t tmp_sub;
-      tmp_sub.topic = t;
-      if (umx_queue_has_data(&tmp_sub)) {
-        umx_wake_locked(t, wh);
-      }
-    }
+    need_relay = (relay_if_competing && was_sig &&
+                  (t->flags & UMX_FLAG_QUEUE_COMPETING) != 0u && head != NULL);
   }
   umx_wait_unlock(t);
+  if (need_relay) {
+    umx_sub_t tmp_sub = UMX_SUB_INIT;
+    tmp_sub.topic = t;
+    if (umx_queue_has_data(&tmp_sub)) {
+      umx_notify_topic(t);
+    }
+  }
   return UMX_OK;
 }
 

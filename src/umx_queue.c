@@ -468,7 +468,7 @@ static umx_err_t q_try_recv_ovw(umx_sub_t *sub, void *dst, uint32_t dst_cap, uin
     if (umx_pos_behind(pos, probe, mod) || atomic_load_explicit(&sub->cons_pos, memory_order_acquire) != pos) continue;
     if (msg_len > (UMX_HDR_LEN_MASK - (uint32_t)t->payload_offset) || msg_len > cap) continue;
     umx_pos_t stride = umx_frame_stride(t, msg_len);
-    if (stride == 0u || stride > cap) continue;
+    if (stride == 0u || stride > (cap - off)) continue;
     if (dst_cap < msg_len) {
       if (out_len != NULL) *out_len = msg_len;
       return UMX_ERR_SIZE;
@@ -604,37 +604,38 @@ bool umx_queue_has_data(const umx_sub_t *sub) {
   umx_queue_ram_t *q = q_ram(t);
   umx_pos_t cap = t->cap_bytes, mod = t->pos_mod;
   bool is_competing = ((t->flags & UMX_FLAG_QUEUE_COMPETING) != 0u);
-  bool is_ovw = ((t->flags & UMX_FLAG_QUEUE_OVERWRITE) != 0u);
 
-  for (uint32_t spins = 0u; spins < 8u; ++spins) {
-    umx_pos_t start_pos = is_competing ? atomic_load_explicit(&q->g0, memory_order_acquire)
-                                       : atomic_load_explicit(&sub->cons_pos, memory_order_acquire);
-    umx_pos_t wp = atomic_load_explicit(&q->write_pos, memory_order_acquire);
-    umx_pos_t pos = start_pos;
-    bool retry = false;
-    while (umx_pos_behind(pos, wp, mod)) {
-      uint32_t hdr = q_hdr_load(t, umx_pos_off(pos, cap));
-      uint32_t tag = umx_hdr_tag(hdr);
-      if (tag == UMX_HDR_FREE || tag == UMX_HDR_DATA) {
-        umx_pos_t probe = umx_seqlock_read_barrier_pos(&q->evict_probe_pos);
-        if (umx_pos_behind(pos, probe, mod) ||
-            (is_ovw && atomic_load_explicit(&sub->cons_pos, memory_order_acquire) != start_pos) ||
-            (is_competing && atomic_load_explicit(&q->g0, memory_order_acquire) != start_pos)) {
-          retry = true;
-          break;
-        }
-        return (tag == UMX_HDR_DATA);
-      }
-      uint32_t val = umx_hdr_val(hdr);
-      if (val == 0u) {
-        retry = true;
-        break;
-      }
-      pos = umx_pos_add(pos, (umx_pos_t)val, mod);
+  umx_pos_t start_pos = is_competing ? atomic_load_explicit(&q->g0, memory_order_acquire)
+                                     : atomic_load_explicit(&sub->cons_pos, memory_order_acquire);
+  umx_pos_t wp = umx_seq_cst_load_pos(&q->write_pos);
+  if (!umx_pos_behind(start_pos, wp, mod)) return false;
+
+  umx_sub_lock(t);
+  umx_pos_t rp = atomic_load_explicit(&q->release_pos, memory_order_acquire);
+  start_pos = is_competing ? atomic_load_explicit(&q->g0, memory_order_acquire)
+                           : atomic_load_explicit(&sub->cons_pos, memory_order_acquire);
+  if (umx_pos_behind(start_pos, rp, mod)) start_pos = rp;
+  wp = umx_seq_cst_load_pos(&q->write_pos);
+  umx_pos_t pos = start_pos;
+  bool has = false;
+  while (umx_pos_behind(pos, wp, mod)) {
+    uint32_t hdr = q_hdr_load(t, umx_pos_off(pos, cap));
+    uint32_t tag = umx_hdr_tag(hdr);
+    if (tag == UMX_HDR_DATA) {
+      has = true;
+      break;
     }
-    if (!retry) return false;
+    if (tag == UMX_HDR_FREE) {
+      break;
+    }
+    uint32_t val = umx_hdr_val(hdr);
+    if (val == 0u) break;
+    umx_pos_t nxt = umx_pos_add(pos, (umx_pos_t)val, mod);
+    if (umx_pos_behind(wp, nxt, mod)) break;
+    pos = nxt;
   }
-  return false;
+  umx_sub_unlock(t);
+  return has;
 }
 
 void umx_queue_destroy_nonpod(const umx_topic_t *t) {
