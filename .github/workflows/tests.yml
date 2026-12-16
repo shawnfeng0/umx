@@ -57,12 +57,14 @@ jobs:
         run: |
           ! ldd ${{ github.workspace }}/build/umx_c_test | grep -Eq 'libstdc\+\+|libc\+\+'
           ! ldd ${{ github.workspace }}/build/example_08_pure_c11_and_wait_any | grep -Eq 'libstdc\+\+|libc\+\+'
+          ! ldd ${{ github.workspace }}/build/example_12_c11_zero_copy_bytes | grep -Eq 'libstdc\+\+|libc\+\+'
 
       - name: Verify pure C11 linkage (macOS)
         if: runner.os == 'macOS'
         run: |
           ! otool -L ${{ github.workspace }}/build/umx_c_test | grep -Eq 'libstdc\+\+|libc\+\+'
           ! otool -L ${{ github.workspace }}/build/example_08_pure_c11_and_wait_any | grep -Eq 'libstdc\+\+|libc\+\+'
+          ! otool -L ${{ github.workspace }}/build/example_12_c11_zero_copy_bytes | grep -Eq 'libstdc\+\+|libc\+\+'
 
   sanitizer:
     name: ubuntu-latest.${{ matrix.sanitizer.name }}

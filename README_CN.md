@@ -108,7 +108,11 @@ int main(void) {
 | 6 | 外部回调线程使用 `umx_attach_waker` + `umx_rearm_waker` | [examples/06_external_callback_thread.cc](examples/06_external_callback_thread.cc) |
 | 7 | 零拷贝 `BytesLoan` 尾部收缩 / `Cancel` 与 `BytesView` | [examples/07_zero_copy_bytes_stream.cc](examples/07_zero_copy_bytes_stream.cc) |
 | 8 | 纯 `-std=c11` 局部 `UMX_TOPIC_STORAGE`、幂等清理与 `umx_wait_any` | [examples/08_pure_c11_and_wait_any.c](examples/08_pure_c11_and_wait_any.c) |
-| 9 | Cortex-M3 POSIX RTOS 8/8 冒烟验证（Zephyr v3.7.0 + Apache NuttX） | [tests/rtos/umx_rtos_smoke.cc](tests/rtos/umx_rtos_smoke.cc) |
+| 9 | 非 POD 对象（`STATE_OBJ` `shared_ptr`、`LOSSLESS` `string`、`COMPETING` `unique_ptr`） | [examples/09_nonpod_objects.cc](examples/09_nonpod_objects.cc) |
+| 10 | 跨编译单元 C11 生产 + C++17 消费（`UMX_DECLARE_TOPIC` / `UMX_DECLARE_BYTES`） | [examples/10_cross_tu_c_cpp/](examples/10_cross_tu_c_cpp/shared_topics.h) |
+| 11 | 1 写多读扇出（`Start::kOldest` vs `Start::kTail`）与定长 `Loan<T>` / `View<T>` | [examples/11_fanout_start_policy.cc](examples/11_fanout_start_policy.cc) |
+| 12 | 纯 `-std=c11` 变长零拷贝（`UMX_DEFINE_BYTES` / `UMX_BYTES_STORAGE`、`Loan` / `View`） | [examples/12_c11_zero_copy_bytes.c](examples/12_c11_zero_copy_bytes.c) |
+| 13 | Cortex-M3 POSIX RTOS 8/8 冒烟验证（Zephyr v3.7.0 + Apache NuttX） | [tests/rtos/umx_rtos_smoke.cc](tests/rtos/umx_rtos_smoke.cc) |
 
 ## 编译、测试与安装
 
@@ -118,7 +122,7 @@ int main(void) {
 # 1. 核心物理行数 (<= 3,000)、头文件隔离与 Cortex-M3 Flash/符号门禁
 timeout 60 bash scripts/check_core_gates.sh
 
-# 2. 构建库、全部 13 项测试/示例以及微基准
+# 2. 构建库、全部 17 项测试/示例以及微基准
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DUMX_BUILD_TESTS=ON -DUMX_BUILD_EXAMPLES=ON
 cmake --build build --parallel

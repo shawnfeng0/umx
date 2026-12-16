@@ -108,7 +108,11 @@ int main(void) {
 | 6 | External callback worker thread with `umx_attach_waker` + `umx_rearm_waker` | [examples/06_external_callback_thread.cc](examples/06_external_callback_thread.cc) |
 | 7 | Zero-copy `BytesLoan` shrink-on-send, `Cancel`, and `BytesView` | [examples/07_zero_copy_bytes_stream.cc](examples/07_zero_copy_bytes_stream.cc) |
 | 8 | Pure `-std=c11` local `UMX_TOPIC_STORAGE`, idempotent cleanup & `umx_wait_any` | [examples/08_pure_c11_and_wait_any.c](examples/08_pure_c11_and_wait_any.c) |
-| 9 | Cortex-M3 POSIX RTOS 8/8 smoke suite (Zephyr v3.7.0 + Apache NuttX) | [tests/rtos/umx_rtos_smoke.cc](tests/rtos/umx_rtos_smoke.cc) |
+| 9 | Non-POD `STATE_OBJ` (`shared_ptr`), `UMX_LOSSLESS` (`string`), & `UMX_COMPETING` (`unique_ptr`) | [examples/09_nonpod_objects.cc](examples/09_nonpod_objects.cc) |
+| 10 | Cross-TU C11 producer + C++17 consumer (`UMX_DECLARE_TOPIC` / `UMX_DECLARE_BYTES`) | [examples/10_cross_tu_c_cpp/](examples/10_cross_tu_c_cpp/shared_topics.h) |
+| 11 | Multi-subscriber fanout (`Start::kOldest` vs `Start::kTail`) & fixed `Loan<T>` / `View<T>` | [examples/11_fanout_start_policy.cc](examples/11_fanout_start_policy.cc) |
+| 12 | Pure `-std=c11` zero-copy `UMX_DEFINE_BYTES` / `UMX_BYTES_STORAGE` `Loan` / `View` | [examples/12_c11_zero_copy_bytes.c](examples/12_c11_zero_copy_bytes.c) |
+| 13 | Cortex-M3 POSIX RTOS 8/8 smoke suite (Zephyr v3.7.0 + Apache NuttX) | [tests/rtos/umx_rtos_smoke.cc](tests/rtos/umx_rtos_smoke.cc) |
 
 ## Build, Test & Install
 
@@ -118,7 +122,7 @@ int main(void) {
 # 1. Core LOC (<= 3,000), header hygiene & Cortex-M3 Flash/symbol gates
 timeout 60 bash scripts/check_core_gates.sh
 
-# 2. Build library, all 13 tests/examples, and benchmark
+# 2. Build library, all 17 tests/examples, and benchmark
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DUMX_BUILD_TESTS=ON -DUMX_BUILD_EXAMPLES=ON
 cmake --build build --parallel

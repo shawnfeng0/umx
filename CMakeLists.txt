@@ -182,6 +182,8 @@ if (UMX_BUILD_EXAMPLES)
         05_parse_dispatch_pool
         06_external_callback_thread
         07_zero_copy_bytes_stream
+        09_nonpod_objects
+        11_fanout_start_policy
     )
         add_executable(example_${_ex} examples/${_ex}.cc)
         target_compile_options(example_${_ex} PRIVATE
@@ -205,6 +207,39 @@ if (UMX_BUILD_EXAMPLES)
     target_link_libraries(example_08_pure_c11_and_wait_any PRIVATE umx umx_poll)
     if (UMX_BUILD_TESTS)
         add_test(NAME example_08_pure_c11_and_wait_any COMMAND example_08_pure_c11_and_wait_any)
+    endif ()
+
+    add_executable(example_10_cross_tu_c_cpp
+        examples/10_cross_tu_c_cpp/c_producer.c
+        examples/10_cross_tu_c_cpp/cpp_consumer.cc
+    )
+    set_target_properties(example_10_cross_tu_c_cpp PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_compile_options(example_10_cross_tu_c_cpp PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:-std=c11>
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>
+        ${_umx_warn_flags}
+    )
+    target_link_libraries(example_10_cross_tu_c_cpp PRIVATE umx)
+    if (UMX_BUILD_TESTS)
+        add_test(NAME example_10_cross_tu_c_cpp COMMAND example_10_cross_tu_c_cpp)
+    endif ()
+
+    add_executable(example_12_c11_zero_copy_bytes examples/12_c11_zero_copy_bytes.c)
+    set_target_properties(example_12_c11_zero_copy_bytes PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_compile_options(example_12_c11_zero_copy_bytes PRIVATE
+        -std=c11 ${_umx_warn_flags}
+    )
+    target_link_libraries(example_12_c11_zero_copy_bytes PRIVATE umx)
+    if (UMX_BUILD_TESTS)
+        add_test(NAME example_12_c11_zero_copy_bytes COMMAND example_12_c11_zero_copy_bytes)
     endif ()
 
     add_executable(umx_bench benchmarks/umx_bench.cc)
