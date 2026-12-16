@@ -1,0 +1,11 @@
+prefix=@UMX_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@UMX_PC_LIBDIR@
+includedir=@UMX_PC_INCLUDEDIR@
+
+Name: umx
+Description: Self-contained zero-heap C11/C++17 in-process messaging core
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lumx
+Libs.private: @UMX_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

@@ -1,0 +1,11 @@
+prefix=@UMX_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@UMX_PC_LIBDIR@
+includedir=@UMX_PC_INCLUDEDIR@
+
+Name: umx_poll
+Description: Standalone WaitAny multiplexing plugin for UMX
+Version: @PROJECT_VERSION@
+Requires: umx = @PROJECT_VERSION@
+Libs: -L${libdir} -lumx_poll
+Cflags: -I${includedir}@UMX_POLL_PC_CFLAGS@
