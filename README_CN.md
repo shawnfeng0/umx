@@ -4,7 +4,7 @@
 
 [English](README.md) | 中文
 
-**UMX** 是自包含、零代码生成、零堆分配的纯 C11 内核与 C++17 零虚表封装通信库，覆盖 **Linux**、**macOS**、**Zephyr** 与 **Apache NuttX** 四大平台。以仅 **`2,644` 行核心代码**与 **`7,760–7,860 B` ARM Cortex-M3 Flash（`.text + .data`）** 统一支撑 POD 状态、覆盖流、无损队列（含 0 订阅者开机保留）、竞争消费线程池、非平凡 / 仅移动 C++ 对象以及变长零拷贝字节帧。
+**UMX** 是自包含、零代码生成、零堆分配的纯 C11 内核与 C++17 零虚表封装通信库，覆盖 **Linux**、**macOS**、**Zephyr** 与 **Apache NuttX** 四大平台。以仅 **`2,681` 行核心代码**与 **`7,760–7,860 B` ARM Cortex-M3 Flash（`.text + .data`）** 统一支撑 POD 状态、覆盖流、无损队列（含 0 订阅者开机保留）、竞争消费线程池、非平凡 / 仅移动 C++ 对象以及变长零拷贝字节帧。
 
 ## 核心特性
 
@@ -129,16 +129,36 @@ timeout 60 ctest --test-dir build --output-on-failure
 timeout 30 ./build/umx_bench
 ```
 
-### 下游 CMake 集成（`find_package(umx CONFIG REQUIRED)`）
+### 编译期配置宏与 CMake 选项
 
-```bash
-cmake --install build --prefix /opt/umx
-```
+全部条带互斥锁数量与事件存储区大小均按平台位宽自动选择默认值，仅在双核 32 位 MCU 降锁竞争或 RTOS POSIX 句柄偏大时按需通过 `-D<VAR>=...` 覆盖：
 
-```cmake
-find_package(umx CONFIG REQUIRED)
-target_link_libraries(my_app PRIVATE umx::umx umx::umx_poll)
-```
+| 变量 / 编译宏 | 默认值 | 生效范围 / 说明 |
+|---|---|---|
+| `UMX_WAIT_STRIPES` | 32 位 `1` / 64 位 `4` | 私有等待链条带 PI 互斥锁数量（32 位 MCU 默认合计 `1 + 1 = 2` 把锁） |
+| `UMX_SUB_STRIPES` | 32 位 `1` / 64 位 `4` | 私有订阅链/回收条带 PI 互斥锁数量 |
+| `UMX_POLL_EVENT_STORAGE_BYTES` | 32 位 `64` / 64 位 `128` | **公开 ABI**：`umx_waitset_t` 内嵌事件存储字节数（NuttX 实测 `52 B`） |
+| `UMX_BUILD_POLL` | `ON` | 是否构建外置插件 `umx::umx_poll`（关闭仅编核心 `umx::umx`） |
+| `UMX_INSTALL` | 顶层 `ON` / 子目录 `OFF` | 是否启用安装、CMake 包与 `.pc` 文件生成 |
+| `UMX_WERROR` | 顶层 `ON` / 子目录 `OFF` | 是否开启 `-Werror` |
+
+### 下游工程集成（`add_subdirectory`、`find_package`、`pkg-config`）
+
+- **CMake `add_subdirectory`（纯 C 宿主工程 `LANGUAGES C` 免装 C++ 编译器）**：
+  ```cmake
+  add_subdirectory(third_party/umx)
+  target_link_libraries(my_app PRIVATE umx::umx umx::umx_poll)
+  ```
+- **已安装 CMake 包（`cmake --install build --prefix /opt/umx`）**：
+  ```cmake
+  find_package(umx CONFIG REQUIRED)
+  target_link_libraries(my_app PRIVATE umx::umx umx::umx_poll)
+  ```
+- **可重定位 `pkg-config`（`umx.pc` / `umx_poll.pc`）**：
+  ```bash
+  PKG_CONFIG_PATH=/opt/umx/lib/pkgconfig \
+    cc -std=c11 main.c $(PKG_CONFIG_PATH=/opt/umx/lib/pkgconfig pkg-config --cflags --libs --static umx_poll) -o my_app
+  ```
 
 ### ARM Cortex-M3 RTOS QEMU 验证（Zephyr & Apache NuttX）
 
@@ -150,7 +170,7 @@ timeout 180 bash tests/rtos/run_rtos_qemu.sh
 
 | 指标 | 实测结果 | 测试环境 |
 |---|---:|---|
-| 核心源码物理行数（`umx.h`、`topic.hpp`、`src/umx_*`） | **2,644 行**（`<= 3,000`） | `scripts/check_core_gates.sh` |
+| 核心源码物理行数（`umx.h`、`topic.hpp`、`src/umx_*`） | **2,681 行**（`<= 3,000`） | `scripts/check_core_gates.sh` |
 | `STATE_PP`（`32 B` `Publish` / `StateGet`） | **29.2 ns / 9.2 ns / 次** | Linux x86_64, GCC Release |
 | `STATE_OBJ`（`Emplace` / `StateGet`） | **58.9 ns / 31.4 ns / 次** | Linux x86_64, GCC Release |
 | 队列往返（`OVERWRITE` / `LOSSLESS` / `COMPETING`） | **175.2 / 156.7 / 149.7 ns/op** | Linux x86_64, GCC Release |
@@ -163,6 +183,8 @@ timeout 180 bash tests/rtos/run_rtos_qemu.sh
 
 ## 相关文档
 
+- 用户指南、模式选型与避坑速查：[docs/user_guide.md](docs/user_guide.md)
+- 平台适配、集成与编译配置指南：[docs/porting.md](docs/porting.md)
 - 自包含内核重构设计文档：[docs/designs/self_contained_core_redesign.md](docs/designs/self_contained_core_redesign.md)
 - 分层架构概览：[ARCHITECTURE.md](ARCHITECTURE.md)
 - 工程约束与多平台验证规则：[AGENT.md](AGENT.md)

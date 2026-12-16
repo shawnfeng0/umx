@@ -5,6 +5,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/** Semantic version macros matching the CMake project version. */
+#define UMX_VERSION_MAJOR  0
+#define UMX_VERSION_MINOR  1
+#define UMX_VERSION_PATCH  0
+#define UMX_VERSION_NUMBER ((UMX_VERSION_MAJOR * 10000) + (UMX_VERSION_MINOR * 100) + UMX_VERSION_PATCH)
+
 #ifdef __cplusplus
 #include <atomic>
 #include <cstddef>
@@ -36,25 +42,28 @@ typedef max_align_t        umx_max_align_t;
 
 typedef uintptr_t umx_pos_t;
 
+/** Status codes returned by UMX C11 functions (thread-context only; zero heap). */
 typedef enum umx_err {
-  UMX_OK          = 0,
-  UMX_ERR_EMPTY   = -1,
-  UMX_ERR_FULL    = -2,
-  UMX_ERR_BUSY    = -3,
-  UMX_ERR_TIMEOUT = -4,
-  UMX_ERR_INVALID = -5,
-  UMX_ERR_SIZE    = -6
+  UMX_OK          = 0,  /* Operation succeeded. */
+  UMX_ERR_EMPTY   = -1, /* No unread message currently available. */
+  UMX_ERR_FULL    = -2, /* Lossless/competing queue full; new write rejected without overwrite. */
+  UMX_ERR_BUSY    = -3, /* Contention or pinned state blocks operation (State write race, pinned sub/view). */
+  UMX_ERR_TIMEOUT = -4, /* Blocking wait/recv expired before data became ready. */
+  UMX_ERR_INVALID = -5, /* NULL pointer, out-of-range arg, or unsupported mode operation (e.g. Loan on State/OVERWRITE). */
+  UMX_ERR_SIZE    = -6  /* Payload length exceeds capacity/elem_size or dst_cap too small (out_len updated). */
 } umx_err_t;
 
+/** Initial read cursor position when opening a subscriber. */
 typedef enum umx_start {
-  UMX_START_OLDEST = 0,
-  UMX_START_TAIL   = 1
+  UMX_START_OLDEST = 0, /* Replay oldest retained samples; required by UMX_COMPETING. */
+  UMX_START_TAIL   = 1  /* Skip existing samples and read only future publishes (disallowed in UMX_COMPETING). */
 } umx_start_t;
 
+/** Queue behavior for depth > 1 or UMX_DEFINE_BYTES topics. */
 typedef enum umx_mode {
-  UMX_OVERWRITE = 0,
-  UMX_LOSSLESS  = 1,
-  UMX_COMPETING = 2
+  UMX_OVERWRITE = 0, /* Overwrite oldest frames when full; readers never block writers; Loan/View/non-POD disabled. */
+  UMX_LOSSLESS  = 1, /* Retain with 0 subs (g0); return UMX_ERR_FULL when full; Loan/View & 1->0 floor advance enabled. */
+  UMX_COMPETING = 2  /* Worker-pool competing CAS on g0; each message consumed once; supports move-only non-POD. */
 } umx_mode_t;
 
 typedef enum umx_topic_flags {
@@ -67,6 +76,7 @@ typedef enum umx_topic_flags {
   UMX_FLAG_NON_POD         = 1u << 6
 } umx_topic_flags_t;
 
+/** Timeout values (in milliseconds) accepted by umx_recv() and umx_wait(). */
 #define UMX_NO_WAIT                0
 #define UMX_WAIT_FOREVER           (-1)
 #define UMX_MS(n)                  ((int32_t)(n))
@@ -164,6 +174,7 @@ struct umx_waker_reg {
   uint8_t            reserved[2];
 };
 
+/* Zero/safe initializers for caller-owned handles; close/cancel/release/detach are idempotent. */
 #define UMX_PUB_INIT       { NULL }
 #define UMX_SUB_INIT       { NULL, UMX_ATOMIC_INIT(0u), UMX_ATOMIC_INIT(0u), UMX_ATOMIC_INIT(0u), NULL, NULL }
 #define UMX_LOAN_INIT      { NULL, 0u, 0u, NULL }
@@ -174,28 +185,33 @@ struct umx_waker_reg {
 extern "C" {
 #endif
 
+/* Open/close publisher and subscriber handles against caller-owned storage (zero heap). */
 umx_err_t umx_open_pub(const umx_topic_t *topic, umx_pub_t *out_pub);
 umx_err_t umx_close_pub(umx_pub_t *pub);
 umx_err_t umx_open_sub(const umx_topic_t *topic, umx_start_t start, umx_sub_t *out_sub);
 umx_err_t umx_close_sub(umx_sub_t *sub);
 
+/* Copy-based publish, non-blocking/blocking recv, and non-blocking State snapshot get (readers never block State writers; UMX_ERR_BUSY on write race). */
 umx_err_t umx_publish(umx_pub_t *pub, const void *data, uint32_t len);
 umx_err_t umx_try_recv(umx_sub_t *sub, void *dst, uint32_t dst_cap, uint32_t *out_len);
 umx_err_t umx_recv(umx_sub_t *sub, void *dst, uint32_t dst_cap, uint32_t *out_len, int32_t timeout_ms);
 umx_err_t umx_state_get(const umx_topic_t *topic, void *dst, uint32_t dst_cap);
 
+/* Zero-copy loan/view (forbidden on State and UMX_OVERWRITE; <=1 active view per sub, release before next recv/close). */
 umx_err_t umx_loan(umx_pub_t *pub, uint32_t max_len, umx_loan_t *out_loan);
 umx_err_t umx_loan_send(umx_loan_t *loan, uint32_t actual_len);
 umx_err_t umx_loan_cancel(umx_loan_t *loan);
 umx_err_t umx_try_recv_view(umx_sub_t *sub, umx_view_t *out_view);
 umx_err_t umx_view_release(umx_view_t *view);
 
+/* Thread-context wait & edge-triggered waker hooks (detach reg before leaving scope; on_signal must not re-enter UMX). */
 umx_err_t umx_wait(const umx_sub_t *sub, int32_t timeout_ms);
 bool      umx_sub_has_data(const umx_sub_t *sub);
 umx_err_t umx_attach_waker(const umx_sub_t *sub, umx_wake_fn_t on_signal, void *ctx, umx_waker_reg_t *reg);
 umx_err_t umx_detach_waker(umx_waker_reg_t *reg);
 umx_err_t umx_rearm_waker(umx_waker_reg_t *reg);
 
+/* Cumulative overwritten ring bytes skipped past this UMX_OVERWRITE subscriber. */
 uint32_t  umx_sub_dropped_bytes(const umx_sub_t *sub);
 
 typedef void (*umx_ctor_fn_t)(void *dst, void *arg);
@@ -289,6 +305,7 @@ struct NonPodDtorGuard<TopicPtr, true> {
 #define UMX_GUARD_DECL(name, Type)
 #endif
 
+/* Cross-TU topic contracts: UMX_DECLARE_TOPIC/BYTES in headers, UMX_DEFINE_TOPIC(name, T, d [,mode|UMX_INIT]) in 1 TU; pass UMX_ID(name) to APIs. */
 #define UMX_DECLARE_TOPIC(name, Type) \
   UMX_DECL_TAG_TOPIC(name, Type); \
   UMX_EXTERN_C const umx_topic_t umx_topic_##name
@@ -297,6 +314,7 @@ struct NonPodDtorGuard<TopicPtr, true> {
   UMX_DECL_TAG_BYTES(name); \
   UMX_EXTERN_C const umx_topic_t umx_topic_##name
 
+/* Compile-time initial payload for POD State (depth == 1) topics only. */
 #define UMX_INIT(...) UMX_INIT_TAG_, (__VA_ARGS__)
 
 #define UMX_DEF_5(name, Type, depth, tag_, init_paren) \
@@ -412,8 +430,10 @@ struct NonPodDtorGuard<TopicPtr, true> {
 
 #define UMX_BYTES_2(name, bytes)             UMX_BYTES_3(name, bytes, UMX_OVERWRITE)
 #define UMX_DEFINE_BYTES_(N, ...)            UMX_CAT(UMX_BYTES_, N)(__VA_ARGS__)
+/* Variable-length byte ring topic definition: UMX_DEFINE_BYTES(name, bytes [, mode]). */
 #define UMX_DEFINE_BYTES(...)                UMX_DEFINE_BYTES_(UMX_NARG(__VA_ARGS__), __VA_ARGS__)
 
+/* Caller/struct-embedded zero-heap storage blocks; initialize once via UMX_TOPIC_INIT / UMX_BYTES_INIT before open. */
 #define UMX_TOPIC_STORAGE(Type, depth) \
   struct { \
     umx_topic_t _desc; \
@@ -440,6 +460,7 @@ struct NonPodDtorGuard<TopicPtr, true> {
     } _u; \
   }
 
+/* Returns const umx_topic_t* on success or NULL on invalid args (State requires UMX_OVERWRITE). */
 #define UMX_TOPIC_INIT(st_ptr, mode) \
   ((st_ptr) == NULL ? NULL : umx_topic_init_internal( \
       &(st_ptr)->_desc, &(st_ptr)->_ram, (st_ptr)->_u._buf, sizeof((st_ptr)->_u._buf), \

@@ -31,10 +31,10 @@ Critical invariants, concurrency rules, and multi-platform verification workflow
 ## 2. Concurrency & Memory-Ordering Invariants
 
 - **Global Striped PI Mutexes (No Lock Nesting)**:
-  - `src/umx_stripes.c` maintains a fixed array of `PTHREAD_PRIO_INHERIT` (when supported) mutexes indexed by topic pointer hash.
+  - `src/umx_stripes.c` maintains fixed arrays of `PTHREAD_PRIO_INHERIT` (when supported) mutexes indexed by topic pointer hash (`UMX_WAIT_STRIPES` and `UMX_SUB_STRIPES`: default `1` each on 32-bit, `4` each on 64-bit; overridable at compile time).
   - Lock acquisition is strictly per-topic-stripe and never nested; all unlock paths leave wait/sub lists consistent.
 - **Zero-UAF Edge Wakeup & Dekker Ordering (`src/umx_stripes.c`)**:
-  - Publish checks the low `UMX_WAITERS_ARMED_BIT` (`0x1`) on `waiters_head` with `seq_cst` semantics (`atomic_load_explicit(..., seq_cst)` fast path). When clear or zero, publish does no mutex lock and no RMW.
+  - Publish checks the low `UMX_WAIT_ARMED_BIT` (`0x1`) on `waiters_head` with `seq_cst` semantics (`atomic_load_explicit(..., seq_cst)` fast path). When clear or zero, publish does no mutex lock and no RMW.
   - Waiters attach under the topic stripe lock setting `ARMED`, issue a `seq_cst` fence/RMW via `umx_sub_has_data()` recheck (Dekker ordering), and sleep on caller-stack `umx_wait_event_t`.
   - Under `UMX_COMPETING`, queue wakes relay to one waiter at a time; consumers finishing consumption without draining empty relay wake the next waiting consumer so no wakeup is lost.
   - Detach synchronizes on the stripe mutex and clears/waits before returning from stack scope, guaranteeing zero Use-After-Free (`0 UAF`) on stack waiter nodes.

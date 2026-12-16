@@ -4,7 +4,7 @@
 
 English | [中文](README_CN.md)
 
-**UMX** is a self-contained, zero-codegen, zero-heap C11 core and C++17 zero-vtable messaging library for **Linux**, **macOS**, **Zephyr**, and **Apache NuttX**. It supports POD states, overwrite streams, lossless queues (with zero-subscriber boot retention), competing worker pools, non-trivial/move-only C++ objects, and variable-length zero-copy byte frames in **`2,644` core lines** and **`7,760–7,860 B` ARM Cortex-M3 Flash (`.text + .data`)**.
+**UMX** is a self-contained, zero-codegen, zero-heap C11 core and C++17 zero-vtable messaging library for **Linux**, **macOS**, **Zephyr**, and **Apache NuttX**. It supports POD states, overwrite streams, lossless queues (with zero-subscriber boot retention), competing worker pools, non-trivial/move-only C++ objects, and variable-length zero-copy byte frames in **`2,681` core lines** and **`7,760–7,860 B` ARM Cortex-M3 Flash (`.text + .data`)**.
 
 ## Key Highlights
 
@@ -129,16 +129,36 @@ timeout 60 ctest --test-dir build --output-on-failure
 timeout 30 ./build/umx_bench
 ```
 
-### Downstream CMake Consumption (`find_package(umx CONFIG REQUIRED)`)
+### Compile-Time Configuration & CMake Options
 
-```bash
-cmake --install build --prefix /opt/umx
-```
+All mutex stripe counts and poll storage sizes use safe platform defaults; override via `-D<VAR>=...` only when tuning dual-core 32-bit contention or large RTOS POSIX handles:
 
-```cmake
-find_package(umx CONFIG REQUIRED)
-target_link_libraries(my_app PRIVATE umx::umx umx::umx_poll)
-```
+| Variable | Default | Scope / Notes |
+|---|---|---|
+| `UMX_WAIT_STRIPES` | `1` (32-bit) / `4` (64-bit) | Private wait-list PI mutex stripes (`1 + 1 = 2` total core mutexes by default on 32-bit MCUs) |
+| `UMX_SUB_STRIPES` | `1` (32-bit) / `4` (64-bit) | Private subscriber-list / reclaim PI mutex stripes |
+| `UMX_POLL_EVENT_STORAGE_BYTES` | `64` (32-bit) / `128` (64-bit) | **PUBLIC ABI** capacity inside `umx_waitset_t` (NuttX uses `52 B`) |
+| `UMX_BUILD_POLL` | `ON` | Build `umx::umx_poll` (`OFF` builds core `umx::umx` only) |
+| `UMX_INSTALL` | Top-level `ON` / subproject `OFF` | Install libraries, headers, CMake package, and `.pc` files |
+| `UMX_WERROR` | Top-level `ON` / subproject `OFF` | Treat compiler warnings as errors |
+
+### Downstream Integration (`add_subdirectory`, `find_package`, `pkg-config`)
+
+- **CMake `add_subdirectory` (pure-C `LANGUAGES C` supported without a C++ compiler)**:
+  ```cmake
+  add_subdirectory(third_party/umx)
+  target_link_libraries(my_app PRIVATE umx::umx umx::umx_poll)
+  ```
+- **Installed CMake package (`cmake --install build --prefix /opt/umx`)**:
+  ```cmake
+  find_package(umx CONFIG REQUIRED)
+  target_link_libraries(my_app PRIVATE umx::umx umx::umx_poll)
+  ```
+- **Relocatable `pkg-config` (`umx.pc` / `umx_poll.pc`)**:
+  ```bash
+  PKG_CONFIG_PATH=/opt/umx/lib/pkgconfig \
+    cc -std=c11 main.c $(PKG_CONFIG_PATH=/opt/umx/lib/pkgconfig pkg-config --cflags --libs --static umx_poll) -o my_app
+  ```
 
 ### ARM Cortex-M3 RTOS QEMU Verification (Zephyr & Apache NuttX)
 
@@ -150,7 +170,7 @@ timeout 180 bash tests/rtos/run_rtos_qemu.sh
 
 | Metric | Measured Result | Environment |
 |---|---:|---|
-| Core source line count (`umx.h`, `topic.hpp`, `src/umx_*`) | **2,644 lines** (`<= 3,000`) | `scripts/check_core_gates.sh` |
+| Core source line count (`umx.h`, `topic.hpp`, `src/umx_*`) | **2,681 lines** (`<= 3,000`) | `scripts/check_core_gates.sh` |
 | `STATE_PP` (`32 B` `Publish` / `StateGet`) | **29.2 ns / 9.2 ns per op** | Linux x86_64, GCC Release |
 | `STATE_OBJ` (`Emplace` / `StateGet`) | **58.9 ns / 31.4 ns per op** | Linux x86_64, GCC Release |
 | Queue roundtrip (`OVERWRITE` / `LOSSLESS` / `COMPETING`) | **175.2 / 156.7 / 149.7 ns/op** | Linux x86_64, GCC Release |
@@ -163,6 +183,8 @@ timeout 180 bash tests/rtos/run_rtos_qemu.sh
 
 ## Documentation
 
+- User Guide, Mode Matrix & Pitfalls (CN): [docs/user_guide.md](docs/user_guide.md)
+- Porting, Integration & Compile Options (CN): [docs/porting.md](docs/porting.md)
 - Self-Contained Redesign Specification (CN): [docs/designs/self_contained_core_redesign.md](docs/designs/self_contained_core_redesign.md)
 - Layered Architecture Overview: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Engineering Invariants & RTOS Verification Rules: [AGENT.md](AGENT.md)

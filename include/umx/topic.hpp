@@ -9,6 +9,7 @@
 
 namespace umx {
 
+/** C++ status codes matching umx_err_t. */
 enum class Err : int {
   kOk      = UMX_OK,
   kEmpty   = UMX_ERR_EMPTY,
@@ -19,12 +20,14 @@ enum class Err : int {
   kSize    = UMX_ERR_SIZE
 };
 
+/** Queue mode matching umx_mode_t (for Depth > 1 or BytesTopic). */
 enum class Mode : uint16_t {
   kOverwrite = UMX_OVERWRITE,
   kLossless  = UMX_LOSSLESS,
   kCompeting = UMX_COMPETING
 };
 
+/** Initial read cursor position matching umx_start_t. */
 enum class Start : int {
   kOldest = UMX_START_OLDEST,
   kTail   = UMX_START_TAIL
@@ -56,6 +59,7 @@ void AssignCopy(void *dst, void *src) noexcept {
 
 }  // namespace detail
 
+/** Stack/member-embeddable typed channel supporting POD and non-POD/move-only C++ objects (zero heap). */
 template <typename T, size_t Depth, Mode M = Mode::kOverwrite>
 class Topic {
   static_assert(Depth >= 1u, "Depth must be >= 1");
@@ -123,6 +127,7 @@ class Topic {
   alignas(kAlign) uint8_t buf_[kSlots * kStride]{};
 };
 
+/** Stack/member-embeddable variable-length byte ring channel (Bytes >= 8, 4 B aligned). */
 template <size_t Bytes, Mode M = Mode::kOverwrite>
 class BytesTopic {
   static_assert(Bytes >= 8u, "Bytes capacity must be >= 8");
@@ -160,6 +165,7 @@ class BytesTopic {
   alignas(4) uint8_t buf_[kCap]{};
 };
 
+/** RAII zero-copy typed write reservation; auto-cancels (SKIP) on destruction if not sent. */
 template <typename T>
 class Loan {
  public:
@@ -191,6 +197,7 @@ class Loan {
   umx_loan_t raw_ = UMX_LOAN_INIT;
 };
 
+/** RAII zero-copy variable-length write reservation; Send(actual_len) shrinks unused tail. */
 class BytesLoan {
  public:
   BytesLoan() noexcept = default;
@@ -219,6 +226,7 @@ class BytesLoan {
   umx_loan_t raw_ = UMX_LOAN_INIT;
 };
 
+/** RAII pinned zero-copy read view (max 1 active per Subscriber; release before next recv/close/move). */
 template <typename T>
 class View {
  public:
@@ -249,6 +257,7 @@ class View {
   umx_view_t raw_ = UMX_VIEW_INIT;
 };
 
+/** RAII pinned zero-copy variable-length read view (auto-releases on destruction). */
 class BytesView {
  public:
   BytesView() noexcept = default;
@@ -276,6 +285,7 @@ class BytesView {
   umx_view_t raw_ = UMX_VIEW_INIT;
 };
 
+/** RAII typed publisher; Emplace builds non-POD objects in-place without stack intermediates. */
 template <typename T>
 class Publisher {
  public:
@@ -345,6 +355,7 @@ class Publisher {
   umx_pub_t raw_ = UMX_PUB_INIT;
 };
 
+/** RAII variable-length byte publisher supporting Loan(max_len) + shrink-on-Send. */
 class BytesPublisher {
  public:
   BytesPublisher() noexcept = default;
@@ -376,6 +387,7 @@ class BytesPublisher {
   umx_pub_t raw_ = UMX_PUB_INIT;
 };
 
+/** RAII movable typed subscriber; move fails/leaves raw_ pinned if View<T> is still active. Use native_handle() with umx_poll. */
 template <typename T>
 class Subscriber {
  public:
@@ -442,6 +454,7 @@ class Subscriber {
   umx_sub_t raw_ = UMX_SUB_INIT;
 };
 
+/** RAII movable variable-length byte subscriber; release BytesView before next recv, Close(), or move. */
 class BytesSubscriber {
  public:
   BytesSubscriber() noexcept = default;
@@ -484,6 +497,7 @@ class BytesSubscriber {
   umx_sub_t raw_ = UMX_SUB_INIT;
 };
 
+/** Open a Publisher against UMX_ID(name) or a local Topic/BytesTopic instance. */
 template <typename T>
 inline Publisher<T> Advertise(TopicTag<T> tag) noexcept { return Publisher<T>(tag); }
 template <typename T, size_t Depth, Mode M>
@@ -492,6 +506,7 @@ inline BytesPublisher Advertise(BytesTag tag) noexcept { return BytesPublisher(t
 template <size_t Bytes, Mode M>
 inline BytesPublisher Advertise(const BytesTopic<Bytes, M> &t) noexcept { return BytesPublisher(t.tag()); }
 
+/** Open a Subscriber against UMX_ID(name) or a local Topic/BytesTopic instance. */
 template <typename T>
 inline Subscriber<T> Subscribe(TopicTag<T> tag, Start s = Start::kOldest) noexcept { return Subscriber<T>(tag, s); }
 template <typename T, size_t Depth, Mode M>
@@ -500,6 +515,7 @@ inline BytesSubscriber Subscribe(BytesTag tag, Start s = Start::kOldest) noexcep
 template <size_t Bytes, Mode M>
 inline BytesSubscriber Subscribe(const BytesTopic<Bytes, M> &t, Start s = Start::kOldest) noexcept { return BytesSubscriber(t.tag(), s); }
 
+/** Read the latest Depth == 1 State snapshot without opening a Subscriber (POD and copyable non-POD). */
 template <typename T>
 inline Err StateGet(TopicTag<T> tag, T *dst) noexcept {
   if constexpr (std::is_trivially_copyable<T>::value) {
