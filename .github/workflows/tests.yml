@@ -21,6 +21,17 @@ jobs:
       - name: Run Core Line Count, Header Hygiene & Cortex-M3 Gates
         run: timeout 60 bash scripts/check_core_gates.sh
 
+      - name: Strict -Wpedantic C11/C++17/C++20 Check
+        run: |
+          gcc -std=c11 -Wpedantic -Wall -Wextra -Wshadow -Werror -Iinclude -Icomponents/umx_poll/include -fsyntax-only src/*.c components/umx_poll/src/poll.c
+          clang -std=c11 -Wpedantic -Wall -Wextra -Wshadow -Werror -Iinclude -Icomponents/umx_poll/include -fsyntax-only src/*.c components/umx_poll/src/poll.c
+          for std in c++17 c++20; do
+            printf '#include <umx/topic.hpp>\n#include <umx_poll/poll.h>\nUMX_DEFINE_TOPIC(ped_st, uint32_t, 1, UMX_INIT(1u));\nUMX_DEFINE_BYTES(ped_q, 64, UMX_LOSSLESS);\nint main(){ UMX_TOPIC_STORAGE(uint32_t, 4) st; UMX_BYTES_STORAGE(32) bs; const umx_topic_t *rt = UMX_TOPIC_INIT(&st, UMX_LOSSLESS); const umx_topic_t *rb = UMX_BYTES_INIT(&bs, UMX_OVERWRITE); umx::Topic<int, 4> t; auto p = umx::Advertise(t); auto s = umx::Subscribe(t); return (rt && rb && p.Publish(1) == umx::Err::kOk && s.HasData()) ? 0 : 1; }\n' | \
+              g++ -x c++ -std=${std} -Wpedantic -Wall -Wextra -Wshadow -Werror -fno-exceptions -fno-rtti -Iinclude -Icomponents/umx_poll/include -fsyntax-only -
+            printf '#include <umx/topic.hpp>\n#include <umx_poll/poll.h>\nUMX_DEFINE_TOPIC(ped_st, uint32_t, 1, UMX_INIT(1u));\nUMX_DEFINE_BYTES(ped_q, 64, UMX_LOSSLESS);\nint main(){ UMX_TOPIC_STORAGE(uint32_t, 4) st; UMX_BYTES_STORAGE(32) bs; const umx_topic_t *rt = UMX_TOPIC_INIT(&st, UMX_LOSSLESS); const umx_topic_t *rb = UMX_BYTES_INIT(&bs, UMX_OVERWRITE); umx::Topic<int, 4> t; auto p = umx::Advertise(t); auto s = umx::Subscribe(t); return (rt && rb && p.Publish(1) == umx::Err::kOk && s.HasData()) ? 0 : 1; }\n' | \
+              clang++ -x c++ -std=${std} -Wpedantic -Wall -Wextra -Wshadow -Werror -fno-exceptions -fno-rtti -Iinclude -Icomponents/umx_poll/include -fsyntax-only -
+          done
+
   test:
     name: ${{ matrix.os }}.${{ matrix.compiler.name }}.${{ matrix.build_type }}
     runs-on: ${{ matrix.os }}
@@ -66,6 +77,36 @@ jobs:
           ! otool -L ${{ github.workspace }}/build/example_08_pure_c11_and_wait_any | grep -Eq 'libstdc\+\+|libc\+\+'
           ! otool -L ${{ github.workspace }}/build/example_12_c11_zero_copy_bytes | grep -Eq 'libstdc\+\+|libc\+\+'
 
+  cxx20-compat:
+    name: ubuntu-latest.${{ matrix.compiler.name }}.CXX20
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - { name: GNU, CC: gcc, CXX: g++ }
+          - { name: LLVM, CC: clang, CXX: clang++ }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake (C++20)
+        run: |
+          cmake -B ${{ github.workspace }}/build-cxx20 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DUMX_BUILD_TESTS=ON \
+            -DUMX_BUILD_EXAMPLES=ON \
+            -DCMAKE_C_COMPILER=${{ matrix.compiler.CC }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.compiler.CXX }}
+
+      - name: Build & Test (C++20)
+        working-directory: ${{ github.workspace }}/build-cxx20
+        run: |
+          cmake --build . --parallel
+          timeout 60 ctest --timeout 60 --output-on-failure
+          timeout 30 ./umx_bench
+
   sanitizer:
     name: ubuntu-latest.${{ matrix.sanitizer.name }}
     runs-on: ubuntu-latest
@@ -77,10 +118,17 @@ jobs:
             c_flags: -fsanitize=address,undefined -fno-omit-frame-pointer
             cxx_flags: -fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer
             ld_flags: -fsanitize=address,undefined
+            extra_cmake_args: ""
           - name: tsan
             c_flags: -fsanitize=thread -fno-omit-frame-pointer
             cxx_flags: -fsanitize=thread -fno-omit-frame-pointer
             ld_flags: -fsanitize=thread
+            extra_cmake_args: ""
+          - name: tsan-1stripe
+            c_flags: -fsanitize=thread -fno-omit-frame-pointer
+            cxx_flags: -fsanitize=thread -fno-omit-frame-pointer
+            ld_flags: -fsanitize=thread
+            extra_cmake_args: "-DUMX_WAIT_STRIPES=1 -DUMX_SUB_STRIPES=1"
 
     steps:
       - uses: actions/checkout@v4
@@ -95,7 +143,8 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_C_FLAGS="${{ matrix.sanitizer.c_flags }}" \
             -DCMAKE_CXX_FLAGS="${{ matrix.sanitizer.cxx_flags }}" \
-            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.sanitizer.ld_flags }}"
+            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.sanitizer.ld_flags }}" \
+            ${{ matrix.sanitizer.extra_cmake_args }}
 
       - name: Build
         run: cmake --build ${{ github.workspace }}/build --config Debug --parallel
@@ -109,11 +158,12 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1
 
       - name: TSan Stress Repeat
-        if: matrix.sanitizer.name == 'tsan'
+        if: startsWith(matrix.sanitizer.name, 'tsan')
         working-directory: ${{ github.workspace }}/build
         run: |
           timeout 120 ./umx_wraparound_test --gtest_repeat=3
           timeout 120 ./umx_test --gtest_filter="*State*:*Churn*:*Object*:*Backpressure*" --gtest_repeat=3
+          timeout 120 ./components/umx_poll/umx_poll_test --gtest_repeat=3
         env:
           TSAN_OPTIONS: halt_on_error=1
 
@@ -183,3 +233,65 @@ jobs:
           ! ldd ${{ github.workspace }}/consumer-build/c_app | grep -Eq 'libstdc\+\+|libc\+\+'
           timeout 30 ${{ github.workspace }}/consumer-build/c_app
           timeout 30 ${{ github.workspace }}/consumer-build/cpp_app
+      - name: Verify Relocatable pkg-config Consumption
+        run: |
+          pc_file=$(find ${{ github.workspace }}/pkg -name umx_poll.pc | head -n 1)
+          test -n "${pc_file}"
+          pc_dir=$(dirname "${pc_file}")
+          grep -Fq '${pcfiledir}' "${pc_dir}/umx.pc"
+          grep -Fq '${pcfiledir}' "${pc_dir}/umx_poll.pc"
+          PKG_CONFIG_PATH="${pc_dir}" cc -std=c11 -Wall -Wextra -Wshadow -Werror \
+            ${{ github.workspace }}/consumer/main.c -o ${{ github.workspace }}/consumer/pc_c_app \
+            $(PKG_CONFIG_PATH="${pc_dir}" pkg-config --cflags --libs --static umx_poll)
+          ! ldd ${{ github.workspace }}/consumer/pc_c_app | grep -Eq 'libstdc\+\+|libc\+\+'
+          timeout 30 ${{ github.workspace }}/consumer/pc_c_app
+      - name: Verify Pure-C add_subdirectory Subproject (No CXX)
+        run: |
+          mkdir -p ${{ github.workspace }}/c-sub-poll ${{ github.workspace }}/c-sub-core
+          cat > ${{ github.workspace }}/c-sub-poll/CMakeLists.txt <<EOF
+          cmake_minimum_required(VERSION 3.14)
+          project(c_sub_poll LANGUAGES C)
+          add_subdirectory("${{ github.workspace }}" umx_sub)
+          add_executable(app "${{ github.workspace }}/consumer/main.c")
+          set_target_properties(app PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+          target_compile_options(app PRIVATE -Wall -Wextra -Wshadow -Werror)
+          target_link_libraries(app PRIVATE umx::umx umx::umx_poll)
+          EOF
+          cmake -S ${{ github.workspace }}/c-sub-poll -B ${{ github.workspace }}/c-sub-poll-build
+          cmake --build ${{ github.workspace }}/c-sub-poll-build --parallel
+          ! ldd ${{ github.workspace }}/c-sub-poll-build/app | grep -Eq 'libstdc\+\+|libc\+\+'
+          timeout 30 ${{ github.workspace }}/c-sub-poll-build/app
+
+          cat > ${{ github.workspace }}/c-sub-core/CMakeLists.txt <<EOF
+          cmake_minimum_required(VERSION 3.14)
+          project(c_sub_core LANGUAGES C)
+          set(UMX_BUILD_POLL OFF CACHE BOOL "" FORCE)
+          set(UMX_WAIT_STRIPES "1" CACHE STRING "" FORCE)
+          set(UMX_SUB_STRIPES "1" CACHE STRING "" FORCE)
+          add_subdirectory("${{ github.workspace }}" umx_sub)
+          add_executable(app main.c)
+          set_target_properties(app PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+          target_compile_options(app PRIVATE -Wall -Wextra -Wshadow -Werror)
+          target_link_libraries(app PRIVATE umx::umx)
+          EOF
+          cat > ${{ github.workspace }}/c-sub-core/main.c <<'EOF'
+          #include <umx/umx.h>
+          UMX_DEFINE_TOPIC(t_c_core, uint32_t, 4, UMX_LOSSLESS);
+          int main(void) {
+            umx_pub_t p = UMX_PUB_INIT;
+            umx_sub_t s = UMX_SUB_INIT;
+            uint32_t in = 99u, out = 0u;
+            if (umx_open_pub(UMX_ID(t_c_core), &p) != UMX_OK) return 1;
+            if (umx_open_sub(UMX_ID(t_c_core), UMX_START_OLDEST, &s) != UMX_OK) return 1;
+            if (umx_publish(&p, &in, sizeof(in)) != UMX_OK) return 1;
+            if (umx_wait(&s, 100) != UMX_OK) return 1;
+            if (umx_try_recv(&s, &out, sizeof(out), NULL) != UMX_OK || out != 99u) return 1;
+            if (umx_close_sub(&s) != UMX_OK || umx_close_pub(&p) != UMX_OK) return 1;
+            return 0;
+          }
+          EOF
+          cmake -S ${{ github.workspace }}/c-sub-core -B ${{ github.workspace }}/c-sub-core-build
+          cmake --build ${{ github.workspace }}/c-sub-core-build --parallel
+          ! ldd ${{ github.workspace }}/c-sub-core-build/app | grep -Eq 'libstdc\+\+|libc\+\+'
+          timeout 30 ${{ github.workspace }}/c-sub-core-build/app
+

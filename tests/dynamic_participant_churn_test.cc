@@ -1,6 +1,7 @@
 #include <umx/topic.hpp>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -9,7 +10,42 @@
 #include <thread>
 #include <vector>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#include <signal.h>
+#endif
+
 namespace {
+
+#if defined(__unix__) || defined(__APPLE__)
+static std::atomic<int> g_wait_sigusr1_hits{0};
+static_assert(std::atomic<int>::is_always_lock_free,
+              "g_wait_sigusr1_hits must be lock-free for async-signal safety");
+
+extern "C" void WaitSigusr1Handler(int) {
+  g_wait_sigusr1_hits.fetch_add(1, std::memory_order_relaxed);
+}
+
+struct ScopedSigusr1Action {
+  struct sigaction old_sa{};
+  bool installed{false};
+
+  ScopedSigusr1Action() noexcept {
+    struct sigaction sa{};
+    sa.sa_handler = &WaitSigusr1Handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Do NOT set SA_RESTART so EINTR is exercised cleanly */
+    if (sigaction(SIGUSR1, &sa, &old_sa) == 0) {
+      installed = true;
+    }
+  }
+  ~ScopedSigusr1Action() noexcept {
+    if (installed) {
+      (void)sigaction(SIGUSR1, &old_sa, nullptr);
+    }
+  }
+};
+#endif
 
 TEST(DynamicParticipantChurnTest, Over32ConcurrentSubscribersAndWakersNoCap) {
   constexpr size_t kSubs = 48u;
@@ -164,4 +200,165 @@ TEST(DynamicParticipantChurnTest, ConcurrentDynamicSubscribeChurnWithPublisherAn
   ASSERT_EQ(done.load(), kItems);
 }
 
+TEST(DynamicParticipantChurnTest, ConcurrentSubscriberRelocationStress) {
+  /* Part 1: UMX_OVERWRITE concurrent producer eviction + continuous subscriber move relocation */
+  {
+    umx::Topic<uint64_t, 8, umx::Mode::kOverwrite> ovw;
+    std::atomic<bool> stop{false};
+
+    auto prod_fn = [&](uint64_t tid) {
+      auto pub = umx::Advertise(ovw);
+      uint64_t seq = 1u;
+      while (!stop.load(std::memory_order_acquire)) {
+        umx::Err e = pub.Publish((tid << 32u) | seq);
+        ASSERT_TRUE(e == umx::Err::kOk || e == umx::Err::kBusy);
+        if (e == umx::Err::kOk) {
+          ++seq;
+        }
+      }
+    };
+    std::thread p1(prod_fn, 1u);
+    std::thread p2(prod_fn, 2u);
+
+    auto cons_fn = [&]() {
+      umx::Subscriber<uint64_t> slot_a = umx::Subscribe(ovw, umx::Start::kOldest);
+      umx::Subscriber<uint64_t> slot_b;
+      for (int iter = 0; iter < 300; ++iter) {
+        ASSERT_TRUE(slot_a.valid());
+        ASSERT_FALSE(slot_b.valid());
+        umx::Subscriber<uint64_t> tmp(std::move(slot_a));
+        ASSERT_FALSE(slot_a.valid());
+        ASSERT_TRUE(tmp.valid());
+
+        uint64_t val = 0u;
+        if (tmp.TryRecv(&val) == umx::Err::kOk) {
+          uint64_t producer_id = val >> 32u;
+          uint64_t msg_seq = val & 0xFFFFFFFFu;
+          ASSERT_TRUE(producer_id == 1u || producer_id == 2u);
+          ASSERT_GE(msg_seq, 1u);
+        }
+
+        if ((iter % 10) == 0) {
+          slot_b = umx::Subscribe(ovw, umx::Start::kOldest);
+          ASSERT_TRUE(slot_b.valid());
+        }
+        slot_b = std::move(tmp);
+        ASSERT_FALSE(tmp.valid());
+        ASSERT_TRUE(slot_b.valid());
+
+        slot_a = std::move(slot_b);
+        ASSERT_FALSE(slot_b.valid());
+        ASSERT_TRUE(slot_a.valid());
+      }
+    };
+    std::thread c1(cons_fn);
+    std::thread c2(cons_fn);
+    c1.join();
+    c2.join();
+    stop.store(true, std::memory_order_release);
+    p1.join();
+    p2.join();
+  }
+
+  /* Part 2: UMX_LOSSLESS concurrent reclaim racing with subscriber relocation */
+  {
+    constexpr uint32_t kTotal = 500u;
+    umx::Topic<uint32_t, 16, umx::Mode::kLossless> lq;
+    auto pub = umx::Advertise(lq);
+    umx::Subscriber<uint32_t> s1_a = umx::Subscribe(lq, umx::Start::kOldest);
+    umx::Subscriber<uint32_t> s2_a = umx::Subscribe(lq, umx::Start::kOldest);
+    std::atomic<uint32_t> c1_count{0u};
+    std::atomic<uint32_t> c2_count{0u};
+
+    std::thread producer([&]() {
+      for (uint32_t i = 1u; i <= kTotal; ++i) {
+        while (pub.Publish(i) == umx::Err::kFull) {
+          std::this_thread::yield();
+        }
+      }
+    });
+
+    auto drain_relocating = [&](umx::Subscriber<uint32_t> start_sub, std::atomic<uint32_t> *out_count) {
+      std::array<umx::Subscriber<uint32_t>, 2> slots;
+      size_t active = 0u;
+      slots[active] = std::move(start_sub);
+      uint32_t expected = 1u;
+      while (expected <= kTotal) {
+        uint32_t val = 0u;
+        umx::Err rc = slots[active].TryRecv(&val);
+        if (rc == umx::Err::kOk) {
+          ASSERT_EQ(val, expected);
+          ++expected;
+        }
+        size_t next = active ^ 1u;
+        slots[next] = std::move(slots[active]);
+        ASSERT_FALSE(slots[active].valid());
+        ASSERT_TRUE(slots[next].valid());
+        active = next;
+      }
+      out_count->store(expected - 1u, std::memory_order_release);
+    };
+
+    std::thread c1(drain_relocating, std::move(s1_a), &c1_count);
+    std::thread c2(drain_relocating, std::move(s2_a), &c2_count);
+    producer.join();
+    c1.join();
+    c2.join();
+    ASSERT_EQ(c1_count.load(std::memory_order_acquire), kTotal);
+    ASSERT_EQ(c2_count.load(std::memory_order_acquire), kTotal);
+  }
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+TEST(DynamicParticipantChurnTest, WaitSurvivesPosixSignalEintr) {
+  ScopedSigusr1Action sig_guard;
+  ASSERT_TRUE(sig_guard.installed);
+
+  umx::Topic<uint32_t, 4, umx::Mode::kLossless> topic;
+  auto pub = umx::Advertise(topic);
+  auto sub = umx::Subscribe(topic, umx::Start::kOldest);
+  pthread_t waiter_tid = pthread_self();
+
+  /* Sub-case A: SIGUSR1 hits during wait with no publish -> honors full timeout, returns TIMEOUT */
+  g_wait_sigusr1_hits.store(0, std::memory_order_relaxed);
+  std::thread sig_sender_a([&]() {
+    for (int i = 0; i < 3; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      ASSERT_EQ(pthread_kill(waiter_tid, SIGUSR1), 0);
+    }
+  });
+
+  auto t0 = std::chrono::steady_clock::now();
+  umx_err_t wait_rc = umx_wait(sub.native_handle(), 80);
+  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+  sig_sender_a.join();
+
+  ASSERT_EQ(wait_rc, UMX_ERR_TIMEOUT);
+  ASSERT_GE(elapsed_ms, 60);
+  ASSERT_GE(g_wait_sigusr1_hits.load(std::memory_order_relaxed), 1);
+
+  /* Sub-case B: SIGUSR1 hits during wait, followed by publish -> wakes cleanly with UMX_OK */
+  g_wait_sigusr1_hits.store(0, std::memory_order_relaxed);
+  std::thread sig_sender_b([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    ASSERT_EQ(pthread_kill(waiter_tid, SIGUSR1), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    ASSERT_EQ(pthread_kill(waiter_tid, SIGUSR1), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    ASSERT_EQ(pub.Publish(42u), umx::Err::kOk);
+  });
+
+  wait_rc = umx_wait(sub.native_handle(), 1000);
+  sig_sender_b.join();
+
+  ASSERT_EQ(wait_rc, UMX_OK);
+  ASSERT_GE(g_wait_sigusr1_hits.load(std::memory_order_relaxed), 1);
+  uint32_t out = 0u;
+  ASSERT_EQ(sub.TryRecv(&out), umx::Err::kOk);
+  ASSERT_EQ(out, 42u);
+}
+#endif
+
 }  // namespace
+

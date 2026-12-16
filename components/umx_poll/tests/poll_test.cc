@@ -7,6 +7,41 @@
 #include <cstdint>
 #include <thread>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#include <signal.h>
+
+namespace {
+static std::atomic<int> g_poll_sigusr1_hits{0};
+static_assert(std::atomic<int>::is_always_lock_free,
+              "g_poll_sigusr1_hits must be lock-free for async-signal safety");
+
+extern "C" void PollSigusr1Handler(int) {
+  g_poll_sigusr1_hits.fetch_add(1, std::memory_order_relaxed);
+}
+
+struct ScopedPollSigusr1Action {
+  struct sigaction old_sa{};
+  bool installed{false};
+
+  ScopedPollSigusr1Action() noexcept {
+    struct sigaction sa{};
+    sa.sa_handler = &PollSigusr1Handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Do NOT set SA_RESTART */
+    if (sigaction(SIGUSR1, &sa, &old_sa) == 0) {
+      installed = true;
+    }
+  }
+  ~ScopedPollSigusr1Action() noexcept {
+    if (installed) {
+      (void)sigaction(SIGUSR1, &old_sa, nullptr);
+    }
+  }
+};
+}  // namespace
+#endif
+
 TEST(UmxPollTest, InvalidArgsAndIdempotentDestroy) {
   umx_waitset_t ws = UMX_WAITSET_INIT;
   ASSERT_EQ(umx_waitset_destroy(nullptr), UMX_OK);
@@ -217,3 +252,74 @@ TEST(UmxPollTest, CompetingWakeupRelayBetweenWaitAnyWaiters) {
   ASSERT_EQ(umx_close_sub(&s2), UMX_OK);
   ASSERT_EQ(umx_close_pub(&pub), UMX_OK);
 }
+
+#if defined(__unix__) || defined(__APPLE__)
+TEST(UmxPollTest, WaitAnySurvivesPosixSignalEintr) {
+  ScopedPollSigusr1Action sig_guard;
+  ASSERT_TRUE(sig_guard.installed);
+
+  UMX_TOPIC_STORAGE(uint32_t, 4) st;
+  const umx_topic_t *t = UMX_TOPIC_INIT(&st, UMX_LOSSLESS);
+  ASSERT_NE(t, nullptr);
+
+  umx_pub_t pub = UMX_PUB_INIT;
+  umx_sub_t sub = UMX_SUB_INIT;
+  ASSERT_EQ(umx_open_pub(t, &pub), UMX_OK);
+  ASSERT_EQ(umx_open_sub(t, UMX_START_OLDEST, &sub), UMX_OK);
+
+  umx_waitset_t ws = UMX_WAITSET_INIT;
+  ASSERT_EQ(umx_waitset_init(&ws), UMX_OK);
+  umx_poll_item_t items[1] = { UMX_POLL_ITEM(&sub) };
+  pthread_t waiter_tid = pthread_self();
+
+  /* Sub-case A: SIGUSR1 hits during wait_any with no publish -> honors timeout and returns TIMEOUT */
+  g_poll_sigusr1_hits.store(0, std::memory_order_relaxed);
+  std::thread sig_sender_a([&]() {
+    for (int i = 0; i < 3; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      ASSERT_EQ(pthread_kill(waiter_tid, SIGUSR1), 0);
+    }
+  });
+
+  size_t ready = 99u;
+  auto t0 = std::chrono::steady_clock::now();
+  umx_err_t rc = umx_wait_any(&ws, items, 1u, UMX_MS(80), &ready);
+  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+  sig_sender_a.join();
+
+  ASSERT_EQ(rc, UMX_ERR_TIMEOUT);
+  ASSERT_EQ(ready, 0u);
+  ASSERT_FALSE(items[0].ready);
+  ASSERT_GE(elapsed_ms, 60);
+  ASSERT_GE(g_poll_sigusr1_hits.load(std::memory_order_relaxed), 1);
+
+  /* Sub-case B: SIGUSR1 hits during wait_any, followed by publish -> wakes cleanly with UMX_OK */
+  g_poll_sigusr1_hits.store(0, std::memory_order_relaxed);
+  std::thread sig_sender_b([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    ASSERT_EQ(pthread_kill(waiter_tid, SIGUSR1), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    ASSERT_EQ(pthread_kill(waiter_tid, SIGUSR1), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    uint32_t v = 777u;
+    ASSERT_EQ(umx_publish(&pub, &v, sizeof(v)), UMX_OK);
+  });
+
+  rc = umx_wait_any(&ws, items, 1u, UMX_MS(1000), &ready);
+  sig_sender_b.join();
+
+  ASSERT_EQ(rc, UMX_OK);
+  ASSERT_EQ(ready, 1u);
+  ASSERT_TRUE(items[0].ready);
+  ASSERT_GE(g_poll_sigusr1_hits.load(std::memory_order_relaxed), 1);
+  uint32_t got = 0u;
+  ASSERT_EQ(umx_try_recv(&sub, &got, sizeof(got), nullptr), UMX_OK);
+  ASSERT_EQ(got, 777u);
+
+  ASSERT_EQ(umx_waitset_destroy(&ws), UMX_OK);
+  ASSERT_EQ(umx_close_sub(&sub), UMX_OK);
+  ASSERT_EQ(umx_close_pub(&pub), UMX_OK);
+}
+#endif
+

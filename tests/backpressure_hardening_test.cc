@@ -162,4 +162,165 @@ TEST(BackpressureHardeningTest, LoanShrinkCancelAndConcurrentStartTail) {
   ASSERT_EQ(fin_out, fin);
 }
 
+struct alignas(16) Aligned16 {
+  uint64_t a;
+  uint64_t b;
+};
+
+struct alignas(32) Aligned32 {
+  uint64_t v[4];
+};
+
+struct alignas(64) Aligned64 {
+  uint64_t v[8];
+};
+
+UMX_DEFINE_TOPIC(bp_aligned32_state, Aligned32, 1, UMX_INIT({{11u, 22u, 33u, 44u}}));
+UMX_DEFINE_TOPIC(bp_aligned64_lossless, Aligned64, 4, UMX_LOSSLESS);
+
+TEST(BackpressureHardeningTest, OverAlignedStructsPreserveAlignmentAndIntegrity) {
+  static_assert(alignof(Aligned16) == 16u, "Aligned16 must have 16-byte alignment");
+  static_assert(alignof(Aligned32) == 32u, "Aligned32 must have 32-byte alignment");
+  static_assert(alignof(Aligned64) == 64u, "Aligned64 must have 64-byte alignment");
+
+  /* File-scope UMX_DEFINE_TOPIC State (32-byte aligned, initialized) */
+  const umx_topic_t *st32_raw = UMX_ID(bp_aligned32_state).ptr;
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(st32_raw->buf) % 32u, 0u);
+  ASSERT_EQ(st32_raw->elem_align, 32u);
+  ASSERT_EQ(st32_raw->payload_offset, 32u);
+
+  Aligned32 s32{};
+  ASSERT_EQ(umx::StateGet(UMX_ID(bp_aligned32_state), &s32), umx::Err::kOk);
+  ASSERT_EQ(s32.v[0], 11u);
+  ASSERT_EQ(s32.v[1], 22u);
+  ASSERT_EQ(s32.v[2], 33u);
+  ASSERT_EQ(s32.v[3], 44u);
+
+  auto st32_pub = umx::Advertise(UMX_ID(bp_aligned32_state));
+  ASSERT_EQ(st32_pub.Publish(Aligned32{{99u, 88u, 77u, 66u}}), umx::Err::kOk);
+  ASSERT_EQ(umx::StateGet(UMX_ID(bp_aligned32_state), &s32), umx::Err::kOk);
+  ASSERT_EQ(s32.v[0], 99u);
+  ASSERT_EQ(s32.v[1], 88u);
+  ASSERT_EQ(s32.v[2], 77u);
+  ASSERT_EQ(s32.v[3], 66u);
+  /* Restore initial payload so --gtest_repeat=N remains idempotent */
+  ASSERT_EQ(st32_pub.Publish(Aligned32{{11u, 22u, 33u, 44u}}), umx::Err::kOk);
+
+  /* File-scope UMX_DEFINE_TOPIC Lossless queue (64-byte aligned, zero-copy Loan/View wraparound) */
+  const umx_topic_t *q64_raw = UMX_ID(bp_aligned64_lossless).ptr;
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(q64_raw->buf) % 64u, 0u);
+  ASSERT_EQ(q64_raw->elem_align, 64u);
+  ASSERT_EQ(q64_raw->payload_offset, 64u);
+
+  auto q64_pub = umx::Advertise(UMX_ID(bp_aligned64_lossless));
+  auto q64_sub = umx::Subscribe(UMX_ID(bp_aligned64_lossless), umx::Start::kTail);
+  for (uint64_t iter = 1u; iter <= 12u; ++iter) {
+    umx::Loan<Aligned64> loan;
+    ASSERT_EQ(q64_pub.Loan(&loan), umx::Err::kOk);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(loan.data()) % 64u, 0u);
+    for (size_t k = 0u; k < 8u; ++k) {
+      loan->v[k] = iter * 100u + static_cast<uint64_t>(k);
+    }
+    ASSERT_EQ(loan.Send(), umx::Err::kOk);
+
+    umx::View<Aligned64> view;
+    ASSERT_EQ(q64_sub.TryRecvView(&view), umx::Err::kOk);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(view.data()) % 64u, 0u);
+    for (size_t k = 0u; k < 8u; ++k) {
+      ASSERT_EQ(view->v[k], iter * 100u + static_cast<uint64_t>(k));
+    }
+    view.Release();
+  }
+
+  /* Stack umx::Topic instances for 16B, 32B, 64B alignments */
+  umx::Topic<Aligned16, 1> cpp_state16;
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(cpp_state16.raw()->buf) % 16u, 0u);
+  auto sp16 = umx::Advertise(cpp_state16);
+  ASSERT_EQ(sp16.Publish(Aligned16{0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL}), umx::Err::kOk);
+  Aligned16 out16{};
+  ASSERT_EQ(umx::StateGet(cpp_state16, &out16), umx::Err::kOk);
+  ASSERT_EQ(out16.a, 0x1122334455667788ULL);
+  ASSERT_EQ(out16.b, 0x99AABBCCDDEEFF00ULL);
+
+  umx::Topic<Aligned16, 4, umx::Mode::kOverwrite> cpp_ovw16;
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(cpp_ovw16.raw()->buf) % 16u, 0u);
+  auto op16 = umx::Advertise(cpp_ovw16);
+  auto os16 = umx::Subscribe(cpp_ovw16, umx::Start::kOldest);
+  for (uint64_t i = 1u; i <= 10u; ++i) {
+    ASSERT_EQ(op16.Publish(Aligned16{i, i ^ 0xFFFFu}), umx::Err::kOk);
+  }
+  uint64_t last16 = 0u;
+  while (os16.TryRecv(&out16) == umx::Err::kOk) {
+    ASSERT_EQ(out16.b, out16.a ^ 0xFFFFu);
+    ASSERT_GT(out16.a, last16);
+    last16 = out16.a;
+  }
+  ASSERT_EQ(last16, 10u);
+
+  umx::Topic<Aligned32, 4, umx::Mode::kLossless> cpp_loss32;
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(cpp_loss32.raw()->buf) % 32u, 0u);
+  auto lp32 = umx::Advertise(cpp_loss32);
+  auto ls32 = umx::Subscribe(cpp_loss32, umx::Start::kOldest);
+  for (uint64_t i = 1u; i <= 8u; ++i) {
+    umx::Loan<Aligned32> loan;
+    ASSERT_EQ(lp32.Loan(&loan), umx::Err::kOk);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(loan.data()) % 32u, 0u);
+    for (size_t k = 0u; k < 4u; ++k) loan->v[k] = i + k;
+    ASSERT_EQ(loan.Send(), umx::Err::kOk);
+
+    umx::View<Aligned32> view;
+    ASSERT_EQ(ls32.TryRecvView(&view), umx::Err::kOk);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(view.data()) % 32u, 0u);
+    for (size_t k = 0u; k < 4u; ++k) ASSERT_EQ(view->v[k], i + k);
+    view.Release();
+  }
+
+  umx::Topic<Aligned64, 4, umx::Mode::kLossless> cpp_loss64;
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(cpp_loss64.raw()->buf) % 64u, 0u);
+  auto lp64 = umx::Advertise(cpp_loss64);
+  auto ls64 = umx::Subscribe(cpp_loss64, umx::Start::kOldest);
+  for (uint64_t i = 1u; i <= 8u; ++i) {
+    umx::Loan<Aligned64> loan;
+    ASSERT_EQ(lp64.Loan(&loan), umx::Err::kOk);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(loan.data()) % 64u, 0u);
+    for (size_t k = 0u; k < 8u; ++k) loan->v[k] = (i << 8u) | k;
+    ASSERT_EQ(loan.Send(), umx::Err::kOk);
+
+    umx::View<Aligned64> view;
+    ASSERT_EQ(ls64.TryRecvView(&view), umx::Err::kOk);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(view.data()) % 64u, 0u);
+    for (size_t k = 0u; k < 8u; ++k) ASSERT_EQ(view->v[k], (i << 8u) | k);
+    view.Release();
+  }
+
+  /* Stack C UMX_TOPIC_STORAGE(Aligned64, 4) round-trip + Loan/View alignment */
+  UMX_TOPIC_STORAGE(Aligned64, 4) st64;
+  const umx_topic_t *t64 = UMX_TOPIC_INIT(&st64, UMX_LOSSLESS);
+  ASSERT_NE(t64, nullptr);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(t64->buf) % 64u, 0u);
+
+  umx_pub_t c_pub = UMX_PUB_INIT;
+  umx_sub_t c_sub = UMX_SUB_INIT;
+  ASSERT_EQ(umx_open_pub(t64, &c_pub), UMX_OK);
+  ASSERT_EQ(umx_open_sub(t64, UMX_START_OLDEST, &c_sub), UMX_OK);
+  for (uint64_t i = 1u; i <= 8u; ++i) {
+    umx_loan_t c_loan = UMX_LOAN_INIT;
+    ASSERT_EQ(umx_loan(&c_pub, sizeof(Aligned64), &c_loan), UMX_OK);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(c_loan.payload) % 64u, 0u);
+    auto *dst = static_cast<Aligned64 *>(c_loan.payload);
+    for (size_t k = 0u; k < 8u; ++k) dst->v[k] = i * 10u + k;
+    ASSERT_EQ(umx_loan_send(&c_loan, sizeof(Aligned64)), UMX_OK);
+
+    umx_view_t c_view = UMX_VIEW_INIT;
+    ASSERT_EQ(umx_try_recv_view(&c_sub, &c_view), UMX_OK);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(c_view.payload) % 64u, 0u);
+    const auto *src = static_cast<const Aligned64 *>(c_view.payload);
+    for (size_t k = 0u; k < 8u; ++k) ASSERT_EQ(src->v[k], i * 10u + k);
+    ASSERT_EQ(umx_view_release(&c_view), UMX_OK);
+  }
+  ASSERT_EQ(umx_close_sub(&c_sub), UMX_OK);
+  ASSERT_EQ(umx_close_pub(&c_pub), UMX_OK);
+}
+
 }  // namespace
+

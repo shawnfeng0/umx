@@ -434,10 +434,17 @@ struct NonPodDtorGuard<TopicPtr, true> {
 #define UMX_DEFINE_BYTES(...)                UMX_DEFINE_BYTES_(UMX_NARG(__VA_ARGS__), __VA_ARGS__)
 
 /* Caller/struct-embedded zero-heap storage blocks; initialize once via UMX_TOPIC_INIT / UMX_BYTES_INIT before open. */
+#define UMX_RAM_STORAGE_SIZE \
+  ((sizeof(umx_state_pp_ram_t) > sizeof(umx_queue_ovw_ram_t)) \
+       ? sizeof(umx_state_pp_ram_t) : sizeof(umx_queue_ovw_ram_t))
+#define UMX_RAM_STORAGE_ALIGN \
+  ((UMX_ALIGNOF(umx_state_pp_ram_t) > UMX_ALIGNOF(umx_queue_ovw_ram_t)) \
+       ? UMX_ALIGNOF(umx_state_pp_ram_t) : UMX_ALIGNOF(umx_queue_ovw_ram_t))
+
 #define UMX_TOPIC_STORAGE(Type, depth) \
   struct { \
     umx_topic_t _desc; \
-    union { umx_state_pp_ram_t pp; umx_queue_ovw_ram_t q; } _ram; \
+    UMX_ALIGNAS(UMX_RAM_STORAGE_ALIGN) uint8_t _ram[UMX_RAM_STORAGE_SIZE]; \
     union { \
       uint32_t _align4; \
       Type _elem; \
@@ -451,7 +458,7 @@ struct NonPodDtorGuard<TopicPtr, true> {
 #define UMX_BYTES_STORAGE(bytes) \
   struct { \
     umx_topic_t _desc; \
-    umx_queue_ovw_ram_t _ram; \
+    UMX_ALIGNAS(UMX_ALIGNOF(umx_queue_ovw_ram_t)) uint8_t _ram[sizeof(umx_queue_ovw_ram_t)]; \
     union { \
       uint32_t _align4; \
       uint8_t _min_chk[((size_t)(bytes) >= 8u) ? 1u : (size_t)-1]; \

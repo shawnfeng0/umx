@@ -1,5 +1,6 @@
 #include <umx/topic.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -24,6 +26,11 @@ struct BenchObj {
   BenchObj(uint64_t i, const char *s) : id(i), text(s) {}
 };
 
+struct LatencyPct {
+  int64_t p50_ns;
+  int64_t p99_ns;
+};
+
 template <typename Fn>
 double MeasureNsPerOp(uint32_t iters, Fn &&fn) {
   auto t0 = std::chrono::steady_clock::now();
@@ -36,10 +43,25 @@ double MeasureNsPerOp(uint32_t iters, Fn &&fn) {
   return total_ns / static_cast<double>(iters);
 }
 
+template <typename Fn>
+LatencyPct MeasurePercentiles(uint32_t samples, Fn &&fn) {
+  std::vector<int64_t> lat(samples, 0);
+  for (uint32_t i = 0u; i < samples; ++i) {
+    auto t0 = std::chrono::steady_clock::now();
+    fn(i);
+    auto t1 = std::chrono::steady_clock::now();
+    lat[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+  }
+  std::sort(lat.begin(), lat.end());
+  size_t n = lat.size();
+  return LatencyPct{lat[(n * 50u) / 100u], lat[(n * 99u) / 100u]};
+}
+
 }  // namespace
 
 int main() {
-  constexpr uint32_t kIters = 100000u;
+  constexpr uint32_t kIters      = 100000u;
+  constexpr uint32_t kPctSamples = 10000u;
 
   {
     umx::Topic<BenchPod, 1> st;
@@ -50,11 +72,17 @@ int main() {
       in.a = i;
       (void)pub.Publish(in);
     });
+    LatencyPct pub_pct = MeasurePercentiles(kPctSamples, [&](uint32_t i) {
+      in.a = i;
+      (void)pub.Publish(in);
+    });
     double get_ns = MeasureNsPerOp(kIters, [&](uint32_t) {
       (void)umx::StateGet(st, &out);
     });
     (void)sub;
-    std::printf("STATE_PP   pub=%.1f ns/op  state_get=%.1f ns/op\n", pub_ns, get_ns);
+    std::printf("STATE_PP   pub=%.1f ns/op (p50=%lld p99=%lld ns)  state_get=%.1f ns/op\n",
+                pub_ns, static_cast<long long>(pub_pct.p50_ns),
+                static_cast<long long>(pub_pct.p99_ns), get_ns);
   }
 
   {
@@ -80,7 +108,14 @@ int main() {
       (void)pub.Publish(in);
       (void)sub.TryRecv(&out);
     });
-    std::printf("Q_OVERWRITE roundtrip=%.1f ns/op\n", pub_ns);
+    LatencyPct pct = MeasurePercentiles(kPctSamples, [&](uint32_t i) {
+      in.a = i;
+      (void)pub.Publish(in);
+      (void)sub.TryRecv(&out);
+    });
+    std::printf("Q_OVERWRITE roundtrip=%.1f ns/op (p50=%lld p99=%lld ns)\n",
+                pub_ns, static_cast<long long>(pct.p50_ns),
+                static_cast<long long>(pct.p99_ns));
   }
 
   {
@@ -93,7 +128,14 @@ int main() {
       (void)pub.Publish(in);
       (void)sub.TryRecv(&out);
     });
-    std::printf("Q_LOSSLESS  roundtrip=%.1f ns/op\n", ns);
+    LatencyPct pct = MeasurePercentiles(kPctSamples, [&](uint32_t i) {
+      in.a = i;
+      (void)pub.Publish(in);
+      (void)sub.TryRecv(&out);
+    });
+    std::printf("Q_LOSSLESS  roundtrip=%.1f ns/op (p50=%lld p99=%lld ns)\n",
+                ns, static_cast<long long>(pct.p50_ns),
+                static_cast<long long>(pct.p99_ns));
   }
 
   {
@@ -155,5 +197,115 @@ int main() {
                 us / static_cast<double>(kWakeIters), cnt.load());
   }
 
+  /* Multi-threaded 4P1C Overwrite throughput */
+  {
+    constexpr uint32_t kProducers = 4u;
+    constexpr uint32_t kPerProd   = 50000u;
+    constexpr uint32_t kTotalPub  = kProducers * kPerProd;
+    umx::Topic<BenchPod, 128, umx::Mode::kOverwrite> ovw;
+    auto sub = umx::Subscribe(ovw, umx::Start::kOldest);
+    std::atomic<bool> go{false};
+    std::atomic<uint32_t> producers_done{0u};
+    std::atomic<uint32_t> recv_cnt{0u};
+
+    std::vector<std::thread> writers;
+    writers.reserve(kProducers);
+    for (uint32_t p = 0u; p < kProducers; ++p) {
+      writers.emplace_back([&, p]() {
+        auto pub = umx::Advertise(ovw);
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        BenchPod item{p, 0u, 1u, 2u};
+        for (uint32_t i = 0u; i < kPerProd; ++i) {
+          item.b = i;
+          while (pub.Publish(item) == umx::Err::kBusy) {
+            std::this_thread::yield();
+          }
+        }
+        producers_done.fetch_add(1u, std::memory_order_release);
+      });
+    }
+
+    std::thread reader([&]() {
+      BenchPod out{};
+      uint32_t n = 0u;
+      while (producers_done.load(std::memory_order_acquire) < kProducers || sub.HasData()) {
+        if (sub.TryRecv(&out) == umx::Err::kOk) {
+          ++n;
+        } else {
+          std::this_thread::yield();
+        }
+      }
+      recv_cnt.store(n, std::memory_order_release);
+    });
+
+    auto t0 = std::chrono::steady_clock::now();
+    go.store(true, std::memory_order_release);
+    for (auto &w : writers) w.join();
+    reader.join();
+    auto t1 = std::chrono::steady_clock::now();
+    double sec = std::chrono::duration<double>(t1 - t0).count();
+    double mops = (static_cast<double>(kTotalPub) / 1e6) / (sec > 0.0 ? sec : 1e-9);
+    std::printf("MT_4P1C_OVERWRITE  %.2f Mops/s (pub=%u recv=%u dropped_bytes=%u)\n",
+                mops, kTotalPub, recv_cnt.load(std::memory_order_acquire),
+                sub.DroppedBytes());
+  }
+
+  /* Multi-threaded 2P2C Competing queue throughput */
+  {
+    constexpr uint32_t kProducers = 2u;
+    constexpr uint32_t kConsumers = 2u;
+    constexpr uint32_t kPerProd   = 50000u;
+    constexpr uint32_t kTotalMsgs = kProducers * kPerProd;
+    umx::Topic<BenchPod, 128, umx::Mode::kCompeting> cq;
+    std::atomic<bool> go{false};
+    std::atomic<uint32_t> consumed{0u};
+
+    std::vector<std::thread> writers;
+    std::vector<std::thread> readers;
+    writers.reserve(kProducers);
+    readers.reserve(kConsumers);
+    for (uint32_t p = 0u; p < kProducers; ++p) {
+      writers.emplace_back([&, p]() {
+        auto pub = umx::Advertise(cq);
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        BenchPod item{p, 0u, 3u, 4u};
+        for (uint32_t i = 0u; i < kPerProd; ++i) {
+          item.b = i;
+          while (pub.Publish(item) == umx::Err::kFull) {
+            std::this_thread::yield();
+          }
+        }
+      });
+    }
+    for (uint32_t c = 0u; c < kConsumers; ++c) {
+      readers.emplace_back([&]() {
+        auto sub = umx::Subscribe(cq, umx::Start::kOldest);
+        BenchPod out{};
+        while (consumed.load(std::memory_order_acquire) < kTotalMsgs) {
+          if (sub.TryRecv(&out) == umx::Err::kOk) {
+            consumed.fetch_add(1u, std::memory_order_acq_rel);
+          } else {
+            std::this_thread::yield();
+          }
+        }
+      });
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    go.store(true, std::memory_order_release);
+    for (auto &w : writers) w.join();
+    for (auto &r : readers) r.join();
+    auto t1 = std::chrono::steady_clock::now();
+    double sec = std::chrono::duration<double>(t1 - t0).count();
+    double mops = (static_cast<double>(kTotalMsgs) / 1e6) / (sec > 0.0 ? sec : 1e-9);
+    std::printf("MT_2P2C_COMPETING  %.2f Mops/s (msgs=%u)\n",
+                mops, consumed.load(std::memory_order_acquire));
+  }
+
   return 0;
 }
+
