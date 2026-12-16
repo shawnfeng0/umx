@@ -759,6 +759,168 @@ TEST(BackpressureHardeningTest, PathologicalGeometryMinCapOddSizesAlign128HugeAn
   }
 }
 
+TEST(BackpressureHardeningTest, OverwriteBytesUndersizePreservesCursorAndReclaimFastForwardContention) {
+  /* Part 1: OVERWRITE BytesTopic undersize dst returns kSize, populates out_len, preserves cursor */
+  {
+    umx::BytesTopic<64, umx::Mode::kOverwrite> obq;
+    auto pub = umx::Advertise(obq);
+    auto sub = umx::Subscribe(obq, umx::Start::kOldest);
+
+    const uint8_t payload[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    ASSERT_EQ(pub.Publish(payload, sizeof(payload)), umx::Err::kOk);
+
+    uint8_t small[8] = {};
+    uint32_t needed = 0u;
+    ASSERT_EQ(sub.TryRecv(small, sizeof(small), &needed), umx::Err::kSize);
+    ASSERT_EQ(needed, sizeof(payload));
+    ASSERT_TRUE(sub.HasData());
+
+    uint8_t full[32] = {};
+    uint32_t rlen = 0u;
+    ASSERT_EQ(sub.TryRecv(full, sizeof(full), &rlen), umx::Err::kOk);
+    ASSERT_EQ(rlen, sizeof(payload));
+    ASSERT_EQ(std::memcmp(full, payload, sizeof(payload)), 0);
+    ASSERT_FALSE(sub.HasData());
+  }
+
+  /* Part 2: Concurrent fast-forward (> cap/2 large frames) + small frames contention on BytesTopic<96, kLossless> */
+  {
+    umx::BytesTopic<96, umx::Mode::kLossless> bq;
+    static constexpr uint32_t kProds = 2u, kPerProd = 250u, kTotal = kProds * kPerProd;
+
+    auto s_copy = umx::Subscribe(bq, umx::Start::kOldest);
+    auto s_view = umx::Subscribe(bq, umx::Start::kOldest);
+
+    std::vector<std::thread> producers;
+    for (uint32_t p = 0u; p < kProds; ++p) {
+      producers.emplace_back([&, p]() {
+        auto pub = umx::Advertise(bq);
+        uint8_t buf[60] = {};
+        for (uint32_t seq = 1u; seq <= kPerProd; ++seq) {
+          uint32_t len = ((seq % 3u) == 0u) ? 56u : 12u;
+          std::memcpy(buf, &p, sizeof(p));
+          std::memcpy(buf + 4u, &seq, sizeof(seq));
+          for (uint32_t k = 8u; k < len; ++k) {
+            buf[k] = static_cast<uint8_t>((p * 17u + seq + k) & 0xFFu);
+          }
+          while (pub.Publish(buf, len) == umx::Err::kFull) {
+            std::this_thread::yield();
+          }
+        }
+      });
+    }
+
+    auto verify_buf = [](const uint8_t *data, uint32_t len, uint32_t expected[kProds]) {
+      ASSERT_TRUE(len == 12u || len == 56u);
+      uint32_t pid = 0u, seq = 0u;
+      std::memcpy(&pid, data, sizeof(pid));
+      std::memcpy(&seq, data + 4u, sizeof(seq));
+      ASSERT_LT(pid, kProds);
+      ASSERT_EQ(seq, expected[pid]);
+      for (uint32_t k = 8u; k < len; ++k) {
+        ASSERT_EQ(data[k], static_cast<uint8_t>((pid * 17u + seq + k) & 0xFFu));
+      }
+      ++expected[pid];
+    };
+
+    std::thread tc([&]() {
+      uint32_t expected[kProds] = {1u, 1u};
+      uint8_t rx[64] = {};
+      for (uint32_t got = 0u; got < kTotal;) {
+        uint32_t rlen = 0u;
+        umx::Err rc = s_copy.TryRecv(rx, sizeof(rx), &rlen);
+        if (rc == umx::Err::kOk) {
+          verify_buf(rx, rlen, expected);
+          ++got;
+        } else {
+          ASSERT_EQ(rc, umx::Err::kEmpty);
+          std::this_thread::yield();
+        }
+      }
+    });
+
+    std::thread tv([&]() {
+      uint32_t expected[kProds] = {1u, 1u};
+      for (uint32_t got = 0u; got < kTotal;) {
+        umx::BytesView bv;
+        umx::Err rc = s_view.TryRecvView(&bv);
+        if (rc == umx::Err::kOk) {
+          verify_buf(bv.data(), bv.size(), expected);
+          bv.Release();
+          ++got;
+        } else {
+          ASSERT_EQ(rc, umx::Err::kEmpty);
+          std::this_thread::yield();
+        }
+      }
+    });
+
+    for (auto &pt : producers) pt.join();
+    tc.join();
+    tv.join();
+  }
+
+  /* Part 3: Heavy pin-vs-reclaim Dekker Pass-2 contention on small-depth COMPETING queue */
+  {
+    umx::Topic<uint32_t, 4, umx::Mode::kCompeting> cq;
+    constexpr uint32_t kProds = 2u, kPerProd = 400u, kTotal = kProds * kPerProd;
+    std::atomic<uint32_t> consumed{0u};
+    std::atomic<uint64_t> sum{0u};
+
+    std::vector<std::thread> consumers;
+    for (int c = 0; c < 4; ++c) {
+      consumers.emplace_back([&, c]() {
+        auto sub = umx::Subscribe(cq, umx::Start::kOldest);
+        bool use_view = ((c & 1) == 0);
+        while (consumed.load(std::memory_order_acquire) < kTotal) {
+          if (use_view) {
+            umx::View<uint32_t> v;
+            umx::Err rc = sub.TryRecvView(&v);
+            if (rc == umx::Err::kOk) {
+              sum.fetch_add(*v, std::memory_order_relaxed);
+              v.Release();
+              consumed.fetch_add(1u, std::memory_order_acq_rel);
+            } else {
+              ASSERT_EQ(rc, umx::Err::kEmpty);
+              std::this_thread::yield();
+            }
+          } else {
+            uint32_t val = 0u;
+            umx::Err rc = sub.TryRecv(&val);
+            if (rc == umx::Err::kOk) {
+              sum.fetch_add(val, std::memory_order_relaxed);
+              consumed.fetch_add(1u, std::memory_order_acq_rel);
+            } else {
+              ASSERT_EQ(rc, umx::Err::kEmpty);
+              std::this_thread::yield();
+            }
+          }
+        }
+      });
+    }
+
+    std::vector<std::thread> producers;
+    for (uint32_t p = 0u; p < kProds; ++p) {
+      producers.emplace_back([&, p]() {
+        auto pub = umx::Advertise(cq);
+        for (uint32_t i = 1u; i <= kPerProd; ++i) {
+          uint32_t val = p * kPerProd + i;
+          while (pub.Publish(val) == umx::Err::kFull) {
+            std::this_thread::yield();
+          }
+        }
+      });
+    }
+
+    for (auto &pt : producers) pt.join();
+    for (auto &ct : consumers) ct.join();
+    ASSERT_EQ(consumed.load(std::memory_order_acquire), kTotal);
+    ASSERT_EQ(sum.load(std::memory_order_relaxed),
+              static_cast<uint64_t>(kTotal) * (kTotal + 1u) / 2u);
+  }
+}
+
 }  // namespace
+
 
 

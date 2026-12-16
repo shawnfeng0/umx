@@ -421,5 +421,191 @@ TEST(StateEngineTest, StateObjHighContentionMultiWriterMultiReaderStress) {
   ASSERT_EQ(so_live.load(std::memory_order_acquire), 0);
 }
 
+TEST(StateEngineTest, StateSubscriberMoveRelocationPreservesGenAndEmptyMoveClosesOld) {
+  /* 1. STATE_PP Subscriber move-construct & move-assign preserve generation cursor */
+  {
+    umx::Topic<PpSample, 1> st;
+    auto pub = umx::Advertise(st);
+    ASSERT_EQ(pub.Publish(PpSample{1u, 1.0f, 1u ^ 0xA5A5u}), umx::Err::kOk);
+
+    auto sub1 = umx::Subscribe(st, umx::Start::kOldest);
+    PpSample out{};
+    ASSERT_EQ(sub1.TryRecv(&out), umx::Err::kOk);
+    ASSERT_EQ(out.seq, 1u);
+    ASSERT_EQ(sub1.TryRecv(&out), umx::Err::kEmpty);
+
+    umx::Subscriber<PpSample> sub2(std::move(sub1));
+    ASSERT_FALSE(sub1.valid());
+    ASSERT_TRUE(sub2.valid());
+    ASSERT_FALSE(sub2.HasData());
+    ASSERT_EQ(sub2.TryRecv(&out), umx::Err::kEmpty);
+
+    ASSERT_EQ(pub.Publish(PpSample{2u, 2.0f, 2u ^ 0xA5A5u}), umx::Err::kOk);
+    ASSERT_TRUE(sub2.HasData());
+    ASSERT_EQ(sub2.TryRecv(&out), umx::Err::kOk);
+    ASSERT_EQ(out.seq, 2u);
+
+    auto sub3 = umx::Subscribe(st, umx::Start::kOldest);
+    sub3 = std::move(sub2);
+    ASSERT_FALSE(sub2.valid());
+    ASSERT_TRUE(sub3.valid());
+    ASSERT_EQ(sub3.TryRecv(&out), umx::Err::kEmpty);
+
+    ASSERT_EQ(pub.Publish(PpSample{3u, 3.0f, 3u ^ 0xA5A5u}), umx::Err::kOk);
+    ASSERT_EQ(sub3.TryRecv(&out), umx::Err::kOk);
+    ASSERT_EQ(out.seq, 3u);
+
+    /* Move-assigning an empty default Subscriber onto an active State Subscriber closes cleanly */
+    umx::Subscriber<PpSample> empty_sub;
+    ASSERT_FALSE(empty_sub.valid());
+    sub3 = std::move(empty_sub);
+    ASSERT_FALSE(sub3.valid());
+    ASSERT_EQ(sub3.TryRecv(&out), umx::Err::kInvalid);
+  }
+
+  /* 2. STATE_OBJ Subscriber move-construct & move-assign preserve generation cursor */
+  {
+    umx::Topic<std::string, 1> st_obj;
+    auto pub = umx::Advertise(st_obj);
+    ASSERT_EQ(pub.Emplace("gen_1"), umx::Err::kOk);
+
+    auto s1 = umx::Subscribe(st_obj, umx::Start::kOldest);
+    std::string out;
+    ASSERT_EQ(s1.TryRecv(&out), umx::Err::kOk);
+    ASSERT_EQ(out, "gen_1");
+
+    umx::Subscriber<std::string> s2(std::move(s1));
+    ASSERT_FALSE(s1.valid());
+    ASSERT_TRUE(s2.valid());
+    ASSERT_EQ(s2.TryRecv(&out), umx::Err::kEmpty);
+
+    ASSERT_EQ(pub.Emplace("gen_2"), umx::Err::kOk);
+    ASSERT_EQ(s2.TryRecv(&out), umx::Err::kOk);
+    ASSERT_EQ(out, "gen_2");
+
+    umx::Subscriber<std::string> empty_obj_sub;
+    s2 = std::move(empty_obj_sub);
+    ASSERT_FALSE(s2.valid());
+    ASSERT_EQ(s2.TryRecv(&out), umx::Err::kInvalid);
+  }
+
+  /* 3. Move-assigning empty Subscriber onto stalled LOSSLESS Subscriber closes old & unblocks queue */
+  {
+    umx::Topic<uint32_t, 4, umx::Mode::kLossless> lq;
+    auto pub = umx::Advertise(lq);
+    auto fast = umx::Subscribe(lq, umx::Start::kOldest);
+    auto slow = umx::Subscribe(lq, umx::Start::kOldest);
+
+    for (uint32_t i = 1u; i <= 4u; ++i) ASSERT_EQ(pub.Publish(i), umx::Err::kOk);
+    for (uint32_t i = 1u; i <= 4u; ++i) {
+      uint32_t v = 0u;
+      ASSERT_EQ(fast.TryRecv(&v), umx::Err::kOk);
+      ASSERT_EQ(v, i);
+    }
+    ASSERT_EQ(pub.Publish(5u), umx::Err::kFull);
+
+    umx::Subscriber<uint32_t> empty_q;
+    slow = std::move(empty_q);
+    ASSERT_FALSE(slow.valid());
+    ASSERT_EQ(pub.Publish(5u), umx::Err::kOk);
+    uint32_t v = 0u;
+    ASSERT_EQ(fast.TryRecv(&v), umx::Err::kOk);
+    ASSERT_EQ(v, 5u);
+  }
+}
+
+TEST(StateEngineTest, StateObjDeterministicWritingBitReturnsBusyWithoutBlockingReaders) {
+  static std::mutex              wb_mtx;
+  static std::condition_variable wb_cv;
+  static std::atomic<bool>       wb_entered{false};
+  static std::atomic<bool>       wb_release{false};
+  static std::atomic<int>        wb_live{0};
+  static std::atomic<int>        wb_ctors{0};
+  static std::atomic<int>        wb_dtors{0};
+
+  wb_entered.store(false, std::memory_order_relaxed);
+  wb_release.store(false, std::memory_order_relaxed);
+  wb_live.store(0, std::memory_order_relaxed);
+  wb_ctors.store(0, std::memory_order_relaxed);
+  wb_dtors.store(0, std::memory_order_relaxed);
+
+  struct StalledCtorObj {
+    uint32_t    id = 0u;
+    std::string label;
+
+    StalledCtorObj() noexcept {
+      wb_live.fetch_add(1, std::memory_order_relaxed);
+      wb_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    StalledCtorObj(uint32_t i, const char *l) noexcept : id(i), label(l) {
+      wb_live.fetch_add(1, std::memory_order_relaxed);
+      wb_ctors.fetch_add(1, std::memory_order_relaxed);
+      if (i == 999u) {
+        std::unique_lock<std::mutex> lk(wb_mtx);
+        wb_entered.store(true, std::memory_order_release);
+        wb_cv.notify_all();
+        wb_cv.wait(lk, []() { return wb_release.load(std::memory_order_acquire); });
+      }
+    }
+    StalledCtorObj(const StalledCtorObj &o) noexcept : id(o.id), label(o.label) {
+      wb_live.fetch_add(1, std::memory_order_relaxed);
+      wb_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    StalledCtorObj(StalledCtorObj &&o) noexcept : id(o.id), label(std::move(o.label)) {
+      wb_live.fetch_add(1, std::memory_order_relaxed);
+      wb_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    StalledCtorObj &operator=(const StalledCtorObj &o) noexcept = default;
+    StalledCtorObj &operator=(StalledCtorObj &&o) noexcept = default;
+    ~StalledCtorObj() noexcept {
+      wb_live.fetch_sub(1, std::memory_order_relaxed);
+      wb_dtors.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  {
+    umx::Topic<StalledCtorObj, 1> topic;
+    auto pub1 = umx::Advertise(topic);
+    auto pub2 = umx::Advertise(topic);
+    auto sub  = umx::Subscribe(topic, umx::Start::kOldest);
+
+    ASSERT_EQ(pub1.Emplace(1u, "initial"), umx::Err::kOk);
+
+    std::thread writer1([&]() {
+      ASSERT_EQ(pub1.Emplace(999u, "stalled_writer"), umx::Err::kOk);
+    });
+
+    {
+      std::unique_lock<std::mutex> lk(wb_mtx);
+      wb_cv.wait(lk, []() { return wb_entered.load(std::memory_order_acquire); });
+    }
+
+    /* Writer 1 holds UMX_OBJ_WRITING_BIT -> Writer 2 must deterministically get kBusy */
+    ASSERT_EQ(pub2.Emplace(1000u, "contender"), umx::Err::kBusy);
+
+    /* Readers must NEVER observe kBusy while Writer 1 is constructing */
+    StalledCtorObj got;
+    ASSERT_EQ(umx::StateGet(topic, &got), umx::Err::kOk);
+    ASSERT_EQ(got.id, 1u);
+    ASSERT_EQ(got.label, "initial");
+    ASSERT_EQ(sub.TryRecv(&got), umx::Err::kOk);
+    ASSERT_EQ(got.id, 1u);
+
+    {
+      std::lock_guard<std::mutex> lk(wb_mtx);
+      wb_release.store(true, std::memory_order_release);
+    }
+    wb_cv.notify_all();
+    writer1.join();
+
+    ASSERT_EQ(sub.TryRecv(&got), umx::Err::kOk);
+    ASSERT_EQ(got.id, 999u);
+    ASSERT_EQ(got.label, "stalled_writer");
+  }
+  ASSERT_EQ(wb_ctors.load(std::memory_order_acquire), wb_dtors.load(std::memory_order_acquire));
+  ASSERT_EQ(wb_live.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
+
 

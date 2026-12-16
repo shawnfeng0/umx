@@ -780,4 +780,188 @@ TEST(LostWakeupAndDeadlockTest, MultiLockStripeHierarchyChurnEvictReclaimAndWait
   ASSERT_GT(total_rx.load(std::memory_order_relaxed), 0u);
 }
 
+TEST(LostWakeupAndDeadlockTest, CompetingRecvFailureRelaysWakeupToPeerWaiter) {
+  /* Part 1: BytesTopic<64, kCompeting> umx_recv UMX_ERR_SIZE relays wakeup to peer waiter */
+  umx::BytesTopic<64, umx::Mode::kCompeting> cq;
+  auto pub = umx::Advertise(cq);
+
+  for (uint32_t round = 0u; round < 20u; ++round) {
+    std::atomic<uint32_t> ready{0u};
+    std::atomic<bool>     peer_got{false};
+    std::atomic<bool>     small_hit_size{false};
+    bool small_first = ((round & 1u) == 0u);
+
+    auto run_small = [&]() {
+      auto sub = umx::Subscribe(cq, umx::Start::kOldest);
+      ready.fetch_add(1u, std::memory_order_acq_rel);
+      uint8_t tiny[4] = {};
+      uint32_t needed = 0u;
+      umx::Err rc = sub.Recv(tiny, sizeof(tiny), &needed, UMX_MS(200));
+      if (rc == umx::Err::kSize) {
+        ASSERT_EQ(needed, 16u);
+        small_hit_size.store(true, std::memory_order_release);
+      } else {
+        ASSERT_EQ(rc, umx::Err::kTimeout);
+      }
+    };
+
+    auto run_peer = [&]() {
+      auto sub = umx::Subscribe(cq, umx::Start::kOldest);
+      ready.fetch_add(1u, std::memory_order_acq_rel);
+      uint8_t big[32] = {};
+      uint32_t rlen = 0u;
+      ASSERT_EQ(sub.Recv(big, sizeof(big), &rlen, UMX_MS(2000)), umx::Err::kOk);
+      ASSERT_EQ(rlen, 16u);
+      uint32_t seq = 0u;
+      std::memcpy(&seq, big, sizeof(seq));
+      ASSERT_EQ(seq, round + 1u);
+      peer_got.store(true, std::memory_order_release);
+    };
+
+    std::thread t1, t2;
+    if (small_first) {
+      t1 = std::thread(run_small);
+      while (ready.load(std::memory_order_acquire) < 1u) std::this_thread::yield();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      t2 = std::thread(run_peer);
+    } else {
+      t1 = std::thread(run_peer);
+      while (ready.load(std::memory_order_acquire) < 1u) std::this_thread::yield();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      t2 = std::thread(run_small);
+    }
+    while (ready.load(std::memory_order_acquire) < 2u) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+
+    uint8_t payload[16] = {};
+    uint32_t seq = round + 1u;
+    std::memcpy(payload, &seq, sizeof(seq));
+    ASSERT_EQ(pub.Publish(payload, sizeof(payload)), umx::Err::kOk);
+
+    /* Ensure the peer ALWAYS receives the frame, then wake any still-waiting tiny worker with a 4B stop frame */
+    auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!peer_got.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl) {
+      std::this_thread::yield();
+    }
+    ASSERT_TRUE(peer_got.load(std::memory_order_acquire));
+    if (!small_hit_size.load(std::memory_order_acquire)) {
+      /* If peer woke first, tiny worker will time out cleanly or get woken by a 16B sentinel */
+      ASSERT_EQ(pub.Publish(payload, sizeof(payload)), umx::Err::kOk);
+    }
+    t1.join();
+    t2.join();
+
+    /* Drain any residual sentinel frame before next round */
+    auto drain = umx::Subscribe(cq, umx::Start::kOldest);
+    uint8_t tmp[32] = {};
+    uint32_t tmp_len = 0u;
+    while (drain.TryRecv(tmp, sizeof(tmp), &tmp_len) == umx::Err::kOk) {
+    }
+  }
+}
+
+TEST(LostWakeupAndDeadlockTest, ContinuousSpuriousWakeupHonorsTotalTimeoutBudget) {
+  /* Part 1: Repeated Loan+Cancel spurious wakeups on LOSSLESS must still honor timeout_ms on Wait & umx_wait_any */
+  {
+    umx::BytesTopic<64, umx::Mode::kLossless> bq;
+    auto sub = umx::Subscribe(bq, umx::Start::kOldest);
+    std::atomic<bool> stop{false};
+
+    std::thread cancel_storm([&]() {
+      auto pub = umx::Advertise(bq);
+      while (!stop.load(std::memory_order_acquire)) {
+        umx::BytesLoan l;
+        if (pub.Loan(12u, &l) == umx::Err::kOk) {
+          l.Cancel();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    });
+
+    auto t0 = std::chrono::steady_clock::now();
+    ASSERT_EQ(sub.Wait(UMX_MS(35)), umx::Err::kTimeout);
+    auto w_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    ASSERT_GE(w_ms, 25);
+    ASSERT_LT(w_ms, 500);
+
+    umx_waitset_t ws = UMX_WAITSET_INIT;
+    ASSERT_EQ(umx_waitset_init(&ws), UMX_OK);
+    umx_poll_item_t items[1] = { UMX_POLL_ITEM(sub.native_handle()) };
+    size_t ready = 99u;
+    auto t1 = std::chrono::steady_clock::now();
+    ASSERT_EQ(umx_wait_any(&ws, items, 1u, UMX_MS(35), &ready), UMX_ERR_TIMEOUT);
+    auto p_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t1).count();
+    ASSERT_EQ(ready, 0u);
+    ASSERT_FALSE(items[0].ready);
+    ASSERT_GE(p_ms, 25);
+    ASSERT_LT(p_ms, 500);
+    ASSERT_EQ(umx_waitset_destroy(&ws), UMX_OK);
+
+    stop.store(true, std::memory_order_release);
+    cancel_storm.join();
+  }
+
+  /* Part 2: COMPETING rapid steal storm honors bounded total timeout in umx_recv & umx_recv_copy_internal */
+  {
+    umx::Topic<uint32_t, 8, umx::Mode::kCompeting> cq;
+    auto waiter_sub = umx::Subscribe(cq, umx::Start::kOldest);
+    std::atomic<bool> stop{false};
+
+    std::thread churner([&]() {
+      auto pub = umx::Advertise(cq);
+      auto thief = umx::Subscribe(cq, umx::Start::kOldest);
+      uint32_t seq = 1u, tmp = 0u;
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)pub.Publish(seq++);
+        (void)thief.TryRecv(&tmp);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+
+    auto t0 = std::chrono::steady_clock::now();
+    uint32_t out = 0u;
+    umx::Err rc = waiter_sub.Recv(&out, UMX_MS(40));
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kTimeout);
+    ASSERT_LT(elapsed, 500);
+
+    stop.store(true, std::memory_order_release);
+    churner.join();
+  }
+
+  /* Part 3: Non-POD COMPETING umx_recv_copy_internal bounded timeout under rapid publish+steal */
+  {
+    umx::Topic<std::string, 8, umx::Mode::kCompeting> nq;
+    auto waiter_sub = umx::Subscribe(nq, umx::Start::kOldest);
+    std::atomic<bool> stop{false};
+
+    std::thread churner([&]() {
+      auto pub = umx::Advertise(nq);
+      auto thief = umx::Subscribe(nq, umx::Start::kOldest);
+      std::string tmp;
+      uint32_t seq = 1u;
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)pub.Emplace("s_" + std::to_string(seq++));
+        (void)thief.TryRecv(&tmp);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::string out;
+    umx::Err rc = waiter_sub.Recv(&out, UMX_MS(40));
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    ASSERT_TRUE(rc == umx::Err::kOk || rc == umx::Err::kTimeout);
+    ASSERT_LT(elapsed, 500);
+
+    stop.store(true, std::memory_order_release);
+    churner.join();
+  }
+}
+
 }  // namespace
+

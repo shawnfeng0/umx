@@ -638,6 +638,117 @@ TEST(ObjectTopicTest, ConcurrentNonPodLosslessBroadcastAndCompetingMoveOnlyStres
   ASSERT_EQ(comp_dtors.load(std::memory_order_acquire), static_cast<int>(kCTotal));
 }
 
+TEST(ObjectTopicTest, OverAlignedNonPodAndWrappedTopicDtorCleanup) {
+  static std::atomic<int> anp_live{0};
+  static std::atomic<int> anp_ctors{0};
+  static std::atomic<int> anp_dtors{0};
+  anp_live.store(0, std::memory_order_relaxed);
+  anp_ctors.store(0, std::memory_order_relaxed);
+  anp_dtors.store(0, std::memory_order_relaxed);
+
+  struct alignas(64) AlignedNonPod {
+    uint64_t    id = 0u;
+    std::string tag;
+
+    AlignedNonPod() noexcept {
+      anp_live.fetch_add(1, std::memory_order_relaxed);
+      anp_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    AlignedNonPod(uint64_t i, std::string t) noexcept : id(i), tag(std::move(t)) {
+      anp_live.fetch_add(1, std::memory_order_relaxed);
+      anp_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    AlignedNonPod(const AlignedNonPod &o) noexcept : id(o.id), tag(o.tag) {
+      anp_live.fetch_add(1, std::memory_order_relaxed);
+      anp_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    AlignedNonPod(AlignedNonPod &&o) noexcept : id(o.id), tag(std::move(o.tag)) {
+      anp_live.fetch_add(1, std::memory_order_relaxed);
+      anp_ctors.fetch_add(1, std::memory_order_relaxed);
+    }
+    AlignedNonPod &operator=(const AlignedNonPod &o) noexcept = default;
+    AlignedNonPod &operator=(AlignedNonPod &&o) noexcept = default;
+    ~AlignedNonPod() noexcept {
+      anp_live.fetch_sub(1, std::memory_order_relaxed);
+      anp_dtors.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+  static_assert(alignof(AlignedNonPod) == 64u, "AlignedNonPod must be 64-byte aligned");
+
+  {
+    /* STATE_OBJ with 64-byte aligned non-POD */
+    umx::Topic<AlignedNonPod, 1> st;
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(st.raw()->buf) % 64u, 0u);
+    auto sp = umx::Advertise(st);
+    ASSERT_EQ(sp.Emplace(10u, "st64_a"), umx::Err::kOk);
+    ASSERT_EQ(sp.Emplace(20u, "st64_b"), umx::Err::kOk);
+    AlignedNonPod sout;
+    ASSERT_EQ(umx::StateGet(st, &sout), umx::Err::kOk);
+    ASSERT_EQ(sout.id, 20u);
+    ASSERT_EQ(sout.tag, "st64_b");
+
+    /* LOSSLESS with 64-byte aligned non-POD + TryRecvView alignment check across physical wrap */
+    umx::Topic<AlignedNonPod, 3, umx::Mode::kLossless> lq;
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(lq.raw()->buf) % 64u, 0u);
+    auto lp = umx::Advertise(lq);
+    auto ls = umx::Subscribe(lq, umx::Start::kOldest);
+    for (uint64_t i = 1u; i <= 7u; ++i) {
+      ASSERT_EQ(lp.Emplace(i, "lq64_" + std::to_string(i)), umx::Err::kOk);
+      umx::View<AlignedNonPod> v;
+      ASSERT_EQ(ls.TryRecvView(&v), umx::Err::kOk);
+      ASSERT_EQ(reinterpret_cast<uintptr_t>(v.data()) % 64u, 0u);
+      ASSERT_EQ(v->id, i);
+      ASSERT_EQ(v->tag, "lq64_" + std::to_string(i));
+      v.Release();
+    }
+    /* Leave 2 unconsumed items spanning physical wrap for ~Topic() cleanup */
+    ASSERT_EQ(lp.Emplace(8u, "unconsumed_wrap_8"), umx::Err::kOk);
+    ASSERT_EQ(lp.Emplace(9u, "unconsumed_wrap_9"), umx::Err::kOk);
+
+    /* COMPETING with 64-byte aligned non-POD + unconsumed wrap cleanup */
+    umx::Topic<AlignedNonPod, 3, umx::Mode::kCompeting> cq;
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(cq.raw()->buf) % 64u, 0u);
+    auto cp = umx::Advertise(cq);
+    auto cs = umx::Subscribe(cq, umx::Start::kOldest);
+    for (uint64_t i = 1u; i <= 5u; ++i) {
+      ASSERT_EQ(cp.Emplace(i, "cq64_" + std::to_string(i)), umx::Err::kOk);
+      AlignedNonPod out;
+      ASSERT_EQ(cs.TryRecv(&out), umx::Err::kOk);
+      ASSERT_EQ(out.id, i);
+    }
+    ASSERT_EQ(cp.Emplace(6u, "cq_left_6"), umx::Err::kOk);
+    ASSERT_EQ(cp.Emplace(7u, "cq_left_7"), umx::Err::kOk);
+  }
+  ASSERT_EQ(anp_ctors.load(std::memory_order_acquire), anp_dtors.load(std::memory_order_acquire));
+  ASSERT_EQ(anp_live.load(std::memory_order_acquire), 0);
+
+  /* Wrapped Lossless non-POD topic destroyed with FREE gap + unconsumed slots */
+  ObjPayload::Reset();
+  {
+    umx::Topic<ObjPayload, 5, umx::Mode::kLossless> topic;
+    auto pub = umx::Advertise(topic);
+    auto sub = umx::Subscribe(topic, umx::Start::kOldest);
+    for (uint32_t i = 1u; i <= 7u; ++i) {
+      ASSERT_EQ(pub.Emplace(i, "wrap_" + std::to_string(i)), umx::Err::kOk);
+      ObjPayload out;
+      ASSERT_EQ(sub.TryRecv(&out), umx::Err::kOk);
+    }
+    /* Advance write_pos by one uncommitted FREE slot manually before committing 2 more items
+     * to verify umx_queue_destroy_nonpod skips FREE slots via fixed_stride without leaking later items */
+    auto *q = static_cast<umx_queue_ram_t *>(topic.raw()->ram);
+    umx_pos_t stride = topic.raw()->cap_bytes / 5u;
+    umx_pos_t wp = q->write_pos.load(std::memory_order_relaxed);
+    q->write_pos.store((wp + stride) % topic.raw()->pos_mod, std::memory_order_release);
+
+    ASSERT_EQ(pub.Emplace(100u, "after_free_gap_1"), umx::Err::kOk);
+    ASSERT_EQ(pub.Emplace(101u, "after_free_gap_2"), umx::Err::kOk);
+  }
+  ASSERT_EQ(ObjPayload::ctors.load(std::memory_order_acquire),
+            ObjPayload::dtors.load(std::memory_order_acquire));
+  ASSERT_EQ(ObjPayload::live.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
+
 
 

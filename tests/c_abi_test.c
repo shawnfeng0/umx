@@ -290,6 +290,38 @@ int main(void) {
   CHECK(umx_close_sub(&blk_s) == UMX_OK);
   CHECK(umx_close_pub(&blk_p) == UMX_OK);
 
+  /* 11. Exhaustive umx_topic_init_internal defensive validation & zero-topic rejection */
+  umx_topic_t raw_desc;
+  umx_queue_ovw_ram_t raw_ram;
+  uint8_t raw_buf[128];
+  CHECK(umx_topic_init_internal(NULL, &raw_ram, raw_buf, 64u, 4u, 4u, 4u, UMX_OVERWRITE) == NULL);
+  CHECK(umx_topic_init_internal(&raw_desc, NULL, raw_buf, 64u, 4u, 4u, 4u, UMX_OVERWRITE) == NULL);
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, NULL, 64u, 4u, 4u, 4u, UMX_OVERWRITE) == NULL);
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 2u, 4u, 4u, 4u, UMX_OVERWRITE) == NULL);
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 64u, 4u, 0u, 4u, UMX_OVERWRITE) == NULL);
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 64u, 4u, 3u, 4u, UMX_OVERWRITE) == NULL);
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 64u, 4u, 6u, 4u, UMX_OVERWRITE) == NULL);
+  /* State mismatched buf_bytes (2 * 4 != 12) */
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 12u, 4u, 4u, 1u, UMX_OVERWRITE) == NULL);
+  /* Queue mismatched buf_bytes (4 * 8 != 28) */
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 28u, 4u, 4u, 4u, UMX_LOSSLESS) == NULL);
+  /* Bytes < 8 or non-4B-aligned */
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 4u, 0u, 4u, 0u, UMX_LOSSLESS) == NULL);
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 10u, 0u, 4u, 0u, UMX_LOSSLESS) == NULL);
+  /* Invalid combination elem_size == 0 with depth > 0 or elem_size > 0 with depth == 0 */
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 64u, 0u, 4u, 2u, UMX_LOSSLESS) == NULL);
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 64u, 4u, 4u, 0u, UMX_LOSSLESS) == NULL);
+  /* Invalid mode */
+  CHECK(umx_topic_init_internal(&raw_desc, &raw_ram, raw_buf, 32u, 4u, 4u, 4u, 99u) == NULL);
+
+  /* Zeroed uninitialized umx_topic_t (ram == NULL) rejected by open/state_get */
+  umx_topic_t zero_topic;
+  memset(&zero_topic, 0, sizeof(zero_topic));
+  CHECK(umx_open_pub(&zero_topic, &tmp_pub) == UMX_ERR_INVALID);
+  CHECK(umx_open_sub(&zero_topic, UMX_START_OLDEST, &tmp_sub) == UMX_ERR_INVALID);
+  CHECK(umx_state_get(&zero_topic, &dummy_pod, sizeof(dummy_pod)) == UMX_ERR_INVALID);
+
   return 0;
 }
+
 

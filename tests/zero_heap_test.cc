@@ -1,4 +1,4 @@
-#include <umx/umx.h>
+#include <umx/topic.hpp>
 #include <umx_poll/poll.h>
 
 #include <atomic>
@@ -67,6 +67,38 @@ static void dummy_waker_cb(void *ctx) {
   auto *flag = static_cast<std::atomic<uint32_t> *>(ctx);
   flag->fetch_add(1u, std::memory_order_release);
 }
+
+struct ZeroHeapNonPod {
+  uint32_t id = 0u;
+  char     name[16]{};
+
+  ZeroHeapNonPod() noexcept = default;
+  ZeroHeapNonPod(uint32_t i, const char *s) noexcept : id(i) {
+    if (s) {
+      std::strncpy(name, s, sizeof(name) - 1u);
+      name[sizeof(name) - 1u] = '\0';
+    }
+  }
+  ZeroHeapNonPod(const ZeroHeapNonPod &o) noexcept : id(o.id) {
+    std::memcpy(name, o.name, sizeof(name));
+  }
+  ZeroHeapNonPod(ZeroHeapNonPod &&o) noexcept : id(o.id) {
+    std::memcpy(name, o.name, sizeof(name));
+    o.id = 0u;
+  }
+  ZeroHeapNonPod &operator=(const ZeroHeapNonPod &o) noexcept {
+    id = o.id;
+    std::memcpy(name, o.name, sizeof(name));
+    return *this;
+  }
+  ZeroHeapNonPod &operator=(ZeroHeapNonPod &&o) noexcept {
+    id = o.id;
+    std::memcpy(name, o.name, sizeof(name));
+    o.id = 0u;
+    return *this;
+  }
+  ~ZeroHeapNonPod() noexcept { id = 0u; }
+};
 
 int main() {
   struct Sample {
@@ -172,13 +204,80 @@ int main() {
   UMX_ZH_CHECK(umx_try_recv(&s_st, &out, sizeof(out), nullptr) == UMX_OK);
   UMX_ZH_CHECK(umx_waitset_destroy(&ws) == UMX_OK);
 
-  /* 6. Close all handles cleanly */
+  /* 6. Close all C handles cleanly */
   UMX_ZH_CHECK(umx_close_sub(&s_st) == UMX_OK);
   UMX_ZH_CHECK(umx_close_pub(&p_st) == UMX_OK);
   UMX_ZH_CHECK(umx_close_sub(&s_q) == UMX_OK);
   UMX_ZH_CHECK(umx_close_pub(&p_q) == UMX_OK);
   UMX_ZH_CHECK(umx_close_sub(&s_b) == UMX_OK);
   UMX_ZH_CHECK(umx_close_pub(&p_b) == UMX_OK);
+
+  /* 7. C++17 wrapper layer (POD + zero-heap Non-POD + BytesTopic) zero-heap guard */
+  {
+    umx::Topic<Sample, 1> cpp_pp;
+    auto pp_p = umx::Advertise(cpp_pp);
+    auto pp_s = umx::Subscribe(cpp_pp);
+    UMX_ZH_CHECK(pp_p.Publish(Sample{1u, 2u}) == umx::Err::kOk);
+    Sample cpp_out{};
+    UMX_ZH_CHECK(umx::StateGet(cpp_pp, &cpp_out) == umx::Err::kOk && cpp_out.a == 1u);
+    UMX_ZH_CHECK(pp_s.TryRecv(&cpp_out) == umx::Err::kOk && cpp_out.b == 2u);
+
+    umx::Topic<ZeroHeapNonPod, 1> cpp_obj_st;
+    auto ost_p = umx::Advertise(cpp_obj_st);
+    auto ost_s = umx::Subscribe(cpp_obj_st);
+    UMX_ZH_CHECK(ost_p.Emplace(7u, "zh_state") == umx::Err::kOk);
+    ZeroHeapNonPod zout;
+    UMX_ZH_CHECK(umx::StateGet(cpp_obj_st, &zout) == umx::Err::kOk && zout.id == 7u);
+    UMX_ZH_CHECK(ost_s.TryRecv(&zout) == umx::Err::kOk && std::strcmp(zout.name, "zh_state") == 0);
+
+    umx::Topic<ZeroHeapNonPod, 4, umx::Mode::kLossless> cpp_obj_lq;
+    auto olq_p = umx::Advertise(cpp_obj_lq);
+    auto olq_s = umx::Subscribe(cpp_obj_lq, umx::Start::kOldest);
+    UMX_ZH_CHECK(olq_p.Emplace(8u, "zh_loss") == umx::Err::kOk);
+    {
+      umx::View<ZeroHeapNonPod> ov;
+      UMX_ZH_CHECK(olq_s.TryRecvView(&ov) == umx::Err::kOk && ov->id == 8u);
+    }
+    UMX_ZH_CHECK(olq_p.Emplace(9u, "zh_leftover") == umx::Err::kOk);
+
+    umx::Topic<ZeroHeapNonPod, 4, umx::Mode::kCompeting> cpp_obj_cq;
+    auto ocq_p = umx::Advertise(cpp_obj_cq);
+    auto ocq_s = umx::Subscribe(cpp_obj_cq, umx::Start::kOldest);
+    UMX_ZH_CHECK(ocq_p.Emplace(10u, "zh_comp") == umx::Err::kOk);
+    UMX_ZH_CHECK(ocq_s.Recv(&zout, UMX_MS(5)) == umx::Err::kOk && zout.id == 10u);
+    UMX_ZH_CHECK(ocq_s.Wait(UMX_MS(2)) == umx::Err::kTimeout);
+
+    umx::Topic<Sample, 4, umx::Mode::kLossless> cpp_pod_lq;
+    auto plq_p = umx::Advertise(cpp_pod_lq);
+    auto plq_s = umx::Subscribe(cpp_pod_lq, umx::Start::kOldest);
+    umx::Loan<Sample> cpp_loan;
+    UMX_ZH_CHECK(plq_p.Loan(&cpp_loan) == umx::Err::kOk);
+    *cpp_loan = Sample{55u, 66u};
+    UMX_ZH_CHECK(cpp_loan.Send() == umx::Err::kOk);
+    {
+      umx::View<Sample> pv;
+      UMX_ZH_CHECK(plq_s.TryRecvView(&pv) == umx::Err::kOk && pv->a == 55u);
+    }
+
+    umx::BytesTopic<64, umx::Mode::kLossless> cpp_bq;
+    auto bp = umx::Advertise(cpp_bq);
+    auto bs = umx::Subscribe(cpp_bq, umx::Start::kOldest);
+    umx::BytesLoan bl;
+    UMX_ZH_CHECK(bp.Loan(20u, &bl) == umx::Err::kOk);
+    std::memcpy(bl.data(), "cppzh", 5u);
+    UMX_ZH_CHECK(bl.Send(5u) == umx::Err::kOk);
+    {
+      umx::BytesView bv;
+      UMX_ZH_CHECK(bs.TryRecvView(&bv) == umx::Err::kOk && bv.size() == 5u);
+    }
+
+    umx_waitset_t cpp_ws = UMX_WAITSET_INIT;
+    UMX_ZH_CHECK(umx_waitset_init(&cpp_ws) == UMX_OK);
+    umx_poll_item_t cpp_items[2] = { UMX_POLL_ITEM(pp_s.native_handle()), UMX_POLL_ITEM(bs.native_handle()) };
+    size_t cpp_ready = 0u;
+    UMX_ZH_CHECK(umx_wait_any(&cpp_ws, cpp_items, 2u, UMX_MS(2), &cpp_ready) == UMX_ERR_TIMEOUT);
+    UMX_ZH_CHECK(umx_waitset_destroy(&cpp_ws) == UMX_OK);
+  }
 
   g_zh_armed.store(false, std::memory_order_release);
 
