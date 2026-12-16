@@ -162,7 +162,7 @@ jobs:
         working-directory: ${{ github.workspace }}/build
         run: |
           timeout 120 ./umx_wraparound_test --gtest_repeat=3
-          timeout 120 ./umx_test --gtest_filter="*State*:*Churn*:*Object*:*Backpressure*" --gtest_repeat=3
+          timeout 120 ./umx_test --gtest_filter="*State*:*Churn*:*Object*:*Backpressure*:*LostWakeup*" --gtest_repeat=3
           timeout 120 ./components/umx_poll/umx_poll_test --gtest_repeat=3
         env:
           TSAN_OPTIONS: halt_on_error=1

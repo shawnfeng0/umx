@@ -124,6 +124,7 @@ if (UMX_BUILD_TESTS)
         tests/backpressure_hardening_test.cc
         tests/object_topic_test.cc
         tests/dynamic_participant_churn_test.cc
+        tests/lost_wakeup_and_deadlock_test.cc
         tests/scenarios_test.cc
     )
     set_target_properties(umx_test PROPERTIES
