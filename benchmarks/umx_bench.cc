@@ -59,9 +59,21 @@ LatencyPct MeasurePercentiles(uint32_t samples, Fn &&fn) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  bool check_mode = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--check") == 0) check_mode = true;
+  }
+
   constexpr uint32_t kIters      = 100000u;
   constexpr uint32_t kPctSamples = 10000u;
+  int check_rc = 0;
+  auto check_metric = [&](const char *name, bool ok, double val, const char *limit) {
+    if (check_mode && !ok) {
+      std::fprintf(stderr, "[BENCH_CHECK_FAIL] %s = %.2f (expected %s)\n", name, val, limit);
+      check_rc = 1;
+    }
+  };
 
   {
     umx::Topic<BenchPod, 1> st;
@@ -83,6 +95,8 @@ int main() {
     std::printf("STATE_PP   pub=%.1f ns/op (p50=%lld p99=%lld ns)  state_get=%.1f ns/op\n",
                 pub_ns, static_cast<long long>(pub_pct.p50_ns),
                 static_cast<long long>(pub_pct.p99_ns), get_ns);
+    check_metric("STATE_PP.pub_ns", pub_ns < 10000.0, pub_ns, "< 10000 ns/op");
+    check_metric("STATE_PP.state_get_ns", get_ns < 10000.0, get_ns, "< 10000 ns/op");
   }
 
   {
@@ -96,6 +110,7 @@ int main() {
       (void)umx::StateGet(st, &out);
     });
     std::printf("STATE_OBJ  pub=%.1f ns/op  state_get=%.1f ns/op\n", pub_ns, get_ns);
+    check_metric("STATE_OBJ.pub_ns", pub_ns < 50000.0, pub_ns, "< 50000 ns/op");
   }
 
   {
@@ -116,6 +131,7 @@ int main() {
     std::printf("Q_OVERWRITE roundtrip=%.1f ns/op (p50=%lld p99=%lld ns)\n",
                 pub_ns, static_cast<long long>(pct.p50_ns),
                 static_cast<long long>(pct.p99_ns));
+    check_metric("Q_OVERWRITE.roundtrip_ns", pub_ns < 20000.0, pub_ns, "< 20000 ns/op");
   }
 
   {
@@ -136,6 +152,7 @@ int main() {
     std::printf("Q_LOSSLESS  roundtrip=%.1f ns/op (p50=%lld p99=%lld ns)\n",
                 ns, static_cast<long long>(pct.p50_ns),
                 static_cast<long long>(pct.p99_ns));
+    check_metric("Q_LOSSLESS.roundtrip_ns", ns < 20000.0, ns, "< 20000 ns/op");
   }
 
   {
@@ -149,6 +166,7 @@ int main() {
       (void)sub.TryRecv(&out);
     });
     std::printf("Q_COMPETING roundtrip=%.1f ns/op\n", ns);
+    check_metric("Q_COMPETING.roundtrip_ns", ns < 20000.0, ns, "< 20000 ns/op");
   }
 
   {
@@ -167,6 +185,7 @@ int main() {
       }
     });
     std::printf("BYTES_LOAN_VIEW roundtrip=%.1f ns/op\n", ns);
+    check_metric("BYTES_LOAN_VIEW.roundtrip_ns", ns < 30000.0, ns, "< 30000 ns/op");
   }
 
   /* Armed wakeup vs un-armed publish sanity timing */
@@ -195,6 +214,8 @@ int main() {
         std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
     std::printf("ARMED_WAKEUP_RT  %.2f us/msg (%u msgs)\n",
                 us / static_cast<double>(kWakeIters), cnt.load());
+    check_metric("ARMED_WAKEUP_RT.cnt", cnt.load() == kWakeIters,
+                 static_cast<double>(cnt.load()), "== 1000");
   }
 
   /* Multi-threaded 4P1C Overwrite throughput */
@@ -250,6 +271,7 @@ int main() {
     std::printf("MT_4P1C_OVERWRITE  %.2f Mops/s (pub=%u recv=%u dropped_bytes=%u)\n",
                 mops, kTotalPub, recv_cnt.load(std::memory_order_acquire),
                 sub.DroppedBytes());
+    check_metric("MT_4P1C_OVERWRITE.mops", mops > 0.05, mops, "> 0.05 Mops/s");
   }
 
   /* Multi-threaded 2P2C Competing queue throughput */
@@ -304,8 +326,15 @@ int main() {
     double mops = (static_cast<double>(kTotalMsgs) / 1e6) / (sec > 0.0 ? sec : 1e-9);
     std::printf("MT_2P2C_COMPETING  %.2f Mops/s (msgs=%u)\n",
                 mops, consumed.load(std::memory_order_acquire));
+    check_metric("MT_2P2C_COMPETING.msgs",
+                 consumed.load(std::memory_order_acquire) == kTotalMsgs,
+                 static_cast<double>(consumed.load(std::memory_order_acquire)), "== 100000");
+    check_metric("MT_2P2C_COMPETING.mops", mops > 0.05, mops, "> 0.05 Mops/s");
   }
 
-  return 0;
+  if (check_mode && check_rc == 0) {
+    std::printf("[BENCH_CHECK_PASS] All latency, throughput, and correctness gates passed.\n");
+  }
+  return check_rc;
 }
 

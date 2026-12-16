@@ -105,7 +105,60 @@ jobs:
         run: |
           cmake --build . --parallel
           timeout 60 ctest --timeout 60 --output-on-failure
-          timeout 30 ./umx_bench
+          timeout 30 ./umx_bench --check
+
+  arm64-stress:
+    name: ubuntu-24.04-arm.${{ matrix.build_type }}
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [ Debug, Release ]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure, Build & Test (ARM64 Weak Memory Model)
+        run: |
+          cmake -B ${{ github.workspace }}/build-arm64 \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DUMX_BUILD_TESTS=ON \
+            -DUMX_BUILD_EXAMPLES=ON
+          cmake --build ${{ github.workspace }}/build-arm64 --parallel
+          timeout 120 ctest --test-dir ${{ github.workspace }}/build-arm64 --timeout 60 --output-on-failure
+          timeout 120 ${{ github.workspace }}/build-arm64/umx_wraparound_test --gtest_repeat=3
+          timeout 120 ${{ github.workspace }}/build-arm64/umx_test --gtest_filter="*State*:*Churn*:*Object*:*Backpressure*:*LostWakeup*:*Scenarios*:*StatefulFuzz*" --gtest_repeat=3
+          timeout 120 ${{ github.workspace }}/build-arm64/components/umx_poll/umx_poll_test --gtest_repeat=3
+          if [ "${{ matrix.build_type }}" = "Release" ]; then
+            timeout 30 ${{ github.workspace }}/build-arm64/umx_bench --check
+          fi
+
+  linux-32bit:
+    name: ubuntu-latest.i386-32bit.Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install 32-bit Multilib Toolchain & Local GoogleTest Source
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib g++-multilib libgtest-dev
+
+      - name: Configure, Build & Run Full 32-bit Test Suite
+        run: |
+          cmake -B ${{ github.workspace }}/build-32 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUMX_BUILD_TESTS=ON \
+            -DUMX_BUILD_EXAMPLES=ON \
+            -DUMX_FORCE_LOCAL_GTEST=ON \
+            -DUMX_POLL_EVENT_STORAGE_BYTES=96 \
+            -DCMAKE_C_FLAGS="-m32" \
+            -DCMAKE_CXX_FLAGS="-m32" \
+            -DCMAKE_EXE_LINKER_FLAGS="-m32"
+          cmake --build ${{ github.workspace }}/build-32 --parallel
+          timeout 120 ctest --test-dir ${{ github.workspace }}/build-32 --timeout 60 --output-on-failure
+          timeout 60 ${{ github.workspace }}/build-32/umx_wraparound_test --gtest_repeat=3
+          timeout 60 ${{ github.workspace }}/build-32/umx_test --gtest_filter="*StatefulFuzz*:*LostWakeup*" --gtest_repeat=2
 
   sanitizer:
     name: ubuntu-latest.${{ matrix.sanitizer.name }}
